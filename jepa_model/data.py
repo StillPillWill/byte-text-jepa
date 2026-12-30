@@ -123,13 +123,16 @@ def build_code_dataloader(
         seq_len_bytes=seq_len_bytes,
         seed=seed,
     )
-    return DataLoader(
-        ds,
+    kwargs = dict(
         batch_size=batch_size,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         drop_last=True,
     )
+    if num_workers > 0:
+        kwargs["prefetch_factor"] = 4
+        kwargs["persistent_workers"] = True
+    return DataLoader(ds, **kwargs)
 
 
 def format_chunked_bytes(byte_ids: torch.Tensor, boundary_mask: torch.Tensor, max_bytes: int = 240) -> str:

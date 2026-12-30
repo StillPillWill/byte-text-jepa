@@ -75,14 +75,16 @@ class TrainConfig:
     num_rand_horizons: int = 2  # Always includes n=1 plus num_rand_horizons from [2, n_max]
     cosine_loss_weight: float = 0.25
 
-    # Dual-Axis SIGReg anti-collapse & anti-clock
-    sigreg_weight: float = 0.15
+    # Dual-Axis SIGReg + VICReg anti-collapse & anti-clock
+    sigreg_weight: float = 0.25
     sigreg_num_slices: int = 512
     sigreg_num_knots: int = 17
     sigreg_t_max: float = 3.0
+    vicreg_var_weight: float = 1.0
+    vicreg_cov_weight: float = 0.1
 
     # H-Net router compression ratio loss
-    router_ratio_weight: float = 0.05
+    router_ratio_weight: float = 0.5
 
     # Online stop-grad NCM probe (zero gradients into JEPA core)
     enable_ncm_probe: bool = True

@@ -79,33 +79,36 @@ class DualAxisSIGReg(nn.Module):
             loss_batch = torch.zeros((), device=device, dtype=torch.float32)
             loss_seq = torch.zeros((), device=device, dtype=torch.float32)
 
-            # Loop over T=17 knots to keep peak VRAM tiny on T4 while staying fully vectorized
-            for idx in range(self.num_knots):
-                t_val = self.t_grid[idx]
-                phi_val = self.phi_target[idx]
-                w_val = self.quad_weights[idx]
+            # Vectorized over all T knots in slice chunks of 128 to saturate T4 while keeping VRAM <80 MB
+            slice_chunk = 128
+            t_view = self.t_grid.view(1, 1, 1, self.num_knots)
+            phi_view = self.phi_target.view(1, 1, self.num_knots)
+            w_view = self.quad_weights.view(1, 1, self.num_knots)
+            mask_4d = mask_3d.unsqueeze(-1)  # (B, K, 1, 1)
+            denom_b3 = denom_batch.unsqueeze(-1)  # (K, 1, 1)
+            denom_s3 = denom_seq.unsqueeze(-1)  # (B, 1, 1)
+            valid_k_f = valid_k.float().view(K, 1, 1)
+            valid_b_f = valid_b.float().view(B, 1, 1)
+            norm_k = valid_k.float().sum().clamp(min=1.0) * self.num_slices
+            norm_b = valid_b.float().sum().clamp(min=1.0) * self.num_slices
 
-                angles = t_val * X  # (B, K, M)
-                cos_x = torch.cos(angles) * mask_3d
-                sin_x = torch.sin(angles) * mask_3d
+            for s0 in range(0, self.num_slices, slice_chunk):
+                s1 = min(s0 + slice_chunk, self.num_slices)
+                angles = X[:, :, s0:s1].unsqueeze(-1) * t_view  # (B, K, C_m, T)
+                cos_x = torch.cos(angles) * mask_4d
+                sin_x = torch.sin(angles) * mask_4d
 
                 if valid_k.any():
-                    ecf_re_b = cos_x.sum(dim=0) / denom_batch  # (K, M)
-                    ecf_im_b = sin_x.sum(dim=0) / denom_batch  # (K, M)
-                    err_b = (ecf_re_b - phi_val).pow(2) + ecf_im_b.pow(2)  # (K, M)
-                    err_b_mean = (err_b * valid_k.float().unsqueeze(-1)).sum() / (
-                        valid_k.float().sum().clamp(min=1.0) * self.num_slices
-                    )
-                    loss_batch = loss_batch + w_val * err_b_mean
+                    ecf_re_b = cos_x.sum(dim=0) / denom_b3  # (K, C_m, T)
+                    ecf_im_b = sin_x.sum(dim=0) / denom_b3
+                    err_b = ((ecf_re_b - phi_view).pow(2) + ecf_im_b.pow(2)) * w_view
+                    loss_batch = loss_batch + (err_b * valid_k_f).sum() / norm_k
 
                 if valid_b.any():
-                    ecf_re_s = cos_x.sum(dim=1) / denom_seq  # (B, M)
-                    ecf_im_s = sin_x.sum(dim=1) / denom_seq  # (B, M)
-                    err_s = (ecf_re_s - phi_val).pow(2) + ecf_im_s.pow(2)  # (B, M)
-                    err_s_mean = (err_s * valid_b.float().unsqueeze(-1)).sum() / (
-                        valid_b.float().sum().clamp(min=1.0) * self.num_slices
-                    )
-                    loss_seq = loss_seq + w_val * err_s_mean
+                    ecf_re_s = cos_x.sum(dim=1) / denom_s3  # (B, C_m, T)
+                    ecf_im_s = sin_x.sum(dim=1) / denom_s3
+                    err_s = ((ecf_re_s - phi_view).pow(2) + ecf_im_s.pow(2)) * w_view
+                    loss_seq = loss_seq + (err_s * valid_b_f).sum() / norm_b
 
             return loss_batch, loss_seq
 
@@ -115,24 +118,53 @@ def hnet_ratio_loss(
     boundary_mask: torch.Tensor,
     target_compression_ratio: float = 6.0,
 ) -> torch.Tensor:
-    """H-Net load-balancing compression ratio loss (FP32).
+    """H-Net compression ratio loss using exact STE boundary-rate matching (FP32).
 
     Excludes the forced final byte (L-1) so only learned boundary decisions are penalized.
-    Minimum = 1.0 when actual boundary fraction F equals 1 / target_compression_ratio;
-    we return (loss - 1.0) + 0.5 * (G - 1/N)^2 so loss >= 0 and converges smoothly to 0.
+    Uses straight-through boundary rate F_ste = mean(b - sg(p) + p) so skewed p_t
+    distributions still converge accurately to F = 1 / target_compression_ratio.
     """
     p = boundary_probs[:, :-1].float()
     b = boundary_mask[:, :-1].float().detach()
+    target_rate = 1.0 / float(target_compression_ratio)
+
+    # Exact STE boundary rate: forward = actual binary rate F, backward = d(mean(p))
+    f_ste = (b - p.detach() + p).mean()
+    rate_mse = (f_ste - target_rate).pow(2)
+
+    # Standard H-Net load-balancing term (centered around 0 at optimum)
     N = float(target_compression_ratio)
-
-    F_actual = b.mean()  # detached actual boundary rate
-    G_prob = p.mean()  # differentiable mean boundary probability
-
-    # Standard H-Net ratio loss: gradient wrt G is (N/(N-1)) * (N*F - 1)
+    F_actual = b.mean()
+    G_prob = p.mean()
     lb = (N / (N - 1.0)) * ((N - 1.0) * F_actual * G_prob + (1.0 - F_actual) * (1.0 - G_prob))
-    # Gentle quadratic anchor on G around 1/N to prevent limit-cycle oscillation around threshold 0.5
-    anchor = (G_prob - (1.0 / N)).pow(2)
-    return lb + 2.0 * anchor
+    return 10.0 * rate_mse + 0.25 * (lb - 1.0).clamp(min=0.0)
+
+
+def vicreg_var_cov_loss(
+    h: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact FP32 per-dimension variance hinge + off-diagonal covariance penalty.
+
+    Directly prevents dimensional/rank collapse (e.g. effRank dropping to 5/256),
+    which 1D random projections (SIGReg) can miss when RMSNorm fixes total norm = sqrt(D).
+    """
+    device = h.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        h_flat = h[valid_mask].float()  # (N_valid, D)
+        N, D = h_flat.shape
+        if N < 8:
+            zero = torch.zeros((), device=device, dtype=torch.float32)
+            return zero, zero
+
+        h_centered = h_flat - h_flat.mean(dim=0, keepdim=True)
+        std = torch.sqrt(h_centered.var(dim=0, unbiased=False) + 1e-4)
+        var_loss = F.relu(1.0 - std).mean()
+
+        cov = (h_centered.T @ h_centered) / float(N - 1)  # (D, D)
+        off_diag = cov - torch.diag(torch.diag(cov))
+        cov_loss = off_diag.pow(2).sum() / float(D)
+        return var_loss, cov_loss
 
 
 def multi_horizon_jepa_loss(

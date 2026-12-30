@@ -19,6 +19,7 @@ from jepa_model.losses import (
     hnet_ratio_loss,
     multi_horizon_jepa_loss,
     ncm_probe_loss,
+    vicreg_var_cov_loss,
 )
 from jepa_model.model import ByteTextJEPA
 
@@ -71,8 +72,9 @@ def parse_args() -> argparse.Namespace:
     # Data & batch
     p.add_argument("--dataset", type=str, default="codeparrot", choices=["codeparrot", "stack-smol-xs", "stdlib"])
     p.add_argument("--seq-len", type=int, default=512)
-    p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--num-workers", type=int, default=(0 if os.name == "nt" else 2))
     # Training
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--lr", type=float, default=3e-4)
@@ -80,9 +82,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup-steps", type=int, default=150)
     p.add_argument("--n-max", type=int, default=8)
     p.add_argument("--num-rand-horizons", type=int, default=2)
-    p.add_argument("--sigreg-weight", type=float, default=0.15)
+    p.add_argument("--sigreg-weight", type=float, default=0.25)
     p.add_argument("--sigreg-slices", type=int, default=512)
-    p.add_argument("--router-ratio-weight", type=float, default=0.05)
+    p.add_argument("--vicreg-var-weight", type=float, default=1.0)
+    p.add_argument("--vicreg-cov-weight", type=float, default=0.1)
+    p.add_argument("--router-ratio-weight", type=float, default=0.5)
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--no-ncm-probe", action="store_true")
     # W&B & logging
@@ -131,6 +135,8 @@ def main() -> None:
         num_rand_horizons=args.num_rand_horizons,
         sigreg_weight=args.sigreg_weight,
         sigreg_num_slices=args.sigreg_slices,
+        vicreg_var_weight=args.vicreg_var_weight,
+        vicreg_cov_weight=args.vicreg_cov_weight,
         router_ratio_weight=args.router_ratio_weight,
         enable_ncm_probe=(not args.no_ncm_probe),
         wandb_project=args.wandb_project,
@@ -203,7 +209,7 @@ def main() -> None:
         seq_len_bytes=tcfg.seq_len_bytes,
         batch_size=tcfg.batch_size,
         seed=tcfg.seed,
-        num_workers=0,
+        num_workers=args.num_workers,
     )
     data_iter = iter(loader)
     horizon_rng = random.Random(tcfg.seed + 777)
@@ -246,21 +252,23 @@ def main() -> None:
             with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 out = model(byte_ids, horizons=horizons)
 
-            # Mandatory FP32 losses (SIGReg, router ratio, JEPA pred)
+            # Mandatory FP32 losses (SIGReg, VICReg var/cov, router ratio, JEPA pred)
             loss_pred, pred_metrics = multi_horizon_jepa_loss(
                 out, cosine_weight=tcfg.cosine_loss_weight
             )
             loss_sig_b, loss_sig_s = sigreg(out.h_online, out.chunk_out.valid_mask)
+            loss_var, loss_cov = vicreg_var_cov_loss(out.h_online, out.chunk_out.valid_mask)
             loss_ratio = hnet_ratio_loss(
                 out.chunk_out.boundary_probs,
                 out.chunk_out.boundary_mask,
                 target_compression_ratio=mcfg.target_compression_ratio,
             )
 
-            lam = tcfg.sigreg_weight
             loss_core = (
-                (1.0 - lam) * loss_pred
-                + lam * (loss_sig_b + loss_sig_s)
+                loss_pred
+                + tcfg.sigreg_weight * (loss_sig_b + loss_sig_s)
+                + tcfg.vicreg_var_weight * loss_var
+                + tcfg.vicreg_cov_weight * loss_cov
                 + tcfg.router_ratio_weight * loss_ratio
             )
 
@@ -302,6 +310,8 @@ def main() -> None:
                 "loss/pred_total": float(loss_pred.item()),
                 "loss/sigreg_batch": float(loss_sig_b.item()),
                 "loss/sigreg_seq": float(loss_sig_s.item()),
+                "loss/vicreg_var": float(loss_var.item()),
+                "loss/vicreg_cov": float(loss_cov.item()),
                 "loss/router_ratio": float(loss_ratio.item()),
                 **pred_metrics,
                 **probe_metrics,
@@ -386,6 +396,8 @@ def main() -> None:
                 f"pred={accum_metrics['loss/pred_total']:.4f} "
                 f"sigB={accum_metrics['loss/sigreg_batch']:.4f} "
                 f"sigS={accum_metrics['loss/sigreg_seq']:.4f} "
+                f"var={accum_metrics['loss/vicreg_var']:.3f} "
+                f"cov={accum_metrics['loss/vicreg_cov']:.3f} "
                 f"ratio={accum_metrics['loss/router_ratio']:.4f}"
             )
             if "probe/byte_bpb" in accum_metrics:
