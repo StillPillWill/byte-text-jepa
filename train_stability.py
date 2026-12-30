@@ -23,7 +23,7 @@ from jepa_model.losses import (
     vicreg_var_cov_loss,
 )
 from jepa_model.model import ByteTextJEPA
-from jepa_model.optim import Muon, partition_muon_and_adamw_params
+from jepa_model.optim import Muon, build_muon_adamw_optimizers, partition_muon_and_adamw_params
 
 
 def set_seed(seed: int) -> None:
@@ -198,15 +198,14 @@ def main() -> None:
         )
         core_optimizers = [adamw_opt]
 
-    ncm_opt = (
-        torch.optim.AdamW(
-            model.ncm_parameters(),
-            lr=tcfg.ncm_probe_lr,
-            betas=(0.9, 0.95),
-            weight_decay=0.01,
+    ncm_optimizers: List[torch.optim.Optimizer] = (
+        build_muon_adamw_optimizers(
+            model.ncm_decoder,
+            muon_lr=args.muon_lr,
+            adamw_lr=tcfg.ncm_probe_lr,
         )
-        if tcfg.enable_ncm_probe
-        else None
+        if (tcfg.enable_ncm_probe and model.ncm_decoder is not None)
+        else []
     )
 
     scaler_core = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -260,8 +259,8 @@ def main() -> None:
 
         for opt in core_optimizers:
             opt.zero_grad(set_to_none=True)
-        if ncm_opt is not None:
-            ncm_opt.zero_grad(set_to_none=True)
+        for opt in ncm_optimizers:
+            opt.zero_grad(set_to_none=True)
 
         accum_metrics: Dict[str, float] = {}
         last_out = None
@@ -369,11 +368,13 @@ def main() -> None:
         ema_decay = cosine_ema_decay(step, tcfg.total_steps, tcfg.ema_decay_start, tcfg.ema_decay_end)
         model.update_ema(ema_decay)
 
-        # Optimizer step (stop-grad NCM probe)
-        if ncm_opt is not None:
-            scaler_ncm.unscale_(ncm_opt)
+        # Optimizer step (stop-grad NCM probe: Muon + AdamW)
+        if ncm_optimizers:
+            for opt in ncm_optimizers:
+                scaler_ncm.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.ncm_parameters(), tcfg.grad_clip)
-            scaler_ncm.step(ncm_opt)
+            for opt in ncm_optimizers:
+                scaler_ncm.step(opt)
             scaler_ncm.update()
 
         # Logging

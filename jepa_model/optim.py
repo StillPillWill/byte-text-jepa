@@ -84,6 +84,44 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
+def build_muon_adamw_optimizers(
+    module: nn.Module,
+    muon_lr: float = 0.015,
+    adamw_lr: float = 1e-3,
+    muon_wd: float = 0.01,
+    adamw_wd: float = 0.01,
+) -> List[torch.optim.Optimizer]:
+    """Build [Muon (2D hidden linear matrices), AdamW (embeddings/1D/conv/heads/gates)] for any module."""
+    muon_params: List[nn.Parameter] = []
+    adamw_params: List[nn.Parameter] = []
+
+    for name, p in module.named_parameters():
+        if not p.requires_grad:
+            continue
+        is_hidden_2d = (
+            p.ndim == 2
+            and "emb" not in name
+            and "head" not in name
+            and ".a_proj." not in name
+            and ".b_proj." not in name
+        )
+        if is_hidden_2d:
+            muon_params.append(p)
+        else:
+            adamw_params.append(p)
+
+    opts: List[torch.optim.Optimizer] = []
+    if muon_params:
+        opts.append(Muon(muon_params, lr=muon_lr, momentum=0.95, weight_decay=muon_wd))
+    if adamw_params:
+        opts.append(
+            torch.optim.AdamW(
+                adamw_params, lr=adamw_lr, betas=(0.9, 0.95), weight_decay=adamw_wd
+            )
+        )
+    return opts
+
+
 def partition_muon_and_adamw_params(
     model: nn.Module,
 ) -> Tuple[List[nn.Parameter], List[nn.Parameter]]:

@@ -11,6 +11,7 @@ from jepa_model.config import ModelConfig
 from jepa_model.data import StreamingCodeByteDataset, build_code_dataloader
 from jepa_model.model import ByteTextJEPA
 from jepa_model.ncm_decoder import MultiscaleRVQVAE, NextScaleNCMGenerator
+from jepa_model.optim import build_muon_adamw_optimizers
 
 
 def decode_utf8(byte_ids: List[int]) -> str:
@@ -31,7 +32,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--codebook-size", type=int, default=512)
     p.add_argument("--gen-dim", type=int, default=256)
     p.add_argument("--gen-layers", type=int, default=4)
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--lr", type=float, default=1e-3, help="AdamW lr for non-2D/conv/head params")
+    p.add_argument("--muon-lr", type=float, default=0.015, help="Muon lr for 2D hidden weight matrices")
     p.add_argument("--num-eval-samples", type=int, default=4)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--save-path", type=str, default="checkpoints/ncm_phase2.pt")
@@ -85,7 +87,7 @@ def main() -> None:
     # Stage 2A: Train Multiscale RVQ-VAE Tokenizer (strides 16 -> 4 -> 1)
     # =========================================================================
     print(f"\n=== Stage 2A: Training Multiscale RVQ-VAE ({args.rvq_steps} steps, strides={strides}) ===")
-    rvq_opt = torch.optim.AdamW(rvq.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    rvq_opts = build_muon_adamw_optimizers(rvq, muon_lr=args.muon_lr, adamw_lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     rvq.train()
 
@@ -97,16 +99,19 @@ def main() -> None:
             b_ids = next(data_iter)
         b_ids = b_ids.to(device)
 
-        rvq_opt.zero_grad(set_to_none=True)
+        for opt in rvq_opts:
+            opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             byte_logits, commit_loss, _, utils = rvq(b_ids)
         recon_ce = F.cross_entropy(byte_logits.reshape(-1, 256), b_ids.reshape(-1))
         loss = recon_ce + 0.25 * commit_loss
 
         scaler.scale(loss).backward()
-        scaler.unscale_(rvq_opt)
+        for opt in rvq_opts:
+            scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(rvq.parameters(), 1.0)
-        scaler.step(rvq_opt)
+        for opt in rvq_opts:
+            scaler.step(opt)
         scaler.update()
 
         if step == 1 or step % 100 == 0 or step == args.rvq_steps:
@@ -125,8 +130,8 @@ def main() -> None:
     # =========================================================================
     # Stage 2B: Train Next-Scale Parallel Transformer on Frozen JEPA Concepts
     # =========================================================================
-    print(f"\n=== Stage 2B: Training Next-Scale NCM Generator ({args.ncm_steps} steps) ===")
-    gen_opt = torch.optim.AdamW(ncm_gen.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    print(f"\n=== Stage 2B: Training Next-Scale NCM Generator ({args.ncm_steps} steps, Muon+AdamW) ===")
+    gen_opts = build_muon_adamw_optimizers(ncm_gen, muon_lr=args.muon_lr, adamw_lr=args.lr)
     scaler_gen = torch.amp.GradScaler("cuda", enabled=use_amp)
     ncm_gen.train()
 
@@ -144,7 +149,8 @@ def main() -> None:
                 h_jepa = jepa.backbone(chunk_out.chunks, valid_mask=chunk_out.valid_mask)
                 target_indices, cum_states, _, _, _ = rvq.encode_multiscale(b_ids)
 
-        gen_opt.zero_grad(set_to_none=True)
+        for opt in gen_opts:
+            opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             logits_per_scale = ncm_gen(h_jepa.detach(), chunk_out.valid_mask, cum_states)
 
@@ -155,9 +161,11 @@ def main() -> None:
         loss_gen = sum(scale_losses) / len(scale_losses)
 
         scaler_gen.scale(loss_gen).backward()
-        scaler_gen.unscale_(gen_opt)
+        for opt in gen_opts:
+            scaler_gen.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(ncm_gen.parameters(), 1.0)
-        scaler_gen.step(gen_opt)
+        for opt in gen_opts:
+            scaler_gen.step(opt)
         scaler_gen.update()
 
         if step == 1 or step % 100 == 0 or step == args.ncm_steps:
