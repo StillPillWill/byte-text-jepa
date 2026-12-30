@@ -1,5 +1,5 @@
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -7,6 +7,34 @@ import torch.nn.functional as F
 
 from .config import ModelConfig
 from .primitives import GatedDeltaNet, RMSNorm
+
+
+class _ConceptExpanderBlock(nn.Module):
+    """Coarse-level top-down concept refinement block (width D_model) mirroring the encoder hierarchy."""
+
+    def __init__(self, cfg: ModelConfig, resid_scale_std: float) -> None:
+        super().__init__()
+        self.norm = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps)
+        self.mixer = GatedDeltaNet(
+            dim=cfg.d_model,
+            num_heads=cfg.num_heads,
+            head_dim=cfg.head_dim,
+            conv_kernel_size=cfg.conv_kernel_size,
+            chunk_size=cfg.backbone_chunk_size,
+            resid_scale_std=resid_scale_std,
+            eps=cfg.rms_norm_eps,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        h, _ = self.mixer(self.norm(x), valid_mask=valid_mask)
+        x = x + h
+        if valid_mask is not None:
+            x = x * valid_mask.unsqueeze(-1).to(x.dtype)
+        return x
 
 
 class _NCMByteBlock(nn.Module):
@@ -40,7 +68,13 @@ class UpsideDownNCMDecoder(nn.Module):
         self.cfg = cfg
         resid_std = 0.02 / (2.0 * cfg.ncm_num_layers) ** 0.5
 
-        # Concept conditioning down-projection: D_model -> d_byte
+        # Top-down Level 1: Coarse Concept Expander (width D_model, mirroring encoder hierarchy)
+        self.concept_expander = nn.ModuleList(
+            [_ConceptExpanderBlock(cfg, resid_std) for _ in range(cfg.ncm_num_layers)]
+        )
+        self.concept_expander_norm = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps)
+
+        # Down-projection to byte conditioning width: D_model -> d_byte
         self.concept_proj = nn.Linear(cfg.d_model, cfg.d_byte, bias=False)
         self.concept_norm = RMSNorm(cfg.d_byte, eps=cfg.rms_norm_eps)
 
@@ -68,11 +102,26 @@ class UpsideDownNCMDecoder(nn.Module):
         jbp_bias = math.log(rate / (1.0 - rate))
         nn.init.constant_(self.jbp_head.bias, jbp_bias)
 
+    def _expand_concepts(
+        self,
+        concepts: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Top-down coarse concept refinement + down-projection to byte conditioning width."""
+        c = concepts.detach()
+        for blk in self.concept_expander:
+            c = blk(c, valid_mask=valid_mask)
+        c = self.concept_expander_norm(c)
+        if valid_mask is not None:
+            c = c * valid_mask.unsqueeze(-1).to(c.dtype)
+        return self.concept_norm(self.concept_proj(c))
+
     def forward(
         self,
         concepts: torch.Tensor,
         byte_to_chunk: torch.Tensor,
         target_bytes: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Teacher-forced byte rendering & JBP supervision behind unconditional stop-gradient.
 
@@ -80,17 +129,16 @@ class UpsideDownNCMDecoder(nn.Module):
             concepts: (B, K_max, D_model) concept states from T_theta (hard-detached inside!)
             byte_to_chunk: (B, L) long chunk index owning each byte t (chunk-ending semantics)
             target_bytes: (B, L) long raw UTF-8 bytes in [0, 255]
+            valid_mask: Optional (B, K_max) bool mask for valid chunks vs right-padding
 
         Returns:
             byte_logits: (B, L, 256) FP32
             jbp_logits: (B, L) FP32
         """
-        # Unconditional hard stop-gradient barrier (Invariant 2)
-        concepts_sg = concepts.detach()
         B, L = target_bytes.shape
 
-        # Project concept vectors to byte conditioning width
-        cond_chunks = self.concept_norm(self.concept_proj(concepts_sg))  # (B, K_max, d_byte)
+        # Top-down coarse-to-fine expansion behind unconditional stop-gradient (Invariant 2)
+        cond_chunks = self._expand_concepts(concepts, valid_mask=valid_mask)  # (B, K_max, d_byte)
         gather_idx = byte_to_chunk.unsqueeze(-1).expand(-1, -1, self.cfg.d_byte)
         active_cond = torch.gather(cond_chunks, dim=1, index=gather_idx)  # (B, L, d_byte)
 
@@ -136,8 +184,16 @@ class UpsideDownNCMDecoder(nn.Module):
         dtype = concepts.dtype
         K = concepts.shape[1]
 
-        # Pre-project all chunk concepts to byte conditioning width
-        cond_all = self.concept_norm(self.concept_proj(concepts.detach()))[0]  # (K, d_byte)
+        # Top-down coarse-to-fine concept expansion (include prefix concepts causally if present)
+        if prefix_concepts is not None:
+            full_concepts = torch.cat([prefix_concepts.detach(), concepts.detach()], dim=1)
+            full_cond = self._expand_concepts(full_concepts)[0]
+            k_pref = prefix_concepts.shape[1]
+            pref_cond = full_cond[:k_pref]
+            cond_all = full_cond[k_pref:]
+        else:
+            pref_cond = None
+            cond_all = self._expand_concepts(concepts)[0]  # (K, d_byte)
 
         # Initialize streaming Gated DeltaNet states for each NCM byte block
         conv_states = [
@@ -175,8 +231,7 @@ class UpsideDownNCMDecoder(nn.Module):
 
         # Optional warmup on prefix bytes/concepts so streaming state continues seamlessly
         prev_byte = self.bos_id
-        if prefix_bytes is not None and prefix_concepts is not None and prefix_byte_to_chunk is not None:
-            pref_cond = self.concept_norm(self.concept_proj(prefix_concepts.detach()))[0]
+        if prefix_bytes is not None and pref_cond is not None and prefix_byte_to_chunk is not None:
             p_ids = prefix_bytes[0].tolist()
             p_b2c = prefix_byte_to_chunk[0].tolist()
             for b_val, c_idx in zip(p_ids, p_b2c):

@@ -120,14 +120,19 @@ def extract_jepa_features_and_bpb(
 
         if model.ncm_decoder is not None:
             # 1. Current-chunk reconstruction bpb (decoding chunk k from h_k)
-            logits_cur, _ = model.ncm_decoder(out.h_online, out.chunk_out.byte_to_chunk, b_ids)
+            logits_cur, _ = model.ncm_decoder(
+                out.h_online, out.chunk_out.byte_to_chunk, b_ids, valid_mask=out.chunk_out.valid_mask
+            )
             ce_cur = F.cross_entropy(logits_cur.reshape(-1, 256), b_ids.reshape(-1), reduction="sum")
             recon_ce_sum += float(ce_cur.item())
             recon_tokens += int(b_ids.numel())
 
             # 2. Zero-concept ablation (how much bpb comes solely from NCM's prev-byte state?)
             logits_zero, _ = model.ncm_decoder(
-                torch.zeros_like(out.h_online), out.chunk_out.byte_to_chunk, b_ids
+                torch.zeros_like(out.h_online),
+                out.chunk_out.byte_to_chunk,
+                b_ids,
+                valid_mask=out.chunk_out.valid_mask,
             )
             ce_zero = F.cross_entropy(logits_zero.reshape(-1, 256), b_ids.reshape(-1), reduction="sum")
             zero_ce_sum += float(ce_zero.item())
@@ -136,7 +141,12 @@ def extract_jepa_features_and_bpb(
             if 1 in out.preds_by_horizon:
                 # Shift predictions right by 1 slot so index k+1 holds pred(h_k) -> y_hat_{k+1}
                 pred_shifted = torch.cat([out.h_online[:, :1, :], out.preds_by_horizon[1]], dim=1)
-                logits_pred, _ = model.ncm_decoder(pred_shifted, out.chunk_out.byte_to_chunk, b_ids)
+                logits_pred, _ = model.ncm_decoder(
+                    pred_shifted,
+                    out.chunk_out.byte_to_chunk,
+                    b_ids,
+                    valid_mask=out.chunk_out.valid_mask,
+                )
                 # Score only bytes belonging to chunks k >= 1 (where prediction actually came from h_{k-1})
                 mask_k1 = out.chunk_out.byte_to_chunk >= 1
                 if mask_k1.any():

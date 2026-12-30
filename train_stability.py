@@ -290,6 +290,7 @@ def main() -> None:
                         out.h_online.detach(),
                         out.chunk_out.byte_to_chunk.detach(),
                         byte_ids,
+                        valid_mask=out.chunk_out.valid_mask.detach(),
                     )
                 loss_probe, probe_metrics = ncm_probe_loss(
                     byte_logits,
@@ -376,6 +377,7 @@ def main() -> None:
                                 torch.zeros_like(last_out.h_online),
                                 last_out.chunk_out.byte_to_chunk,
                                 last_bytes,
+                                valid_mask=last_out.chunk_out.valid_mask,
                             )
                         zero_bpb = float(
                             F.cross_entropy(z_logits.reshape(-1, 256), last_bytes.reshape(-1)).item()
@@ -393,6 +395,7 @@ def main() -> None:
                                     pred_shifted.detach(),
                                     last_out.chunk_out.byte_to_chunk,
                                     last_bytes,
+                                    valid_mask=last_out.chunk_out.valid_mask,
                                 )
                             mask_k1 = last_out.chunk_out.byte_to_chunk >= 1
                             if mask_k1.any():

@@ -62,7 +62,12 @@ def finetune_ncm_on_frozen_jepa(
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            b_logits, j_logits = model.ncm_decoder(h.detach(), chunk_out.byte_to_chunk, b_ids)
+            b_logits, j_logits = model.ncm_decoder(
+                h.detach(),
+                chunk_out.byte_to_chunk,
+                b_ids,
+                valid_mask=chunk_out.valid_mask,
+            )
         loss, metrics = ncm_probe_loss(b_logits, j_logits, b_ids, chunk_out.boundary_mask)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
