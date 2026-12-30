@@ -13,7 +13,7 @@ See [architecture_plan.md](architecture_plan.md) for the full design specificati
 - **Gradient-Isolated Upside-Down NCM Byte Renderer:** 2× streaming Gated DeltaNet (`d_byte=128`) + 256-way Byte Head + JBP Head behind a hard `.detach()` boundary.
 
 ## Quick Start (Google Colab T4)
-Click the **Open In Colab** badge above, switch runtime to **T4 GPU**, and run all cells — the notebook automatically clones this repo, installs dependencies, runs `pytest`, logs into W&B, and starts training on Python code (`bigcode/the-stack-smol`).
+Click the **Open In Colab** badge above, switch runtime to **T4 GPU**, and run all cells — the notebook automatically clones this repo, installs dependencies, runs `pytest`, logs into W&B, and starts training on Python code (`codeparrot/codeparrot-clean`).
 
 ## Local Tests & Smoke Test
 ```bash

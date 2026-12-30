@@ -30,14 +30,14 @@ class StreamingCodeByteDataset(IterableDataset):
     """Streams pure code documents as raw UTF-8 byte windows with randomized start offsets.
 
     Supported datasets:
-      - "stack-smol": bigcode/the-stack-smol (data/python, ungated, fast on Colab)
-      - "codeparrot": codeparrot/codeparrot-clean (ungated streaming Python code)
+      - "codeparrot": codeparrot/codeparrot-clean (ungated streaming Python code, default)
+      - "stack-smol-xs": bigcode/the-stack-smol-xs (data/python, ungated)
       - "stdlib": local Python standard library source files (zero network, great for tests)
     """
 
     def __init__(
         self,
-        dataset_name: str = "stack-smol",
+        dataset_name: str = "codeparrot",
         seq_len_bytes: int = 512,
         seed: int = 42,
     ) -> None:
@@ -63,24 +63,24 @@ class StreamingCodeByteDataset(IterableDataset):
 
         epoch = 0
         while True:
-            if self.dataset_name == "stack-smol":
-                ds = load_dataset(
-                    "bigcode/the-stack-smol",
-                    data_dir="data/python",
-                    split="train",
-                    streaming=True,
-                )
-                text_key = "content"
-            elif self.dataset_name == "codeparrot":
+            if self.dataset_name == "codeparrot":
                 ds = load_dataset(
                     "codeparrot/codeparrot-clean",
                     split="train",
                     streaming=True,
                 )
                 text_key = "content"
+            elif self.dataset_name == "stack-smol-xs":
+                ds = load_dataset(
+                    "bigcode/the-stack-smol-xs",
+                    data_dir="data/python",
+                    split="train",
+                    streaming=True,
+                )
+                text_key = "content"
             else:
                 raise ValueError(
-                    f"Unknown dataset '{self.dataset_name}'. Choose from 'stack-smol', 'codeparrot', 'stdlib'."
+                    f"Unknown dataset '{self.dataset_name}'. Choose from 'codeparrot', 'stack-smol-xs', 'stdlib'."
                 )
 
             ds = ds.shuffle(seed=self.seed + epoch, buffer_size=1000)

@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--d-byte", type=int, default=128)
     p.add_argument("--target-compression", type=float, default=6.0)
     # Data & batch
-    p.add_argument("--dataset", type=str, default="stack-smol", choices=["stack-smol", "codeparrot", "stdlib"])
+    p.add_argument("--dataset", type=str, default="codeparrot", choices=["codeparrot", "stack-smol-xs", "stdlib"])
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--grad-accum", type=int, default=2)

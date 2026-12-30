@@ -52,7 +52,7 @@ class TrainConfig:
     """Phase 1 stability test training & monitoring hyperparameters (T4-friendly)."""
 
     # Dataset
-    dataset: str = "stack-smol"  # "stack-smol", "codeparrot", or "stdlib"
+    dataset: str = "codeparrot"  # "codeparrot", "stack-smol-xs", or "stdlib"
     seq_len_bytes: int = 512
     batch_size: int = 16
     grad_accum_steps: int = 2
