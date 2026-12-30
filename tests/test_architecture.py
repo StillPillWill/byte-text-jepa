@@ -171,6 +171,16 @@ def test_dual_axis_sigreg_detects_clock_and_prefix_copy_cheats():
     sb_pre, ss_pre = sigreg(prefix, valid)
     assert ss_pre > 5.0 * ss_iso, f"Seq SIGReg failed to catch prefix-copy cheat: {ss_pre} vs {ss_iso}"
 
+    # 4. Semantic document-mean invariance: shifting each doc by a distinct mean mu_b must NOT penalize seq SIGReg
+    doc_means = torch.randn(B, 1, D) * 3.0
+    torch.manual_seed(99)
+    _, ss_base = sigreg(h_iso, valid)
+    torch.manual_seed(99)
+    _, ss_shifted = sigreg(h_iso + doc_means, valid)
+    assert abs(ss_base.item() - ss_shifted.item()) < 1e-4, (
+        f"Seq SIGReg penalized document semantic mean: {ss_base} vs {ss_shifted}"
+    )
+
 
 def test_end_to_end_forward_backward_and_diagnostics():
     torch.manual_seed(6)

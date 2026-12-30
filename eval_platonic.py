@@ -104,6 +104,7 @@ def extract_jepa_features_and_bpb(
 
     recon_ce_sum = 0.0
     recon_tokens = 0
+    zero_ce_sum = 0.0
     pred_ce_sum = 0.0
     pred_tokens = 0
 
@@ -124,7 +125,14 @@ def extract_jepa_features_and_bpb(
             recon_ce_sum += float(ce_cur.item())
             recon_tokens += int(b_ids.numel())
 
-            # 2. Predictive next-chunk bpb (decoding chunk k+1 from PREDICTED y_hat_{k+1}!)
+            # 2. Zero-concept ablation (how much bpb comes solely from NCM's prev-byte state?)
+            logits_zero, _ = model.ncm_decoder(
+                torch.zeros_like(out.h_online), out.chunk_out.byte_to_chunk, b_ids
+            )
+            ce_zero = F.cross_entropy(logits_zero.reshape(-1, 256), b_ids.reshape(-1), reduction="sum")
+            zero_ce_sum += float(ce_zero.item())
+
+            # 3. Predictive next-chunk bpb (decoding chunk k+1 from PREDICTED y_hat_{k+1}!)
             if 1 in out.preds_by_horizon:
                 # Shift predictions right by 1 slot so index k+1 holds pred(h_k) -> y_hat_{k+1}
                 pred_shifted = torch.cat([out.h_online[:, :1, :], out.preds_by_horizon[1]], dim=1)
@@ -140,9 +148,16 @@ def extract_jepa_features_and_bpb(
 
     metrics: Dict[str, float] = {}
     if recon_tokens > 0:
-        metrics["recon_bpb"] = (recon_ce_sum / recon_tokens) / math.log(2.0)
+        recon_bpb = (recon_ce_sum / recon_tokens) / math.log(2.0)
+        zero_bpb = (zero_ce_sum / recon_tokens) / math.log(2.0)
+        metrics["recon_bpb"] = recon_bpb
+        metrics["zero_concept_bpb"] = zero_bpb
+        metrics["jepa_recon_gain_bpb"] = zero_bpb - recon_bpb
     if pred_tokens > 0:
-        metrics["predictive_next_chunk_bpb"] = (pred_ce_sum / pred_tokens) / math.log(2.0)
+        pred_bpb = (pred_ce_sum / pred_tokens) / math.log(2.0)
+        metrics["predictive_next_chunk_bpb"] = pred_bpb
+        if "zero_concept_bpb" in metrics:
+            metrics["jepa_pred_gain_bpb"] = metrics["zero_concept_bpb"] - pred_bpb
 
     return torch.cat(pooled_list, dim=0), metrics
 

@@ -62,19 +62,36 @@ class DualAxisSIGReg(nn.Module):
             dirs = torch.randn(D, self.num_slices, device=device, dtype=torch.float32)
             dirs = F.normalize(dirs, p=2, dim=0, eps=1e-8)  # (D, M)
 
-            # Project: X in R^{B x K x M}
-            X = torch.matmul(h_f, dirs)
+            # Project raw h for Batch-Axis SIGReg (kills step-counting clock cheats, preserves doc means)
+            X_batch = torch.matmul(h_f, dirs)  # (B, K, M)
+
+            # Project within-document chunk DELTAS for Sequence-Axis SIGReg:
+            # dh = (h_{k} - h_{k-1}) / sqrt(2) -> kills prefix-copying WITHOUT zeroing out document semantic means!
+            if K > 1:
+                dh_f = (h_f[:, 1:, :] - h_f[:, :-1, :]) * (1.0 / math.sqrt(2.0))
+                X_seq = torch.matmul(dh_f, dirs)  # (B, K-1, M)
+                mask_seq = (valid_mask[:, 1:] & valid_mask[:, :-1]).float()  # (B, K-1)
+            else:
+                X_seq = None
+                mask_seq = None
 
             # Counts along each axis (require >= 4 valid samples for meaningful CF statistics)
             counts_batch = mask_f.sum(dim=0)  # (K,) valid docs at each chunk index k
             valid_k = counts_batch >= 4.0  # (K,)
+            denom_b3 = counts_batch.clamp(min=1.0).view(K, 1, 1)
+            mask_b4 = mask_f.view(B, K, 1, 1)
+            valid_k_f = valid_k.float().view(K, 1, 1)
+            norm_k = valid_k.float().sum().clamp(min=1.0) * self.num_slices
 
-            counts_seq = mask_f.sum(dim=1)  # (B,) valid chunks in each doc b
-            valid_b = counts_seq >= 4.0  # (B,)
-
-            mask_3d = mask_f.unsqueeze(-1)  # (B, K, 1)
-            denom_batch = counts_batch.clamp(min=1.0).view(K, 1)  # (K, 1)
-            denom_seq = counts_seq.clamp(min=1.0).view(B, 1)  # (B, 1)
+            if mask_seq is not None:
+                counts_seq = mask_seq.sum(dim=1)  # (B,) valid delta transitions in each doc b
+                valid_b = counts_seq >= 4.0  # (B,)
+                denom_s3 = counts_seq.clamp(min=1.0).view(B, 1, 1)
+                mask_s4 = mask_seq.view(B, K - 1, 1, 1)
+                valid_b_f = valid_b.float().view(B, 1, 1)
+                norm_b = valid_b.float().sum().clamp(min=1.0) * self.num_slices
+            else:
+                valid_b = torch.zeros(B, device=device, dtype=torch.bool)
 
             loss_batch = torch.zeros((), device=device, dtype=torch.float32)
             loss_seq = torch.zeros((), device=device, dtype=torch.float32)
@@ -84,29 +101,25 @@ class DualAxisSIGReg(nn.Module):
             t_view = self.t_grid.view(1, 1, 1, self.num_knots)
             phi_view = self.phi_target.view(1, 1, self.num_knots)
             w_view = self.quad_weights.view(1, 1, self.num_knots)
-            mask_4d = mask_3d.unsqueeze(-1)  # (B, K, 1, 1)
-            denom_b3 = denom_batch.unsqueeze(-1)  # (K, 1, 1)
-            denom_s3 = denom_seq.unsqueeze(-1)  # (B, 1, 1)
-            valid_k_f = valid_k.float().view(K, 1, 1)
-            valid_b_f = valid_b.float().view(B, 1, 1)
-            norm_k = valid_k.float().sum().clamp(min=1.0) * self.num_slices
-            norm_b = valid_b.float().sum().clamp(min=1.0) * self.num_slices
 
             for s0 in range(0, self.num_slices, slice_chunk):
                 s1 = min(s0 + slice_chunk, self.num_slices)
-                angles = X[:, :, s0:s1].unsqueeze(-1) * t_view  # (B, K, C_m, T)
-                cos_x = torch.cos(angles) * mask_4d
-                sin_x = torch.sin(angles) * mask_4d
 
                 if valid_k.any():
-                    ecf_re_b = cos_x.sum(dim=0) / denom_b3  # (K, C_m, T)
-                    ecf_im_b = sin_x.sum(dim=0) / denom_b3
+                    angles_b = X_batch[:, :, s0:s1].unsqueeze(-1) * t_view  # (B, K, C_m, T)
+                    cos_b = torch.cos(angles_b) * mask_b4
+                    sin_b = torch.sin(angles_b) * mask_b4
+                    ecf_re_b = cos_b.sum(dim=0) / denom_b3  # (K, C_m, T)
+                    ecf_im_b = sin_b.sum(dim=0) / denom_b3
                     err_b = ((ecf_re_b - phi_view).pow(2) + ecf_im_b.pow(2)) * w_view
                     loss_batch = loss_batch + (err_b * valid_k_f).sum() / norm_k
 
-                if valid_b.any():
-                    ecf_re_s = cos_x.sum(dim=1) / denom_s3  # (B, C_m, T)
-                    ecf_im_s = sin_x.sum(dim=1) / denom_s3
+                if X_seq is not None and valid_b.any():
+                    angles_s = X_seq[:, :, s0:s1].unsqueeze(-1) * t_view  # (B, K-1, C_m, T)
+                    cos_s = torch.cos(angles_s) * mask_s4
+                    sin_s = torch.sin(angles_s) * mask_s4
+                    ecf_re_s = cos_s.sum(dim=1) / denom_s3  # (B, C_m, T)
+                    ecf_im_s = sin_s.sum(dim=1) / denom_s3
                     err_s = ((ecf_re_s - phi_view).pow(2) + ecf_im_s.pow(2)) * w_view
                     loss_seq = loss_seq + (err_s * valid_b_f).sum() / norm_b
 
