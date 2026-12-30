@@ -1,5 +1,5 @@
 import math
-from typing import Tuple
+from typing import List, Tuple
 
 import torch
 import torch.nn as nn
@@ -112,3 +112,106 @@ class UpsideDownNCMDecoder(nn.Module):
                 x_f, self.jbp_head.weight.float(), self.jbp_head.bias.float()
             ).squeeze(-1)
         return byte_logits, jbp_logits
+
+    @torch.no_grad()
+    def generate_from_concepts(
+        self,
+        concepts: torch.Tensor,
+        temperature: float = 0.0,
+        top_p: float = 0.9,
+        jbp_threshold: float = 0.5,
+        max_bytes_per_chunk: int = 24,
+        max_total_bytes: int = 512,
+        prefix_bytes: torch.Tensor = None,
+        prefix_concepts: torch.Tensor = None,
+        prefix_byte_to_chunk: torch.Tensor = None,
+    ) -> Tuple[List[int], List[int]]:
+        """Autoregressively render a single concept sequence (1, K, D_model) into raw UTF-8 bytes via JBP.
+
+        Maintains continuous streaming Gated DeltaNet state across chunk boundaries.
+        Returns (emitted_byte_ids, chunk_boundary_positions).
+        """
+        assert concepts.dim() == 3 and concepts.shape[0] == 1, "Pass single sequence (1, K, D_model)"
+        device = concepts.device
+        dtype = concepts.dtype
+        K = concepts.shape[1]
+
+        # Pre-project all chunk concepts to byte conditioning width
+        cond_all = self.concept_norm(self.concept_proj(concepts.detach()))[0]  # (K, d_byte)
+
+        # Initialize streaming Gated DeltaNet states for each NCM byte block
+        conv_states = [
+            torch.zeros(1, 3 * self.cfg.d_byte, self.cfg.conv_kernel_size - 1, device=device, dtype=dtype)
+            for _ in self.blocks
+        ]
+        rec_states = [
+            torch.zeros(
+                1,
+                self.cfg.byte_num_heads,
+                self.cfg.byte_head_dim,
+                self.cfg.byte_head_dim,
+                device=device,
+                dtype=torch.float32,
+            )
+            for _ in self.blocks
+        ]
+
+        def _step_one(prev_b_id: int, cond_vec: torch.Tensor) -> Tuple[torch.Tensor, float]:
+            prev_t = torch.tensor([prev_b_id], device=device, dtype=torch.long)
+            prev_emb = self.byte_emb(prev_t)  # (1, d_byte)
+            x = self.fuse_norm(self.fuse_proj(torch.cat([prev_emb, cond_vec.unsqueeze(0)], dim=-1)))
+            for idx, blk in enumerate(self.blocks):
+                h_step, conv_states[idx], rec_states[idx] = blk.mixer.step(
+                    blk.norm(x), conv_states[idx], rec_states[idx]
+                )
+                x = x + h_step
+            x = self.out_norm(x)
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                x_f = x.float()
+                b_logits = F.linear(x_f, self.byte_head.weight.float(), self.byte_head.bias.float())[0]
+                j_logit = F.linear(x_f, self.jbp_head.weight.float(), self.jbp_head.bias.float())[0, 0]
+                j_prob = float(torch.sigmoid(j_logit).item())
+            return b_logits, j_prob
+
+        # Optional warmup on prefix bytes/concepts so streaming state continues seamlessly
+        prev_byte = self.bos_id
+        if prefix_bytes is not None and prefix_concepts is not None and prefix_byte_to_chunk is not None:
+            pref_cond = self.concept_norm(self.concept_proj(prefix_concepts.detach()))[0]
+            p_ids = prefix_bytes[0].tolist()
+            p_b2c = prefix_byte_to_chunk[0].tolist()
+            for b_val, c_idx in zip(p_ids, p_b2c):
+                _step_one(prev_byte, pref_cond[c_idx])
+                prev_byte = int(b_val)
+
+        emitted: List[int] = []
+        boundaries: List[int] = []
+        chunk_idx = 0
+        bytes_in_chunk = 0
+
+        while chunk_idx < K and len(emitted) < max_total_bytes:
+            b_logits, j_prob = _step_one(prev_byte, cond_all[chunk_idx])
+
+            if temperature <= 0.0:
+                next_byte = int(b_logits.argmax(dim=-1).item())
+            else:
+                probs = F.softmax(b_logits / temperature, dim=-1)
+                if 0.0 < top_p < 1.0:
+                    sorted_p, sorted_idx = torch.sort(probs, descending=True)
+                    cdf = sorted_p.cumsum(dim=-1)
+                    keep = cdf - sorted_p <= top_p
+                    sorted_p = sorted_p * keep.float()
+                    sorted_p = sorted_p / sorted_p.sum().clamp(min=1e-8)
+                    next_byte = int(sorted_idx[torch.multinomial(sorted_p, 1)].item())
+                else:
+                    next_byte = int(torch.multinomial(probs, 1).item())
+
+            emitted.append(next_byte)
+            prev_byte = next_byte
+            bytes_in_chunk += 1
+
+            if j_prob >= jbp_threshold or bytes_in_chunk >= max_bytes_per_chunk:
+                boundaries.append(len(emitted) - 1)
+                chunk_idx += 1
+                bytes_in_chunk = 0
+
+        return emitted, boundaries

@@ -201,3 +201,16 @@ def test_end_to_end_forward_backward_and_diagnostics():
     assert "diag/same_pos_retrieval_acc" in diag
     assert "router/compression_ratio" in diag
     assert torch.isfinite(total)
+
+
+def test_ncm_streaming_jbp_generation_runs():
+    torch.manual_seed(7)
+    cfg = ModelConfig(d_byte=64, byte_num_heads=2, d_model=128, num_layers=4, num_heads=4, num_kv_heads=2, ffn_hidden=256)
+    model = ByteTextJEPA(cfg, include_ncm=True).eval()
+    concepts = torch.randn(1, 5, cfg.d_model)
+    emitted, bounds = model.ncm_decoder.generate_from_concepts(
+        concepts, temperature=0.0, max_bytes_per_chunk=8, max_total_bytes=64
+    )
+    assert len(emitted) > 0
+    assert all(0 <= b < 256 for b in emitted)
+    assert len(bounds) <= 5
