@@ -23,6 +23,7 @@ from jepa_model.losses import (
     vicreg_var_cov_loss,
 )
 from jepa_model.model import ByteTextJEPA
+from jepa_model.optim import Muon, partition_muon_and_adamw_params
 
 
 def set_seed(seed: int) -> None:
@@ -78,8 +79,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=(0 if os.name == "nt" else 2))
     # Training
     p.add_argument("--steps", type=int, default=3000)
-    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--optimizer", type=str, default="muon", choices=["muon", "adamw"])
+    p.add_argument("--lr", type=float, default=3e-4, help="AdamW learning rate (and non-2D params under Muon)")
     p.add_argument("--min-lr", type=float, default=3e-5)
+    p.add_argument("--muon-lr", type=float, default=0.015, help="Muon learning rate for 2D hidden matrices")
+    p.add_argument("--muon-min-lr", type=float, default=0.0015)
     p.add_argument("--warmup-steps", type=int, default=150)
     p.add_argument("--n-max", type=int, default=8)
     p.add_argument("--num-rand-horizons", type=int, default=2)
@@ -168,12 +172,32 @@ def main() -> None:
     ).to(device)
 
     # Separate optimizers guarantee zero coupling between Phase 1 JEPA core and Phase 2 stop-grad probe
-    core_opt = torch.optim.AdamW(
-        model.core_parameters(),
-        lr=tcfg.lr,
-        betas=(0.9, 0.95),
-        weight_decay=tcfg.weight_decay,
-    )
+    core_optimizers: List[torch.optim.Optimizer] = []
+    muon_opt: Optional[Muon] = None
+    if args.optimizer == "muon":
+        muon_params, adamw_params = partition_muon_and_adamw_params(model)
+        print(
+            f"Optimizer: Muon ({sum(p.numel() for p in muon_params):,} params, lr={args.muon_lr}) + "
+            f"AdamW ({sum(p.numel() for p in adamw_params):,} params, lr={tcfg.lr})"
+        )
+        muon_opt = Muon(muon_params, lr=args.muon_lr, momentum=0.95, weight_decay=0.01)
+        adamw_opt = torch.optim.AdamW(
+            adamw_params,
+            lr=tcfg.lr,
+            betas=(0.9, 0.95),
+            weight_decay=tcfg.weight_decay,
+        )
+        core_optimizers = [muon_opt, adamw_opt]
+    else:
+        print(f"Optimizer: AdamW ({param_counts['core_total']:,} params, lr={tcfg.lr})")
+        adamw_opt = torch.optim.AdamW(
+            model.core_parameters(),
+            lr=tcfg.lr,
+            betas=(0.9, 0.95),
+            weight_decay=tcfg.weight_decay,
+        )
+        core_optimizers = [adamw_opt]
+
     ncm_opt = (
         torch.optim.AdamW(
             model.ncm_parameters(),
@@ -225,10 +249,17 @@ def main() -> None:
 
     for step in range(1, tcfg.total_steps + 1):
         lr = cosine_lr(step - 1, tcfg.total_steps, tcfg.warmup_steps, tcfg.lr, tcfg.min_lr)
-        for pg in core_opt.param_groups:
+        for pg in adamw_opt.param_groups:
             pg["lr"] = lr
+        muon_lr = cosine_lr(
+            step - 1, tcfg.total_steps, tcfg.warmup_steps, args.muon_lr, args.muon_min_lr
+        )
+        if muon_opt is not None:
+            for pg in muon_opt.param_groups:
+                pg["lr"] = muon_lr
 
-        core_opt.zero_grad(set_to_none=True)
+        for opt in core_optimizers:
+            opt.zero_grad(set_to_none=True)
         if ncm_opt is not None:
             ncm_opt.zero_grad(set_to_none=True)
 
@@ -321,15 +352,17 @@ def main() -> None:
             for k, v in step_scalars.items():
                 accum_metrics[k] = accum_metrics.get(k, 0.0) + v / tcfg.grad_accum_steps
 
-        # Optimizer step (JEPA core)
-        scaler_core.unscale_(core_opt)
+        # Optimizer step (JEPA core: Muon + AdamW, or AdamW only)
+        for opt in core_optimizers:
+            scaler_core.unscale_(opt)
         grad_norm_byte = module_grad_norm(model.byte_frontend)
         grad_norm_backbone = module_grad_norm(model.backbone)
         grad_norm_head = module_grad_norm(model.horizon_head)
         grad_norm_total = float(
             torch.nn.utils.clip_grad_norm_(model.core_parameters(), tcfg.grad_clip).item()
         )
-        scaler_core.step(core_opt)
+        for opt in core_optimizers:
+            scaler_core.step(opt)
         scaler_core.update()
 
         # EMA update of target frontend + backbone
@@ -353,6 +386,7 @@ def main() -> None:
             log_dict: Dict[str, object] = {
                 **accum_metrics,
                 "opt/lr": lr,
+                "opt/muon_lr": muon_lr if muon_opt is not None else 0.0,
                 "opt/ema_decay": ema_decay,
                 "opt/grad_norm_total": grad_norm_total,
                 "opt/grad_norm_byte": grad_norm_byte,
@@ -468,7 +502,7 @@ def main() -> None:
                     "model_config": asdict(mcfg),
                     "train_config": asdict(tcfg),
                     "model_state_dict": model.state_dict(),
-                    "core_opt_state_dict": core_opt.state_dict(),
+                    "core_opt_state_dicts": [opt.state_dict() for opt in core_optimizers],
                 },
                 ckpt_path,
             )

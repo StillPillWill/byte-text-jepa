@@ -240,3 +240,33 @@ def test_ncm_streaming_jbp_generation_runs():
     gen_bytes, sampled = gen.generate_parallel(jepa_h.detach(), valid, rvq, temperature=0.0)
     assert gen_bytes.shape == (B, L)
     assert [s.shape for s in sampled] == [(B, 4), (B, 16), (B, 64)]
+
+
+def test_muon_optimizer_partition_and_step():
+    from jepa_model.optim import Muon, partition_muon_and_adamw_params, zeropower_via_newtonschulz5
+
+    torch.manual_seed(8)
+    # Check Newton-Schulz orthogonality: X^T X approx I
+    G = torch.randn(32, 16)
+    O = zeropower_via_newtonschulz5(G, steps=5)
+    gram = O.T @ O
+    assert (gram - torch.eye(16)).abs().max().item() < 0.35
+
+    cfg = ModelConfig(d_byte=64, byte_num_heads=2, d_model=128, num_layers=4, num_heads=4, num_kv_heads=2, ffn_hidden=256)
+    model = ByteTextJEPA(cfg, include_ncm=True)
+    muon_p, adamw_p = partition_muon_and_adamw_params(model)
+    assert len(muon_p) > 0 and len(adamw_p) > 0
+    assert all(p.ndim == 2 for p in muon_p)
+
+    # Every core parameter is accounted for exactly once
+    core_ids = {id(p) for p in model.core_parameters()}
+    part_ids = {id(p) for p in muon_p} | {id(p) for p in adamw_p}
+    assert core_ids == part_ids
+
+    opt_m = Muon(muon_p, lr=0.015)
+    opt_a = torch.optim.AdamW(adamw_p, lr=3e-4)
+    out = model(torch.randint(0, 256, (4, 96)), horizons=[1])
+    loss, _ = multi_horizon_jepa_loss(out)
+    loss.backward()
+    opt_m.step()
+    opt_a.step()
