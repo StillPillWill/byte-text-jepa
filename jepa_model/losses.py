@@ -295,6 +295,34 @@ def compute_stability_diagnostics(out: JEPAForwardOutput) -> Dict[str, float]:
         diag["geom/effective_rank"] = float(eff_rank.item())
         diag["geom/effective_rank_ratio"] = float(eff_rank.item() / D)
 
+    # 1b. Document-level semantic geometry (catches regularizers that erase document means!)
+    # Computes ANOVA-style between-doc vs within-doc variance and document-mean SNR + effective rank.
+    if B >= 4:
+        v_f = valid.float()  # (B, K)
+        k_counts = v_f.sum(dim=1, keepdim=True).clamp(min=1.0)  # (B, 1)
+        doc_means = (h * v_f.unsqueeze(-1)).sum(dim=1) / k_counts  # (B, D)
+        doc_mean_norm = doc_means.norm(dim=-1).mean()
+        between_var = doc_means.var(dim=0, unbiased=False).mean()
+
+        # Within-document residual variance around each doc's own mean
+        resid = (h - doc_means.unsqueeze(1)) * v_f.unsqueeze(-1)
+        within_var = resid.pow(2).sum() / (v_f.sum().clamp(min=1.0) * float(D))
+        mean_k = k_counts.mean().clamp(min=1.0)
+        # Under pure i.i.d. noise (zero doc signal), Var(doc_mean) = within_var / mean_k -> SNR = 1.0.
+        # SNR < 1.0 means regularizer is actively crushing doc means! SNR >> 1.0 means strong doc semantics!
+        doc_snr = between_var / (within_var / mean_k).clamp(min=1e-8)
+
+        diag["geom/doc_mean_norm"] = float(doc_mean_norm.item())
+        diag["geom/between_doc_var"] = float(between_var.item())
+        diag["geom/within_doc_var"] = float(within_var.item())
+        diag["geom/doc_mean_snr"] = float(doc_snr.item())
+
+        dm_c = doc_means - doc_means.mean(dim=0, keepdim=True)
+        s_dm = torch.linalg.svdvals(dm_c)
+        p_dm = s_dm.pow(2) + 1e-12
+        p_dm = p_dm / p_dm.sum()
+        diag["geom/doc_mean_eff_rank"] = float(torch.exp(-(p_dm * torch.log(p_dm)).sum()).item())
+
     # 2. Consecutive chunk cosine similarity within same doc (prefix-copy detector)
     if K > 1:
         pair_v = valid[:, :-1] & valid[:, 1:]

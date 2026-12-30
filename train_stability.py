@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from jepa_model.config import ModelConfig, TrainConfig
 from jepa_model.data import build_code_dataloader, format_chunked_bytes
@@ -367,6 +368,40 @@ def main() -> None:
                 diag = compute_stability_diagnostics(last_out)
                 log_dict.update(diag)
 
+                # Online NCM zero-concept & predictive next-chunk ablation (verifies real JEPA bpb gain)
+                if tcfg.enable_ncm_probe and model.ncm_decoder is not None and last_bytes is not None:
+                    with torch.no_grad():
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                            z_logits, _ = model.ncm_decoder(
+                                torch.zeros_like(last_out.h_online),
+                                last_out.chunk_out.byte_to_chunk,
+                                last_bytes,
+                            )
+                        zero_bpb = float(
+                            F.cross_entropy(z_logits.reshape(-1, 256), last_bytes.reshape(-1)).item()
+                        ) / math.log(2.0)
+                        log_dict["probe/zero_concept_bpb"] = zero_bpb
+                        if "probe/byte_bpb" in accum_metrics:
+                            log_dict["probe/jepa_recon_gain_bpb"] = zero_bpb - accum_metrics["probe/byte_bpb"]
+
+                        if 1 in last_out.preds_by_horizon:
+                            pred_shifted = torch.cat(
+                                [last_out.h_online[:, :1, :], last_out.preds_by_horizon[1]], dim=1
+                            )
+                            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                                p_logits, _ = model.ncm_decoder(
+                                    pred_shifted.detach(),
+                                    last_out.chunk_out.byte_to_chunk,
+                                    last_bytes,
+                                )
+                            mask_k1 = last_out.chunk_out.byte_to_chunk >= 1
+                            if mask_k1.any():
+                                pred_bpb = float(
+                                    F.cross_entropy(p_logits[mask_k1], last_bytes[mask_k1]).item()
+                                ) / math.log(2.0)
+                                log_dict["probe/predictive_next_chunk_bpb"] = pred_bpb
+                                log_dict["probe/jepa_pred_gain_bpb"] = zero_bpb - pred_bpb
+
             if should_viz and wandb_run is not None and last_out is not None and last_bytes is not None:
                 import wandb
 
@@ -405,11 +440,17 @@ def main() -> None:
             if should_diag and "geom/effective_rank" in log_dict:
                 msg += (
                     f" | effRank={log_dict['geom/effective_rank']:.1f}/{mcfg.d_model} "
+                    f"docSNR={log_dict.get('geom/doc_mean_snr', 0.0):.2f} "
                     f"comp={log_dict['router/compression_ratio']:.2f}B/c "
                     f"gainCopy={log_dict.get('diag/gain_over_copy_h1', 0.0):.3f} "
                     f"retAcc={log_dict.get('diag/same_pos_retrieval_acc', 0.0):.3f} "
                     f"xDocCos={log_dict.get('geom/cos_sim_cross_doc_same_pos', 0.0):.3f}"
                 )
+                if "probe/jepa_recon_gain_bpb" in log_dict:
+                    msg += (
+                        f" jepaGain={log_dict['probe/jepa_recon_gain_bpb']:+.3f}bpb"
+                        f" predGain={log_dict.get('probe/jepa_pred_gain_bpb', 0.0):+.3f}bpb"
+                    )
             print(msg, flush=True)
 
             t_start = time.perf_counter()
