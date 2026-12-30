@@ -132,6 +132,7 @@ def build_code_dataloader(
     if num_workers > 0:
         kwargs["prefetch_factor"] = 4
         kwargs["persistent_workers"] = True
+        kwargs["multiprocessing_context"] = "spawn"
     return DataLoader(ds, **kwargs)
 
 
