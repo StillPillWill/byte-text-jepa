@@ -204,13 +204,39 @@ def test_end_to_end_forward_backward_and_diagnostics():
 
 
 def test_ncm_streaming_jbp_generation_runs():
+    """Verify paper-faithful Multiscale RVQ-VAE + Next-Scale Parallel NCM Generator."""
+    from jepa_model.ncm_decoder import MultiscaleRVQVAE, NextScaleNCMGenerator
+
     torch.manual_seed(7)
-    cfg = ModelConfig(d_byte=64, byte_num_heads=2, d_model=128, num_layers=4, num_heads=4, num_kv_heads=2, ffn_hidden=256)
-    model = ByteTextJEPA(cfg, include_ncm=True).eval()
-    concepts = torch.randn(1, 5, cfg.d_model)
-    emitted, bounds = model.ncm_decoder.generate_from_concepts(
-        concepts, temperature=0.0, max_bytes_per_chunk=8, max_total_bytes=64
+    B, L, D_jepa = 2, 64, 128
+    rvq = MultiscaleRVQVAE(vocab_size=256, dim=64, codebook_size=32, strides=(16, 4, 1))
+    gen = NextScaleNCMGenerator(
+        jepa_dim=D_jepa,
+        rvq_dim=64,
+        codebook_size=32,
+        strides=(16, 4, 1),
+        seq_len_bytes=L,
+        gen_dim=64,
+        num_layers=2,
+        num_heads=4,
     )
-    assert len(emitted) > 0
-    assert all(0 <= b < 256 for b in emitted)
-    assert len(bounds) <= 5
+
+    byte_ids = torch.randint(0, 256, (B, L))
+    byte_logits, commit_loss, indices, utils = rvq(byte_ids)
+    assert byte_logits.shape == (B, L, 256)
+    assert [idx.shape for idx in indices] == [(B, 4), (B, 16), (B, 64)]
+
+    jepa_h = torch.randn(B, 10, D_jepa, requires_grad=True)
+    valid = torch.ones(B, 10, dtype=torch.bool)
+    _, cum_states, _, _, _ = rvq.encode_multiscale(byte_ids)
+    scale_logits = gen(jepa_h, valid, cum_states)
+    assert [s.shape for s in scale_logits] == [(B, 4, 32), (B, 16, 32), (B, 64, 32)]
+
+    # Verify hard stop-gradient into JEPA concepts
+    sum(s.sum() for s in scale_logits).backward()
+    assert jepa_h.grad is None, "Gradient leaked into JEPA concepts from NextScaleNCMGenerator!"
+
+    # Verify 3-step parallel coarse-to-fine generation
+    gen_bytes, sampled = gen.generate_parallel(jepa_h.detach(), valid, rvq, temperature=0.0)
+    assert gen_bytes.shape == (B, L)
+    assert [s.shape for s in sampled] == [(B, 4), (B, 16), (B, 64)]
