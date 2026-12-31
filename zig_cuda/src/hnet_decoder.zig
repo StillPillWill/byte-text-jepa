@@ -283,16 +283,26 @@ pub const HNetRevDecoder = struct {
             if (jepa_grad_scale > 0.0) dh_byte_inout else null,
             @intCast(self.B), @intCast(self.L), @intCast(self.K_cap), D_BYTE, jepa_grad_scale,
         );
-        // Always update dechunk_proj.dw; optionally accumulate dx into JEPA's dh_online!
+        // Always update dechunk_proj.dw with scale=1.0; optionally accumulate dx into JEPA's dh_online with jepa_grad_scale!
         if (dh_online_inout != null and jepa_grad_scale > 0.0) {
-            // bwdPrecast with dx_accum=true accumulates directly into dh_online_inout!
+            const rows_k = self.B * self.K_cap;
             if (self.use_bf16) {
-                cuda.jepa_cast_f32_to_bf16(s, h_online, self.sc.x_bf16, @intCast(self.B * self.K_cap * self.d_jepa));
-                self.dechunk_proj.bwdPrecast(cublas, s, self.sc.x_bf16, self.d_dz_chunks, dh_online_inout, self.sc.dy_bf16, self.B * self.K_cap, jepa_grad_scale, true);
+                cuda.jepa_cast_f32_to_bf16(s, h_online, self.sc.x_bf16, @intCast(rows_k * self.d_jepa));
+                cuda.jepa_cast_f32_to_bf16(s, self.d_dz_chunks, self.sc.dy_bf16, @intCast(rows_k * D_BYTE));
+                _ = cuda.jepa_gemm_bf16_f32out(
+                    cublas, s, 1, 0,
+                    @intCast(self.d_jepa), D_BYTE, @intCast(rows_k),
+                    1.0, self.sc.x_bf16, self.sc.dy_bf16, 1.0, self.dechunk_proj.dw,
+                );
+                _ = cuda.jepa_gemm_bf16_f32out(
+                    cublas, s, 0, 1,
+                    @intCast(rows_k), @intCast(self.d_jepa), D_BYTE,
+                    jepa_grad_scale, self.sc.dy_bf16, self.dechunk_proj.w_bf16, 1.0, dh_online_inout.?,
+                );
             } else {
                 // FP32 fallback: dW with scale=1, dx accumulated with jepa_grad_scale
-                _ = cuda.jepa_gemm_f32(cublas, s, 1, 0, @intCast(self.d_jepa), D_BYTE, @intCast(self.B * self.K_cap), 1.0, h_online, self.d_dz_chunks, 1.0, self.dechunk_proj.dw);
-                _ = cuda.jepa_gemm_f32(cublas, s, 0, 1, @intCast(self.B * self.K_cap), @intCast(self.d_jepa), D_BYTE, jepa_grad_scale, self.d_dz_chunks, self.dechunk_proj.w, 1.0, dh_online_inout.?);
+                _ = cuda.jepa_gemm_f32(cublas, s, 1, 0, @intCast(self.d_jepa), D_BYTE, @intCast(rows_k), 1.0, h_online, self.d_dz_chunks, 1.0, self.dechunk_proj.dw);
+                _ = cuda.jepa_gemm_f32(cublas, s, 0, 1, @intCast(rows_k), @intCast(self.d_jepa), D_BYTE, jepa_grad_scale, self.d_dz_chunks, self.dechunk_proj.w, 1.0, dh_online_inout.?);
             }
         } else {
             self.dechunk_proj.bwd(cublas, s, h_online, self.d_dz_chunks, null, self.sc.x_bf16, self.sc.dy_bf16, self.B * self.K_cap, self.use_bf16);

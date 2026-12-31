@@ -291,6 +291,23 @@ pub fn main() !void {
                 model.syncEmaFromOnline(compute_stream);
             } else |_| {}
 
+            // Restore learned 4-horizon embeddings sidecar if present (prevents restart re-warmup!)
+            const hemb_path = try std.fmt.allocPrint(allocator, "{s}/horizon_emb_latest.bin", .{cli.ckpt_dir});
+            defer allocator.free(hemb_path);
+            if (std.fs.cwd().openFile(hemb_path, .{})) |hf| {
+                defer hf.close();
+                const hemb_n = 4 * D;
+                const h_buf = try allocator.alloc(f32, 3 * hemb_n);
+                defer allocator.free(h_buf);
+                if ((hf.readAll(std.mem.sliceAsBytes(h_buf)) catch 0) == 3 * hemb_n * @sizeOf(f32)) {
+                    cuda.memcpyH2D(model.horizon_emb, h_buf.ptr, hemb_n * @sizeOf(f32), compute_stream);
+                    cuda.memcpyH2D(model.m_horizon_emb, h_buf.ptr + hemb_n, hemb_n * @sizeOf(f32), compute_stream);
+                    cuda.memcpyH2D(model.v_horizon_emb, h_buf.ptr + 2 * hemb_n, hemb_n * @sizeOf(f32), compute_stream);
+                    cuda.sync(compute_stream);
+                    std.debug.print("[ckpt] Restored learned 4-horizon embeddings from {s}\n", .{hemb_path});
+                }
+            } else |_| {}
+
             const dec_latest = try std.fmt.allocPrint(allocator, "{s}/hnet_dec_latest.bin", .{cli.ckpt_dir});
             defer allocator.free(dec_latest);
             if (ckpt_mod.loadIntoDevice(allocator, dec_latest, dw_ptr, hnet_dec.weightFloats(), do_ptr, hnet_dec.optFloats(), compute_stream)) |dhdr| {
@@ -640,20 +657,22 @@ pub fn main() !void {
             var gen_k_cur: usize = 0;
             while (gen_pos < 256) {
                 const L_cur = gen_pos + 1;
-                gen_seq[gen_pos] = 0; // causal placeholder (never seen by byte[t-1] or chunks<t!)
-                cuda.memcpyH2D(d_gen_bytes, &gen_seq, L_cur, compute_stream);
-                const g_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_gen_bytes, 1, L_cur, false);
                 if (burst_len >= hnet_dec_mod.HNetRevDecoder.MAX_EMIT) {
-                    // Refresh 124.4M JEPA concept states!
-                    model.router_q.fwd(cublas, compute_stream, g_hb, d_rq, model.byte_sc.x_bf16, L_cur, cfg.use_bf16);
-                    model.router_k.fwd(cublas, compute_stream, g_hb, d_rk, model.byte_sc.x_bf16, L_cur, cfg.use_bf16);
-                    gen_k_cur = @min(K_cap, @max(16, (L_cur + 3) / 4));
-                    cuda.jepa_hnet_route_and_pack(compute_stream, g_hb, d_rq, d_rk, d_probs, d_bmask, d_packed, d_chunk_conf, d_chunk_ends, d_valid, d_counts, 1, @intCast(L_cur), @intCast(D_b), @intCast(gen_k_cur));
+                    // Refresh 124.4M JEPA concept states on REAL committed bytes [0..gen_pos) ONLY (never the 0 placeholder!)
+                    cuda.memcpyH2D(d_gen_bytes, &gen_seq, gen_pos, compute_stream);
+                    const j_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_gen_bytes, 1, gen_pos, false);
+                    model.router_q.fwd(cublas, compute_stream, j_hb, d_rq, model.byte_sc.x_bf16, gen_pos, cfg.use_bf16);
+                    model.router_k.fwd(cublas, compute_stream, j_hb, d_rk, model.byte_sc.x_bf16, gen_pos, cfg.use_bf16);
+                    gen_k_cur = @min(K_cap, @max(16, (gen_pos + 3) / 4));
+                    cuda.jepa_hnet_route_and_pack(compute_stream, j_hb, d_rq, d_rk, d_probs, d_bmask, d_packed, d_chunk_conf, d_chunk_ends, d_valid, d_counts, 1, @intCast(gen_pos), @intCast(D_b), @intCast(gen_k_cur));
                     model.chunk_proj.fwd(cublas, compute_stream, d_packed, model.online_inputs[0], model.wk.x_bf16, gen_k_cur, cfg.use_bf16);
                     model.forwardBackboneOnline(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, 1, gen_k_cur, false);
                     jepa_bursts += 1;
                     burst_len = 0;
                 }
+                gen_seq[gen_pos] = 0; // causal placeholder (never seen by byte[t-1] or chunks<t!)
+                cuda.memcpyH2D(d_gen_bytes, &gen_seq, L_cur, compute_stream);
+                const g_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_gen_bytes, 1, L_cur, false);
                 const pred_res = hnet_dec.predictNextByte(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, g_hb, L_cur, gen_k_cur, 0.70, rand);
                 gen_seq[gen_pos] = pred_res.byte;
                 gen_pos += 1;
@@ -677,6 +696,25 @@ pub fn main() !void {
                 rng_s, w_ptr, model.weightFloats(), o_ptr, model.optFloats(),
                 compute_stream, cli.enable_gdrive, preempted,
             );
+            // Save learned 4-horizon embeddings sidecar atomically (36 KB)
+            {
+                const hemb_n = 4 * D;
+                const h_buf = try allocator.alloc(f32, 3 * hemb_n);
+                defer allocator.free(h_buf);
+                cuda.memcpyD2H(h_buf.ptr, model.horizon_emb, hemb_n * @sizeOf(f32), compute_stream);
+                cuda.memcpyD2H(h_buf.ptr + hemb_n, model.m_horizon_emb, hemb_n * @sizeOf(f32), compute_stream);
+                cuda.memcpyD2H(h_buf.ptr + 2 * hemb_n, model.v_horizon_emb, hemb_n * @sizeOf(f32), compute_stream);
+                cuda.sync(compute_stream);
+                const hemb_tmp = try std.fmt.allocPrint(allocator, "{s}/horizon_emb_latest.bin.tmp", .{cli.ckpt_dir});
+                defer allocator.free(hemb_tmp);
+                const hemb_dst = try std.fmt.allocPrint(allocator, "{s}/horizon_emb_latest.bin", .{cli.ckpt_dir});
+                defer allocator.free(hemb_dst);
+                if (std.fs.cwd().createFile(hemb_tmp, .{})) |hf| {
+                    hf.writeAll(std.mem.sliceAsBytes(h_buf)) catch {};
+                    hf.close();
+                    std.fs.cwd().rename(hemb_tmp, hemb_dst) catch {};
+                } else |_| {}
+            }
             try ckpt_mod.saveAtomicAndBackup(
                 allocator, cli.ckpt_dir, "hnet_dec", 3, dec_age + 1, hnet_dec_mod.HNetRevDecoder.D_BYTE, hnet_dec_mod.HNetRevDecoder.NUM_LAYERS, last_val_acc,
                 rng_s, dw_ptr, hnet_dec.weightFloats(), do_ptr, hnet_dec.optFloats(),

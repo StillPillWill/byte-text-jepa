@@ -1002,10 +1002,12 @@ pub const JepaFullModel = struct {
         lr_muon: f32, lr_adamw: f32, mom: f32, step1: usize, ema_decay: f32,
     ) bool {
         const wf: c_int = @intCast(self.weightFloats());
+        const hemb_n: c_int = @intCast(4 * self.cfg.d_model);
         const g_ptr: [*]f32 = @ptrCast(@alignCast(self.g_arena.base));
         cuda.memsetZero(d_norm_sq, @sizeOf(f32), s);
         cuda.memsetZero(d_nonfinite, @sizeOf(i32), s);
         cuda.jepa_grad_norm_sq_accum(s, g_ptr, d_norm_sq, d_nonfinite, wf);
+        cuda.jepa_grad_norm_sq_accum(s, self.d_horizon_emb, d_norm_sq, d_nonfinite, hemb_n);
 
         // Hard NaN/Inf guard: NEVER apply nonfinite gradients to master weights!
         var h_nf: i32 = 0;
@@ -1019,6 +1021,7 @@ pub const JepaFullModel = struct {
         }
 
         cuda.jepa_grad_clip_scale(s, g_ptr, d_norm_sq, wf, self.cfg.max_grad_norm);
+        cuda.jepa_grad_clip_scale(s, self.d_horizon_emb, d_norm_sq, hemb_n, self.cfg.max_grad_norm);
 
         cuda.jepa_adamw_step(s, self.emb_table, self.demb_table, self.m_emb, self.v_emb, @intCast(self.cfg.vocab_size * self.cfg.d_byte), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
         for (self.byte_layers) |ly| {

@@ -39,7 +39,8 @@ __global__ void k_qsa_gqa_fwd_flash(
     int hkv = hq / groups;
 
     bool q_active = (t < L) && (valid_mask == nullptr || valid_mask[(size_t)b * L + t]);
-    const float scale = rsqrtf((float)HD);
+    // q and k are unit L2-normalized (||q||=||k||=1), so sqrt(HD)*(q.k) == RMSNorm(q).RMSNorm(k)/sqrt(HD) in [-5.66, +5.66]!
+    const float scale = sqrtf((float)HD);
     float qd = q_active ? q[((size_t)bhq * L + t) * HD + d] : 0.0f;
 
     const float* k_base = k + ((size_t)b * H_kv + hkv) * L * HD;
@@ -124,7 +125,7 @@ __global__ void k_qsa_gqa_bwd_dq(
     int hkv = hq / groups;
 
     bool q_active = (t < L) && (valid_mask == nullptr || valid_mask[(size_t)b * L + t]);
-    const float scale = rsqrtf((float)HD);
+    const float scale = sqrtf((float)HD);
 
     size_t q_off = ((size_t)bhq * L + (t < L ? t : 0)) * HD;
     float qd = q_active ? q[q_off + d] : 0.0f;
@@ -211,7 +212,7 @@ __global__ void k_qsa_gqa_bwd_dkv(
     int groups = H_q / H_kv;
 
     bool kv_active = (s < L) && (valid_mask == nullptr || valid_mask[(size_t)b * L + s]);
-    const float scale = rsqrtf((float)HD);
+    const float scale = sqrtf((float)HD);
 
     size_t kv_off = ((size_t)bhkv * L + (s < L ? s : 0)) * HD;
     float kd = kv_active ? k[kv_off + d] : 0.0f;
