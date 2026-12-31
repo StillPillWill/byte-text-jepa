@@ -90,6 +90,16 @@ pub extern "c" fn jepa_embedding_fwd(stream: Stream, byte_ids: [*]const u8, tabl
 pub extern "c" fn jepa_embedding_bwd(stream: Stream, byte_ids: [*]const u8, dout: [*]const f32, dtable: [*]f32, N: c_int, D: c_int) void;
 
 pub extern "c" fn jepa_add_inplace(stream: Stream, a: [*]f32, b: [*]const f32, n: c_int) void;
+pub extern "c" fn jepa_sub_inplace(stream: Stream, a: [*]f32, b: [*]const f32, n: c_int) void;
+pub extern "c" fn jepa_add_row_bias_fwd(stream: Stream, x: [*]const f32, bias_row: [*]const f32, out: [*]f32, B: c_int, D: c_int) void;
+pub extern "c" fn jepa_add_row_bias_bwd(stream: Stream, dx: [*]const f32, dbias_row: [*]f32, B: c_int, D: c_int, scale: f32) void;
+pub extern "c" fn jepa_add_pos_emb_fwd(stream: Stream, x: [*]f32, pos_emb: [*]const f32, B: c_int, L: c_int, D: c_int) void;
+pub extern "c" fn jepa_add_pos_emb_bwd(stream: Stream, dx: [*]const f32, dpos_emb: [*]f32, B: c_int, L: c_int, D: c_int) void;
+pub extern "c" fn jepa_gather_i32_emb_fwd(stream: Stream, ids: [*]const i32, table: [*]const f32, out: [*]f32, N: c_int, D: c_int) void;
+pub extern "c" fn jepa_gather_i32_emb_bwd(stream: Stream, ids: [*]const i32, dout: [*]const f32, dtable: [*]f32, N: c_int, D: c_int) void;
+pub extern "c" fn jepa_u8_to_i32(stream: Stream, src: [*]const u8, dst: [*]i32, n: c_int) void;
+pub extern "c" fn jepa_argmax_rows(stream: Stream, logits: [*]const f32, out_ids: [*]i32, N: c_int, V: c_int) void;
+pub extern "c" fn jepa_ema_update(stream: Stream, ema: [*]f32, src: [*]const f32, n: c_int, decay: f32) void;
 pub extern "c" fn jepa_qkv_split_bhl(stream: Stream, qkv: [*]const f32, q: [*]f32, k: [*]f32, v: [*]f32, B: c_int, L: c_int, H: c_int) void;
 pub extern "c" fn jepa_qkv_merge_bhl(stream: Stream, dq: [*]const f32, dk: [*]const f32, dv: [*]const f32, dqkv: [*]f32, B: c_int, L: c_int, H: c_int) void;
 pub extern "c" fn jepa_l2norm_hd32_fwd(stream: Stream, x: [*]const f32, y: [*]f32, N_vecs: c_int, eps: f32) void;
@@ -110,7 +120,7 @@ pub extern "c" fn jepa_scatter_add_block_slice(stream: Stream, grad: [*]const f3
 pub extern "c" fn jepa_deltanet_sram_fwd(
     stream: Stream,
     q: [*]const f32, k: [*]const f32, v: [*]const f32, g: [*]const f32, beta: [*]const f32,
-    valid_mask: ?[*]const u8, out: [*]f32, final_state: ?[*]f32, state_ckpts: ?[*]f32,
+    valid_mask: ?[*]const u8, out: [*]f32, final_state: ?[*]f32, state_ckpts: ?[*]u16,
     B: c_int, H: c_int, L: c_int,
 ) void;
 
@@ -119,14 +129,14 @@ pub extern "c" fn jepa_deltanet_fused_fwd(
     q_raw: [*]const f32, k_raw: [*]const f32, v: [*]const f32, z: [*]const f32,
     a_in: [*]const f32, b_in: [*]const f32,
     A_log: [*]const f32, dt_bias: [*]const f32, norm_w: [*]const f32,
-    valid_mask: ?[*]const u8, out_gated: [*]f32, state_ckpts: ?[*]f32,
+    valid_mask: ?[*]const u8, out_gated: [*]f32, state_ckpts: ?[*]u16,
     B: c_int, H: c_int, L: c_int, rms_eps: f32,
 ) void;
 
 pub extern "c" fn jepa_deltanet_sram_bwd(
     stream: Stream,
     dout: [*]const f32, q: [*]const f32, k: [*]const f32, v: [*]const f32, g: [*]const f32, beta: [*]const f32,
-    valid_mask: ?[*]const u8, state_ckpts: [*]const f32,
+    valid_mask: ?[*]const u8, state_ckpts: [*]const u16,
     dq: [*]f32, dk: [*]f32, dv: [*]f32, dg: [*]f32, dbeta: [*]f32,
     B: c_int, H: c_int, L: c_int,
 ) void;
@@ -185,6 +195,15 @@ pub extern "c" fn jepa_infonce_fwd_bwd(
     pred: [*]const f32, tgt: [*]const f32, dpred: [*]f32, dtgt: ?[*]f32,
     out_loss: [*]f32, out_acc: [*]f32, scratch: [*]f32,
     B: c_int, D: c_int, temp: f32, cosine_weight: f32,
+) void;
+
+pub extern "c" fn jepa_infonce_pool_fwd_bwd(
+    cublas: CublasHandle, stream: Stream,
+    pred: [*]const f32, pool: [*]const f32, dpred: ?[*]f32,
+    out_loss: [*]f32, out_acc: [*]f32, out_indoc_acc: ?[*]f32,
+    scratch: [*]f32,
+    B: c_int, N_pool: c_int, M_blocks: c_int, block_j: c_int, D: c_int,
+    temp: f32, cosine_weight: f32,
 ) void;
 
 pub extern "c" fn jepa_vicreg_var_cov_fwd_bwd(
@@ -253,7 +272,13 @@ pub extern "c" fn jepa_cross_entropy_fwd_bwd(
 ) void;
 
 pub extern "c" fn jepa_downsample_avg_1d(stream: Stream, in: [*]const f32, out: [*]f32, B: c_int, L_in: c_int, D: c_int, stride: c_int) void;
+pub extern "c" fn jepa_downsample_avg_bwd_1d(stream: Stream, dout: [*]const f32, din: [*]f32, B: c_int, L_in: c_int, D: c_int, stride: c_int) void;
 pub extern "c" fn jepa_upsample_add_1d(stream: Stream, coarse: [*]const f32, fine_acc: [*]f32, B: c_int, L_fine: c_int, D: c_int, stride: c_int) void;
+pub extern "c" fn jepa_upsample_add_bwd_1d(stream: Stream, dfine: [*]const f32, dcoarse: [*]f32, B: c_int, L_fine: c_int, D: c_int, stride: c_int) void;
+pub extern "c" fn jepa_ncm_pack_seq(stream: Stream, cond: [*]const f32, s_proj: [*]const f32, pos_emb: [*]const f32, seq_out: [*]f32, B: c_int, L_seq: c_int, s0_len: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_unpack_grad(stream: Stream, dseq: [*]const f32, dcond: [*]f32, ds_proj: ?[*]f32, dpos_emb: ?[*]f32, B: c_int, L_seq: c_int, s0_len: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_strip_prefix(stream: Stream, seq_in: [*]const f32, out_no_prefix: [*]f32, B: c_int, L_seq: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_pad_prefix_grad(stream: Stream, dout_no_prefix: [*]const f32, dseq_out: [*]f32, B: c_int, L_seq: c_int, D: c_int) void;
 
 // =========================================================================
 // Helpers: Streams, Memory Info, Pinned Host Buffers, Bump DeviceArena

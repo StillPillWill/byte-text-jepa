@@ -6,6 +6,7 @@ pub const TrainStage = enum {
     ncm_gen,
     all,
     bench,
+    profile,
 };
 
 pub const ModelConfig = struct {
@@ -30,15 +31,17 @@ pub const ModelConfig = struct {
     ffn_hidden: usize = 2048, // multiple of 128 for Tensor Cores
 
     // Zero-overlap multi-block Siamese InfoNCE + light VICReg floor
-    seq_len: usize = 1024,
-    num_blocks: usize = 8, // 8 x 128B blocks -> 28 zero-overlap (i, j) pairs/doc!
-    batch_size: usize = 32, // 32 x 4 grad_accum = 128 docs/step (131 KB/step)
-    grad_accum: usize = 4,
+    seq_len: usize = 2048,
+    num_blocks: usize = 16, // 16 x 128B blocks -> 1n, 2n, 4n, 8n (128B..1024B) zero-overlap!
+    batch_size: usize = 16, // 16 x 8 grad_accum = 128 docs/step (262 KB/step)
+    grad_accum: usize = 8,
     temp: f32 = 0.10,
     cosine_weight: f32 = 0.15,
     vicreg_var_weight: f32 = 0.10,
-    vicreg_cov_weight: f32 = 0.005,
-    ratio_loss_weight: f32 = 0.10,
+    vicreg_cov_weight: f32 = 0.015,
+    ratio_loss_weight: f32 = 0.30,
+    ema_decay: f32 = 0.992,
+    ncm_grad_weight: f32 = 0.35, // joint-grad flow from concurrent NCM -> JEPA backbone (hot-swappable!)
 
     // =========================================================================
     // Phase 2: Scaled-Up Multiscale NCM Decoder (~70.5M params, ~12x v0.1!)
@@ -83,8 +86,9 @@ pub const ModelConfig = struct {
     }
 
     pub fn kCap(self: ModelConfig) usize {
-        // ~6 B/c -> ~171 chunks for 1024B; 208 gives +22% headroom while trimming 19% dead padding!
+        // ~6 B/c -> ~171 chunks for 1024B (cap 208), ~341 for 2048B (cap 416); mult of 4!
         if (self.seq_len == 1024) return 208;
+        if (self.seq_len == 2048) return 416;
         return @max(64, self.seq_len / 4);
     }
 

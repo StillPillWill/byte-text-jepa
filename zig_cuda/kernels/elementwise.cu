@@ -173,7 +173,10 @@ __global__ void k_rmsnorm_bwd_dx_f4(
     }
 }
 
-__global__ void k_rmsnorm_bwd_dw(
+/* Coalesced 128-byte tiled RMSNorm backward dweight:
+ *   blockIdx.x = 32 contiguous features (lane 0..31 -> 100% coalesced!)
+ *   blockIdx.y = 0..3 (4-way row split -> 96 blocks on 82 SMs, only 4 atomics/d!) */
+__global__ void k_rmsnorm_bwd_dw_coalesced(
     const float* __restrict__ dout,
     const float* __restrict__ x,
     const float* __restrict__ inv_rms,
@@ -181,22 +184,26 @@ __global__ void k_rmsnorm_bwd_dw(
     int rows,
     int dim
 ) {
-    int d = blockIdx.x;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int d = blockIdx.x * 32 + lane;
     if (d >= dim) return;
+
+    int stride = gridDim.y * 4;
+    int r_start = blockIdx.y * 4 + wid;
     float sum = 0.0f;
-    for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    for (int r = r_start; r < rows; r += stride) {
         size_t off = (size_t)r * dim + d;
         sum += dout[off] * x[off] * inv_rms[r];
     }
-    __shared__ float smem[8];
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    sum = warp_reduce_sum(sum);
-    if (lane == 0) smem[wid] = sum;
+
+    __shared__ float smem[4][32];
+    smem[wid][lane] = sum;
     __syncthreads();
-    int nw = blockDim.x >> 5;
-    float tot = (threadIdx.x < nw) ? smem[lane] : 0.0f;
-    if (wid == 0) tot = warp_reduce_sum(tot);
-    if (threadIdx.x == 0) dw[d] += tot; // 1 block per d -> ZERO atomics!
+    if (wid == 0) {
+        float tot = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+        atomicAdd(&dw[d], tot);
+    }
 }
 
 void jepa_rmsnorm_fwd(
@@ -224,7 +231,8 @@ void jepa_rmsnorm_bwd(
     cudaStream_t s = (cudaStream_t)stream;
     int threads = (dim <= 256) ? 64 : 128;
     k_rmsnorm_bwd_dx_f4<<<rows, threads, 0, s>>>(dout, x, weight, inv_rms, dx, rows, dim);
-    k_rmsnorm_bwd_dw<<<dim, 256, 0, s>>>(dout, x, inv_rms, dweight, rows, dim);
+    dim3 dw_grid((dim + 31) / 32, 4);
+    k_rmsnorm_bwd_dw_coalesced<<<dw_grid, 128, 0, s>>>(dout, x, inv_rms, dweight, rows, dim);
 }
 
 /* =========================================================================
@@ -295,28 +303,84 @@ void jepa_swiglu_bwd(
 }
 
 /* =========================================================================
- * 3. Fused FP32 <-> BF16 Cast (for RTX 3090 142 TFLOPS Tensor Core GEMMs)
+ * 3. Vectorized float4 <-> BF16 Cast (4x memory throughput on RTX 3090!)
  * ========================================================================= */
-__global__ void k_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
+__global__ void k_f32_to_bf16_f4(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
+    int n4 = n >> 2;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    __nv_bfloat16 b = __float2bfloat16(src[i]);
-    dst[i] = *reinterpret_cast<uint16_t*>(&b);
+    if (i < n4) {
+        float4 v = reinterpret_cast<const float4*>(src)[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 packed;
+        packed.x = *reinterpret_cast<uint32_t*>(&b0);
+        packed.y = *reinterpret_cast<uint32_t*>(&b1);
+        reinterpret_cast<uint2*>(dst)[i] = packed;
+#else
+        __nv_bfloat16 b0 = __float2bfloat16(v.x);
+        __nv_bfloat16 b1 = __float2bfloat16(v.y);
+        __nv_bfloat16 b2 = __float2bfloat16(v.z);
+        __nv_bfloat16 b3 = __float2bfloat16(v.w);
+        uint16_t u0 = *reinterpret_cast<uint16_t*>(&b0);
+        uint16_t u1 = *reinterpret_cast<uint16_t*>(&b1);
+        uint16_t u2 = *reinterpret_cast<uint16_t*>(&b2);
+        uint16_t u3 = *reinterpret_cast<uint16_t*>(&b3);
+        uint2 packed;
+        packed.x = (uint32_t)u0 | ((uint32_t)u1 << 16);
+        packed.y = (uint32_t)u2 | ((uint32_t)u3 << 16);
+        reinterpret_cast<uint2*>(dst)[i] = packed;
+#endif
+    }
+    int tail = n4 << 2;
+    if (blockIdx.x == 0 && threadIdx.x < (n - tail)) {
+        __nv_bfloat16 b = __float2bfloat16(src[tail + threadIdx.x]);
+        dst[tail + threadIdx.x] = *reinterpret_cast<uint16_t*>(&b);
+    }
 }
 
-__global__ void k_bf16_to_f32(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
+__global__ void k_bf16_to_f32_f4(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
+    int n4 = n >> 2;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16*>(&src[i]);
-    dst[i] = __bfloat162float(b);
+    if (i < n4) {
+        uint2 packed = reinterpret_cast<const uint2*>(src)[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        __nv_bfloat162 b0 = *reinterpret_cast<__nv_bfloat162*>(&packed.x);
+        __nv_bfloat162 b1 = *reinterpret_cast<__nv_bfloat162*>(&packed.y);
+        float2 f0 = __bfloat1622float2(b0);
+        float2 f1 = __bfloat1622float2(b1);
+        reinterpret_cast<float4*>(dst)[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+#else
+        uint16_t u0 = (uint16_t)(packed.x & 0xffffu);
+        uint16_t u1 = (uint16_t)(packed.x >> 16);
+        uint16_t u2 = (uint16_t)(packed.y & 0xffffu);
+        uint16_t u3 = (uint16_t)(packed.y >> 16);
+        float f0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u0));
+        float f1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u1));
+        float f2 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u2));
+        float f3 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u3));
+        reinterpret_cast<float4*>(dst)[i] = make_float4(f0, f1, f2, f3);
+#endif
+    }
+    int tail = n4 << 2;
+    if (blockIdx.x == 0 && threadIdx.x < (n - tail)) {
+        __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16*>(&src[tail + threadIdx.x]);
+        dst[tail + threadIdx.x] = __bfloat162float(b);
+    }
 }
 
 void jepa_cast_f32_to_bf16(jepa_stream_t stream, const float* src, uint16_t* dst, int n) {
-    k_f32_to_bf16<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, n);
+    int n4 = n >> 2;
+    int blocks = (n4 + 255) / 256;
+    if (blocks < 1) blocks = 1;
+    k_f32_to_bf16_f4<<<blocks, 256, 0, (cudaStream_t)stream>>>(src, dst, n);
 }
 
 void jepa_cast_bf16_to_f32(jepa_stream_t stream, const uint16_t* src, float* dst, int n) {
-    k_bf16_to_f32<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, n);
+    int n4 = n >> 2;
+    int blocks = (n4 + 255) / 256;
+    if (blocks < 1) blocks = 1;
+    k_bf16_to_f32_f4<<<blocks, 256, 0, (cudaStream_t)stream>>>(src, dst, n);
 }
 
 /* =========================================================================
@@ -345,15 +409,18 @@ __global__ void k_causal_conv1d_silu_fwd(
     out[idx] = fast_silu(acc);
 }
 
-/* ZERO-ATOMIC SRAM Causal Depthwise Conv1d (kernel=4) + SiLU Backward!
- *   1 block per channel c (C = 768..2304 blocks -> 100% SM saturation, ZERO global atomics!)
- *   Loads w[c,0..3] & bias[c] ONCE into registers, caches sequence in 8 KB SRAM, reverses stencil for dx! */
-__global__ void k_causal_conv1d_silu_bwd_zero_atomic(
+/* 100% COALESCED Single-Pass Shift-Register Causal Conv1d (k=4) + SiLU Backward!
+ *   - lane = 0..31 handles 32 CONTIGUOUS channels c -> 128-byte coalesced HBM loads/stores!
+ *   - 4-tap shift register in registers -> ZERO sequence shared memory!
+ *   - blockIdx.y = 0..3 x 4 warps = 16 parallel batch partitions -> saturates 82 SMs, <=4 atomics/c! */
+__global__ void k_causal_conv1d_silu_bwd_coalesced(
     const float* __restrict__ dout, const float* __restrict__ x, const float* __restrict__ w,
     const float* __restrict__ b, float* __restrict__ dx, float* __restrict__ dw,
     float* __restrict__ db, int B, int L, int C
 ) {
-    int c = blockIdx.x;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int c = blockIdx.x * 32 + lane;
     if (c >= C) return;
 
     float w0 = w[(size_t)c * 4 + 0];
@@ -362,84 +429,57 @@ __global__ void k_causal_conv1d_silu_bwd_zero_atomic(
     float w3 = w[(size_t)c * 4 + 3];
     float bc = b[c];
 
-    extern __shared__ float smem[];
-    float* s_x = smem;              // L + 3 floats (3 leading zeros + L inputs)
-    float* s_dpre = s_x + (L + 3);  // L + 3 floats (L dpre + 3 trailing zeros)
-
-    if (threadIdx.x < 3) {
-        s_x[threadIdx.x] = 0.0f;
-        s_dpre[L + threadIdx.x] = 0.0f;
-    }
-
     float acc_db = 0.0f, acc_dw0 = 0.0f, acc_dw1 = 0.0f, acc_dw2 = 0.0f, acc_dw3 = 0.0f;
+    int stride = gridDim.y * 4;
+    int b_start = blockIdx.y * 4 + wid;
 
-    for (int batch = 0; batch < B; ++batch) {
+    for (int batch = b_start; batch < B; batch += stride) {
         size_t base = (size_t)batch * L * C + c;
-        for (int t = threadIdx.x; t < L; t += blockDim.x) {
-            s_x[t + 3] = x[base + (size_t)t * C];
-        }
-        __syncthreads();
+        float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+        float dp3 = 0.0f, dp2 = 0.0f, dp1 = 0.0f;
 
-        for (int t = threadIdx.x; t < L; t += blockDim.x) {
-            float x0 = s_x[t + 0], x1 = s_x[t + 1], x2 = s_x[t + 2], x3 = s_x[t + 3];
+        for (int t = 0; t < L; ++t) {
+            x0 = x1; x1 = x2; x2 = x3;
+            x3 = x[base + (size_t)t * C];
             float pre = bc + x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
             float sig = 1.0f / (1.0f + expf(-pre));
             float dpre = dout[base + (size_t)t * C] * sig * (1.0f + pre * (1.0f - sig));
-            s_dpre[t] = dpre;
-            acc_db += dpre;
+
+            acc_db  += dpre;
             acc_dw0 += dpre * x0;
             acc_dw1 += dpre * x1;
             acc_dw2 += dpre * x2;
             acc_dw3 += dpre * x3;
-        }
-        __syncthreads();
 
-        // Direct non-atomic reversed 4-tap stencil for dx!
-        for (int t = threadIdx.x; t < L; t += blockDim.x) {
-            dx[base + (size_t)t * C] =
-                s_dpre[t + 3] * w0 +
-                s_dpre[t + 2] * w1 +
-                s_dpre[t + 1] * w2 +
-                s_dpre[t + 0] * w3;
+            if (t >= 3) {
+                dx[base + (size_t)(t - 3) * C] = dp3 * w3 + dp2 * w2 + dp1 * w1 + dpre * w0;
+            }
+            dp3 = dp2; dp2 = dp1; dp1 = dpre;
         }
-        __syncthreads();
+        // Flush final min(3, L) elements (dpre[>=L] == 0)
+        #pragma unroll
+        for (int tail = 0; tail < 3; ++tail) {
+            int s = L - 3 + tail;
+            if (s >= 0) {
+                dx[base + (size_t)s * C] = dp3 * w3 + dp2 * w2 + dp1 * w1;
+            }
+            dp3 = dp2; dp2 = dp1; dp1 = 0.0f;
+        }
     }
 
-    // Block-reduce 5 scalars in registers -> 5 single non-atomic writes!
-    __shared__ float rbuf[5][8];
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    acc_db  = warp_reduce_sum(acc_db);
-    acc_dw0 = warp_reduce_sum(acc_dw0);
-    acc_dw1 = warp_reduce_sum(acc_dw1);
-    acc_dw2 = warp_reduce_sum(acc_dw2);
-    acc_dw3 = warp_reduce_sum(acc_dw3);
-    if (lane == 0) {
-        rbuf[0][wid] = acc_db;
-        rbuf[1][wid] = acc_dw0;
-        rbuf[2][wid] = acc_dw1;
-        rbuf[3][wid] = acc_dw2;
-        rbuf[4][wid] = acc_dw3;
-    }
+    __shared__ float s_acc[5][4][32];
+    s_acc[0][wid][lane] = acc_db;
+    s_acc[1][wid][lane] = acc_dw0;
+    s_acc[2][wid][lane] = acc_dw1;
+    s_acc[3][wid][lane] = acc_dw2;
+    s_acc[4][wid][lane] = acc_dw3;
     __syncthreads();
-    int nw = blockDim.x >> 5;
     if (wid == 0) {
-        float v0 = (lane < nw) ? rbuf[0][lane] : 0.0f;
-        float v1 = (lane < nw) ? rbuf[1][lane] : 0.0f;
-        float v2 = (lane < nw) ? rbuf[2][lane] : 0.0f;
-        float v3 = (lane < nw) ? rbuf[3][lane] : 0.0f;
-        float v4 = (lane < nw) ? rbuf[4][lane] : 0.0f;
-        v0 = warp_reduce_sum(v0);
-        v1 = warp_reduce_sum(v1);
-        v2 = warp_reduce_sum(v2);
-        v3 = warp_reduce_sum(v3);
-        v4 = warp_reduce_sum(v4);
-        if (lane == 0) {
-            db[c] += v0;
-            dw[(size_t)c * 4 + 0] += v1;
-            dw[(size_t)c * 4 + 1] += v2;
-            dw[(size_t)c * 4 + 2] += v3;
-            dw[(size_t)c * 4 + 3] += v4;
-        }
+        atomicAdd(&db[c],               s_acc[0][0][lane] + s_acc[0][1][lane] + s_acc[0][2][lane] + s_acc[0][3][lane]);
+        atomicAdd(&dw[(size_t)c * 4+0], s_acc[1][0][lane] + s_acc[1][1][lane] + s_acc[1][2][lane] + s_acc[1][3][lane]);
+        atomicAdd(&dw[(size_t)c * 4+1], s_acc[2][0][lane] + s_acc[2][1][lane] + s_acc[2][2][lane] + s_acc[2][3][lane]);
+        atomicAdd(&dw[(size_t)c * 4+2], s_acc[3][0][lane] + s_acc[3][1][lane] + s_acc[3][2][lane] + s_acc[3][3][lane]);
+        atomicAdd(&dw[(size_t)c * 4+3], s_acc[4][0][lane] + s_acc[4][1][lane] + s_acc[4][2][lane] + s_acc[4][3][lane]);
     }
 }
 
@@ -455,9 +495,9 @@ void jepa_causal_conv1d_silu_bwd(
     jepa_stream_t stream, const float* dout, const float* x, const float* weight, const float* bias,
     float* dx, float* dweight, float* dbias, int B, int L, int C
 ) {
-    int threads = (L <= 128) ? 128 : 256;
-    size_t smem_bytes = (size_t)2 * (L + 3) * sizeof(float);
-    k_causal_conv1d_silu_bwd_zero_atomic<<<C, threads, smem_bytes, (cudaStream_t)stream>>>(
+    int b_splits = (B >= 16) ? 4 : 1;
+    dim3 grid((C + 31) / 32, b_splits);
+    k_causal_conv1d_silu_bwd_coalesced<<<grid, 128, 0, (cudaStream_t)stream>>>(
         dout, x, weight, bias, dx, dweight, dbias, B, L, C
     );
 }
@@ -557,6 +597,157 @@ void jepa_add_inplace(jepa_stream_t stream, float* a, const float* b, int n) {
     k_add_inplace_f4<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         reinterpret_cast<float4*>(a), reinterpret_cast<const float4*>(b), n4
     );
+}
+
+__global__ void k_sub_inplace_f4(float4* __restrict__ a, const float4* __restrict__ b, int n4) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 av = a[i], bv = b[i];
+    av.x -= bv.x; av.y -= bv.y; av.z -= bv.z; av.w -= bv.w;
+    a[i] = av;
+}
+
+void jepa_sub_inplace(jepa_stream_t stream, float* a, const float* b, int n) {
+    int n4 = n >> 2;
+    k_sub_inplace_f4<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<float4*>(a), reinterpret_cast<const float4*>(b), n4
+    );
+}
+
+__global__ void k_add_row_bias_fwd_f4(const float4* __restrict__ x, const float4* __restrict__ bias, float4* __restrict__ out, int B, int D4) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * D4) return;
+    int d4 = idx % D4;
+    float4 xv = x[idx], bv = bias[d4];
+    out[idx] = make_float4(xv.x + bv.x, xv.y + bv.y, xv.z + bv.z, xv.w + bv.w);
+}
+
+__global__ void k_add_row_bias_bwd(const float* __restrict__ dx, float* __restrict__ dbias, int B, int D, float scale) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float s = 0.0f;
+    for (int b = 0; b < B; ++b) s += dx[(size_t)b * D + d];
+    dbias[d] += s * scale;
+}
+
+void jepa_add_row_bias_fwd(jepa_stream_t stream, const float* x, const float* bias_row, float* out, int B, int D) {
+    int D4 = D >> 2;
+    int total = B * D4;
+    k_add_row_bias_fwd_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(x), reinterpret_cast<const float4*>(bias_row), reinterpret_cast<float4*>(out), B, D4
+    );
+}
+
+void jepa_add_row_bias_bwd(jepa_stream_t stream, const float* dx, float* dbias_row, int B, int D, float scale) {
+    k_add_row_bias_bwd<<<(D + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dx, dbias_row, B, D, scale);
+}
+
+__global__ void k_add_pos_emb_fwd_f4(float4* __restrict__ x, const float4* __restrict__ pos, int B, int L, int D4) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int LD4 = L * D4;
+    if (idx >= B * LD4) return;
+    int p_idx = idx % LD4;
+    float4 xv = x[idx], pv = pos[p_idx];
+    x[idx] = make_float4(xv.x + pv.x, xv.y + pv.y, xv.z + pv.z, xv.w + pv.w);
+}
+
+__global__ void k_add_pos_emb_bwd(const float* __restrict__ dx, float* __restrict__ dpos, int B, int L, int D) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int LD = L * D;
+    if (idx >= LD) return;
+    float s = 0.0f;
+    for (int b = 0; b < B; ++b) s += dx[(size_t)b * LD + idx];
+    dpos[idx] += s;
+}
+
+void jepa_add_pos_emb_fwd(jepa_stream_t stream, float* x, const float* pos_emb, int B, int L, int D) {
+    int total = B * L * (D >> 2);
+    k_add_pos_emb_fwd_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<float4*>(x), reinterpret_cast<const float4*>(pos_emb), B, L, D >> 2
+    );
+}
+
+void jepa_add_pos_emb_bwd(jepa_stream_t stream, const float* dx, float* dpos_emb, int B, int L, int D) {
+    int total = L * D;
+    k_add_pos_emb_bwd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dx, dpos_emb, B, L, D);
+}
+
+__global__ void k_gather_i32_emb_f4(const int32_t* __restrict__ ids, const float4* __restrict__ table, float4* __restrict__ out, int N, int D4) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N * D4) return;
+    int d4 = idx % D4;
+    int pos = idx / D4;
+    out[idx] = table[(size_t)ids[pos] * D4 + d4];
+}
+
+__global__ void k_gather_i32_emb_bwd(const int32_t* __restrict__ ids, const float* __restrict__ dout, float* __restrict__ dtable, int N, int D) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N * D) return;
+    int d = idx % D;
+    int pos = idx / D;
+    atomicAdd(&dtable[(size_t)ids[pos] * D + d], dout[idx]);
+}
+
+void jepa_gather_i32_emb_fwd(jepa_stream_t stream, const int32_t* ids, const float* table, float* out, int N, int D) {
+    int D4 = D >> 2;
+    int total = N * D4;
+    k_gather_i32_emb_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        ids, reinterpret_cast<const float4*>(table), reinterpret_cast<float4*>(out), N, D4
+    );
+}
+
+void jepa_gather_i32_emb_bwd(jepa_stream_t stream, const int32_t* ids, const float* dout, float* dtable, int N, int D) {
+    int total = N * D;
+    k_gather_i32_emb_bwd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(ids, dout, dtable, N, D);
+}
+
+__global__ void k_u8_to_i32(const uint8_t* __restrict__ src, int32_t* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = (int32_t)src[i];
+}
+
+void jepa_u8_to_i32(jepa_stream_t stream, const uint8_t* src, int32_t* dst, int n) {
+    k_u8_to_i32<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, n);
+}
+
+__global__ void k_argmax_rows(const float* __restrict__ logits, int32_t* __restrict__ out_ids, int N, int V) {
+    int n = blockIdx.x;
+    if (n >= N) return;
+    const float* row = logits + (size_t)n * V;
+    float mx = -1e30f;
+    int best_v = 0;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) {
+        float x = row[v];
+        if (x > mx) { mx = x; best_v = v; }
+    }
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, mx, off);
+        int oi = __shfl_down_sync(0xffffffffu, best_v, off);
+        if (ov > mx || (ov == mx && oi < best_v)) { mx = ov; best_v = oi; }
+    }
+    if (lane == 0) { s_val[wid] = mx; s_idx[wid] = best_v; }
+    __syncthreads();
+    int nw = blockDim.x >> 5;
+    if (wid == 0) {
+        mx = (lane < nw) ? s_val[lane] : -1e30f;
+        best_v = (lane < nw) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, mx, off);
+            int oi = __shfl_down_sync(0xffffffffu, best_v, off);
+            if (ov > mx || (ov == mx && oi < best_v)) { mx = ov; best_v = oi; }
+        }
+        if (lane == 0) out_ids[n] = best_v;
+    }
+}
+
+void jepa_argmax_rows(jepa_stream_t stream, const float* logits, int32_t* out_ids, int N, int V) {
+    int threads = (V <= 256) ? 128 : 256;
+    k_argmax_rows<<<N, threads, 0, (cudaStream_t)stream>>>(logits, out_ids, N, V);
 }
 
 /* Fused split: (B, L, 3*H*32) -> q, k, v each (B, H, L, 32) in ONE launch */

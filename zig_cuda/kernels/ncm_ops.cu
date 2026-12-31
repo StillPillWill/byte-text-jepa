@@ -653,3 +653,171 @@ void jepa_upsample_add_1d(
     int total = B * L_fine * (D >> 2);
     k_upsample_add_1d_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(coarse, fine_acc, B, L_fine, D, stride);
 }
+
+__global__ void k_downsample_avg_bwd_1d_f4(
+    const float* __restrict__ dout, float* __restrict__ din, int B, int L_in, int D, int stride
+) {
+    int L_out = L_in / stride;
+    int D4 = D >> 2;
+    int total = B * L_in * D4;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int d4 = idx % D4;
+    int rem = idx / D4;
+    int t_in = rem % L_in;
+    int b = rem / L_in;
+    int t_out = t_in / stride;
+    const float4* do4 = reinterpret_cast<const float4*>(dout + (size_t)b * L_out * D);
+    float4* di4 = reinterpret_cast<float4*>(din);
+    float4 g = do4[(size_t)t_out * D4 + d4];
+    float inv_s = 1.0f / (float)stride;
+    float4 cur = di4[idx];
+    cur.x += g.x * inv_s; cur.y += g.y * inv_s; cur.z += g.z * inv_s; cur.w += g.w * inv_s;
+    di4[idx] = cur;
+}
+
+__global__ void k_upsample_add_bwd_1d_f4(
+    const float* __restrict__ dfine, float* __restrict__ dcoarse, int B, int L_fine, int D, int stride
+) {
+    int L_coarse = L_fine / stride;
+    int D4 = D >> 2;
+    int total = B * L_coarse * D4;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int d4 = idx % D4;
+    int rem = idx / D4;
+    int t_c = rem % L_coarse;
+    int b = rem / L_coarse;
+    const float4* df4 = reinterpret_cast<const float4*>(dfine + (size_t)b * L_fine * D);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    int t0 = t_c * stride;
+    for (int k = 0; k < stride; ++k) {
+        float4 v = df4[(size_t)(t0 + k) * D4 + d4];
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    reinterpret_cast<float4*>(dcoarse)[idx] = acc;
+}
+
+void jepa_downsample_avg_bwd_1d(jepa_stream_t stream, const float* dout, float* din, int B, int L_in, int D, int stride) {
+    int total = B * L_in * (D >> 2);
+    k_downsample_avg_bwd_1d_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dout, din, B, L_in, D, stride);
+}
+
+void jepa_upsample_add_bwd_1d(jepa_stream_t stream, const float* dfine, float* dcoarse, int B, int L_fine, int D, int stride) {
+    int total = B * (L_fine / stride) * (D >> 2);
+    k_upsample_add_bwd_1d_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dfine, dcoarse, B, L_fine, D, stride);
+}
+
+/* Assemble NCM sequence (B, L_seq, D):
+ *   pos 0            -> cond[b] + pos_emb[0]
+ *   pos 1..s0_len    -> pos_emb[t]  (S0 queries)
+ *   pos 1+s0_len..   -> s_proj[b, t-(1+s0_len)] + pos_emb[t]  (S1..S3 conditioned inputs) */
+__global__ void k_ncm_pack_seq_f4(
+    const float4* __restrict__ cond, const float4* __restrict__ s_proj, const float4* __restrict__ pos_emb,
+    float4* __restrict__ seq_out, int B, int L_seq, int s0_len, int D4
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * L_seq * D4;
+    if (idx >= total) return;
+    int d4 = idx % D4;
+    int rem = idx / D4;
+    int t = rem % L_seq;
+    int b = rem / L_seq;
+
+    float4 pe = pos_emb[(size_t)t * D4 + d4];
+    float4 v = pe;
+    if (t == 0) {
+        float4 c = cond[(size_t)b * D4 + d4];
+        v.x += c.x; v.y += c.y; v.z += c.z; v.w += c.w;
+    } else if (t > s0_len) {
+        int s_len = L_seq - 1 - s0_len;
+        int st = t - 1 - s0_len;
+        float4 sp = s_proj[((size_t)b * s_len + st) * D4 + d4];
+        v.x += sp.x; v.y += sp.y; v.z += sp.z; v.w += sp.w;
+    }
+    seq_out[idx] = v;
+}
+
+__global__ void k_ncm_unpack_grad_f4(
+    const float4* __restrict__ dseq, float4* __restrict__ dcond, float4* __restrict__ ds_proj,
+    int B, int L_seq, int s0_len, int D4
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * L_seq * D4;
+    if (idx >= total) return;
+    int d4 = idx % D4;
+    int rem = idx / D4;
+    int t = rem % L_seq;
+    int b = rem / L_seq;
+    if (t == 0) {
+        dcond[(size_t)b * D4 + d4] = dseq[idx];
+    } else if (t > s0_len && ds_proj != nullptr) {
+        int s_len = L_seq - 1 - s0_len;
+        int st = t - 1 - s0_len;
+        ds_proj[((size_t)b * s_len + st) * D4 + d4] = dseq[idx];
+    }
+}
+
+__global__ void k_ncm_strip_prefix_f4(const float4* __restrict__ seq_in, float4* __restrict__ out, int B, int L_seq, int D4) {
+    int Lm1 = L_seq - 1;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * Lm1 * D4) return;
+    int d4 = idx % D4;
+    int rem = idx / D4;
+    int t = rem % Lm1;
+    int b = rem / Lm1;
+    out[idx] = seq_in[((size_t)b * L_seq + (t + 1)) * D4 + d4];
+}
+
+__global__ void k_ncm_pad_prefix_grad_f4(const float4* __restrict__ dout, float4* __restrict__ dseq, int B, int L_seq, int D4) {
+    int Lm1 = L_seq - 1;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * L_seq * D4) return;
+    int d4 = idx % D4;
+    int rem = idx / D4;
+    int t = rem % L_seq;
+    int b = rem / L_seq;
+    if (t == 0) {
+        dseq[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        dseq[idx] = dout[((size_t)b * Lm1 + (t - 1)) * D4 + d4];
+    }
+}
+
+void jepa_ncm_pack_seq(jepa_stream_t stream, const float* cond, const float* s_proj, const float* pos_emb, float* seq_out, int B, int L_seq, int s0_len, int D) {
+    int D4 = D >> 2;
+    int total = B * L_seq * D4;
+    k_ncm_pack_seq_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(cond), reinterpret_cast<const float4*>(s_proj),
+        reinterpret_cast<const float4*>(pos_emb), reinterpret_cast<float4*>(seq_out),
+        B, L_seq, s0_len, D4
+    );
+}
+
+void jepa_ncm_unpack_grad(jepa_stream_t stream, const float* dseq, float* dcond, float* ds_proj, float* dpos_emb, int B, int L_seq, int s0_len, int D) {
+    int D4 = D >> 2;
+    int total = B * L_seq * D4;
+    k_ncm_unpack_grad_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(dseq), reinterpret_cast<float4*>(dcond),
+        reinterpret_cast<float4*>(ds_proj), B, L_seq, s0_len, D4
+    );
+    if (dpos_emb != nullptr) {
+        jepa_add_pos_emb_bwd(stream, dseq, dpos_emb, B, L_seq, D);
+    }
+}
+
+void jepa_ncm_strip_prefix(jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int D) {
+    int D4 = D >> 2;
+    int total = B * (L_seq - 1) * D4;
+    k_ncm_strip_prefix_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(seq_in), reinterpret_cast<float4*>(out_no_prefix), B, L_seq, D4
+    );
+}
+
+void jepa_ncm_pad_prefix_grad(jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int D) {
+    int D4 = D >> 2;
+    int total = B * L_seq * D4;
+    k_ncm_pad_prefix_grad_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(dout_no_prefix), reinterpret_cast<float4*>(dseq_out), B, L_seq, D4
+    );
+}

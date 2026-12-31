@@ -1,20 +1,21 @@
 #include "jepa_kernels.h"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <math.h>
 
 /* =========================================================================
- * RTX 3090 (Ampere sm_86) Optimized Register-Resident Gated DeltaNet (HD=32)
+ * RTX 3090 (Ampere sm_86) High-Throughput Register-Resident Gated DeltaNet (HD=32)
  *
- * Optimizations over v1:
- *   1. 4-Warp Multi-Head Blocks (128 threads/block = 4 (B, H) heads per block):
- *      Lifts SM occupancy from 33% (16 warps/SM cap) to 100% (48 warps/SM on sm_86)!
- *   2. Zero-SRAM-Conflict Register Broadcast via __shfl_sync:
- *      Eliminates shared memory sq[]/sk[] completely in forward pass — pure warp-shuffle
- *      register reads! Zero __syncthreads(), zero SRAM bank conflicts!
- *   3. Fused Full-Layer Forward Mega-Kernel (jepa_deltanet_fused_fwd):
- *      Fuses L2-norm(q, k) + gate discretization (-exp(A_log)*softplus(a+dt_bias), sigmoid(b))
- *      + register-resident 32x32 DeltaNet + per-head RMSNorm(o) * silu(z) in ONE kernel!
- *      Eliminates 4 intermediate global-memory tensor roundtrips!
+ * v3 Optimizations:
+ *   1. 4-Warp Multi-Head Forward with FP16 State Checkpoints:
+ *      Cuts checkpoint HBM traffic & VRAM in HALF (2x less memory bandwidth!).
+ *   2. Row-Major dS_row[32] Backward with XOR-Swizzled FP16 SRAM (`s_Sdec`):
+ *      - ZERO warp-shuffle reductions for `dq[i]` (eliminates 160 shuffles/step!)
+ *      - ZERO warp-shuffle reductions for `dk[i]` (eliminates 160 shuffles/step!)
+ *      - 4-way ILP butterfly reduction for `du_eff[0..31]`
+ *      - XOR-swizzled `s_Sdec[wid][local][i][j ^ i]` gives 0 bank conflicts on
+ *        BOTH column writes (fwd replay) and row reads (bwd)!
+ *      - Half-precision SRAM (`18.5 KB`/block -> 5 blocks = 10 warps/SM on 3090!)
  * ========================================================================= */
 
 static constexpr int HD = 32;
@@ -31,7 +32,7 @@ __global__ void k_deltanet_sram_fwd_4w(
     const uint8_t* __restrict__ valid_mask,
     float* __restrict__ out,
     float* __restrict__ final_state,
-    float* __restrict__ state_ckpts,
+    uint16_t* __restrict__ state_ckpts,
     int B, int H, int L
 ) {
     int wid = threadIdx.x >> 5;   // 0..3
@@ -50,9 +51,9 @@ __global__ void k_deltanet_sram_fwd_4w(
     for (int t = 0; t < L; ++t) {
         if (state_ckpts != nullptr && (t % CKPT_STRIDE == 0)) {
             int c_idx = t / CKPT_STRIDE;
-            float* dst = state_ckpts + (((size_t)bh * num_ckpts + c_idx) * HD * HD);
+            __half* dst = reinterpret_cast<__half*>(state_ckpts) + (((size_t)bh * num_ckpts + c_idx) * HD * HD);
             #pragma unroll
-            for (int i = 0; i < HD; ++i) dst[i * HD + j] = S_col[i];
+            for (int i = 0; i < HD; ++i) dst[i * HD + j] = __float2half(S_col[i]);
         }
 
         uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
@@ -69,7 +70,6 @@ __global__ void k_deltanet_sram_fwd_4w(
         float alpha = expf(g[bh_base + t]);
         float bt = beta[bh_base + t];
 
-        // Pure warp-shuffle broadcast of k[i] — zero shared memory, zero bank conflicts!
         float v_old = 0.0f;
         #pragma unroll
         for (int i = 0; i < HD; ++i) {
@@ -98,22 +98,19 @@ __global__ void k_deltanet_sram_fwd_4w(
     }
 }
 
-/* Fused Full-Layer Mega-Kernel:
- * Raw (q_raw, k_raw, v, z, a, b) -> L2Norm(q,k) + Gate(A_log, dt_bias) + DeltaNet + RMSNorm(o)*SiLU(z)
- * Eliminates 4 global-memory tensor roundtrips per Gated DeltaNet layer! */
 __global__ void k_deltanet_fused_layer_fwd(
-    const float* __restrict__ q_raw,      /* (B, H, L, 32) */
-    const float* __restrict__ k_raw,      /* (B, H, L, 32) */
-    const float* __restrict__ v,          /* (B, H, L, 32) */
-    const float* __restrict__ z,          /* (B, H, L, 32) output gate */
-    const float* __restrict__ a_in,       /* (B, H, L) decay logit */
-    const float* __restrict__ b_in,       /* (B, H, L) write rate logit */
-    const float* __restrict__ A_log,      /* (H,) */
-    const float* __restrict__ dt_bias,    /* (H,) */
-    const float* __restrict__ norm_w,     /* (32,) per-head RMSNorm weight */
-    const uint8_t* __restrict__ valid_mask,/* optional (B, L) */
-    float* __restrict__ out_gated,        /* (B, H, L, 32) final gated normalized output */
-    float* __restrict__ state_ckpts,      /* optional checkpoints */
+    const float* __restrict__ q_raw,
+    const float* __restrict__ k_raw,
+    const float* __restrict__ v,
+    const float* __restrict__ z,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ norm_w,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ out_gated,
+    uint16_t* __restrict__ state_ckpts,
     int B, int H, int L, float rms_eps
 ) {
     int wid = threadIdx.x >> 5;
@@ -137,9 +134,9 @@ __global__ void k_deltanet_fused_layer_fwd(
     for (int t = 0; t < L; ++t) {
         if (state_ckpts != nullptr && (t % CKPT_STRIDE == 0)) {
             int c_idx = t / CKPT_STRIDE;
-            float* dst = state_ckpts + (((size_t)bh * num_ckpts + c_idx) * HD * HD);
+            __half* dst = reinterpret_cast<__half*>(state_ckpts) + (((size_t)bh * num_ckpts + c_idx) * HD * HD);
             #pragma unroll
-            for (int i = 0; i < HD; ++i) dst[i * HD + j] = S_col[i];
+            for (int i = 0; i < HD; ++i) dst[i * HD + j] = __float2half(S_col[i]);
         }
 
         uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
@@ -149,7 +146,6 @@ __global__ void k_deltanet_fused_layer_fwd(
             continue;
         }
 
-        // In-register L2-normalize q and k via warp XOR reduction
         float qj = q_raw[vec_off + j];
         float kj = k_raw[vec_off + j];
         float vj = v[vec_off + j];
@@ -164,7 +160,6 @@ __global__ void k_deltanet_fused_layer_fwd(
         qj *= rsqrtf(q_sq + 1e-12f);
         kj *= rsqrtf(k_sq + 1e-12f);
 
-        // In-register discretization: g = clamp(-A * softplus(a + dt_bias), min=-10.0)
         float a_dt = a_in[bh_base + t] + dt_b;
         float sp = (a_dt > 20.0f) ? a_dt : log1pf(expf(a_dt));
         float g_val = fmaxf(-A_val * sp, -10.0f);
@@ -189,7 +184,6 @@ __global__ void k_deltanet_fused_layer_fwd(
             oj += S_col[i] * qi;
         }
 
-        // In-register per-head RMSNorm(o) * SiLU(z)
         float o_sq = oj * oj;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -201,7 +195,12 @@ __global__ void k_deltanet_fused_layer_fwd(
     }
 }
 
-__global__ void k_deltanet_sram_bwd_2w(
+/* v3 Row-Major dS_row[32] Backward:
+ *   - Lane `i` owns ROW `i` of dS (`dS_row[0..31] = dS[i, 0..31]`).
+ *   - XOR-swizzled FP16 `s_Sdec[wid][local][i][j ^ i]` = 16 KB/block -> 5 blocks (10 warps/SM)!
+ *   - ZERO reductions for `dq[i]` and ZERO reductions for `dk[i]`!
+ *   - 4-way ILP butterfly reduction for `du_eff[0..31]`. */
+__global__ void k_deltanet_sram_bwd_v3(
     const float* __restrict__ dout,
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -209,7 +208,7 @@ __global__ void k_deltanet_sram_bwd_2w(
     const float* __restrict__ g,
     const float* __restrict__ beta,
     const uint8_t* __restrict__ valid_mask,
-    const float* __restrict__ state_ckpts,
+    const uint16_t* __restrict__ state_ckpts,
     float* __restrict__ dq,
     float* __restrict__ dk,
     float* __restrict__ dv,
@@ -218,21 +217,19 @@ __global__ void k_deltanet_sram_bwd_2w(
     int B, int H, int L
 ) {
     int wid = threadIdx.x >> 5;   // 0..1
-    int j = threadIdx.x & 31;     // 0..31
+    int lane = threadIdx.x & 31;  // column j in replay, row i in backward!
     int bh = blockIdx.x * BWD_WARPS + wid;
     if (bh >= B * H) return;
     int b = bh / H;
 
-    float dS_col[HD];
+    float dS_row[HD];
     #pragma unroll
-    for (int i = 0; i < HD; ++i) dS_col[i] = 0.0f;
+    for (int j = 0; j < HD; ++j) dS_row[j] = 0.0f;
 
-    // 2 warps x 4 steps x 32x32 = 32 KB SRAM -> 6 warps/SM (2x occupancy on RTX 3090!)
-    __shared__ float s_Sdec[BWD_WARPS][CKPT_STRIDE][HD][HD];
+    // 2 warps x 4 steps x 32x32 x 2B = 16 KB SRAM (XOR-swizzled -> 0 bank conflicts!)
+    __shared__ __half s_Sdec[BWD_WARPS][CKPT_STRIDE][HD][HD];
     __shared__ float s_u[BWD_WARPS][CKPT_STRIDE][HD];
     __shared__ float s_vold[BWD_WARPS][CKPT_STRIDE][HD];
-    __shared__ float s_dq[BWD_WARPS][HD];
-    __shared__ float s_dk[BWD_WARPS][HD];
 
     size_t bh_base = (size_t)bh * L;
     int num_ckpts = (L + CKPT_STRIDE - 1) / CKPT_STRIDE;
@@ -241,114 +238,135 @@ __global__ void k_deltanet_sram_bwd_2w(
         int t_start = c * CKPT_STRIDE;
         int t_end = min(t_start + CKPT_STRIDE, L);
 
-        float S_col[HD];
-        const float* src = state_ckpts + (((size_t)bh * num_ckpts + c) * HD * HD);
-        #pragma unroll
-        for (int i = 0; i < HD; ++i) S_col[i] = src[i * HD + j];
-
-        for (int t = t_start; t < t_end; ++t) {
-            int local = t - t_start;
-            uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
-            if (!is_valid) {
-                s_u[wid][local][j] = 0.0f;
-                s_vold[wid][local][j] = 0.0f;
-                continue;
-            }
-            size_t vec_off = (bh_base + t) * HD;
-            float kj = k[vec_off + j];
-            float vj = v[vec_off + j];
-            float alpha = expf(g[bh_base + t]);
-            float bt = beta[bh_base + t];
-
-            float v_old = 0.0f;
+        // --- Forward replay from FP16 checkpoint (lane = column j) ---
+        {
+            float S_col[HD];
+            const __half* src = reinterpret_cast<const __half*>(state_ckpts) + (((size_t)bh * num_ckpts + c) * HD * HD);
             #pragma unroll
-            for (int i = 0; i < HD; ++i) {
-                float ki = __shfl_sync(0xffffffffu, kj, i);
-                S_col[i] *= alpha;
-                s_Sdec[wid][local][i][j] = S_col[i];
-                v_old += S_col[i] * ki;
-            }
-            float u_eff = bt * (vj - v_old);
-            s_vold[wid][local][j] = v_old;
-            s_u[wid][local][j] = u_eff;
-            #pragma unroll
-            for (int i = 0; i < HD; ++i) {
-                float ki = __shfl_sync(0xffffffffu, kj, i);
-                S_col[i] += ki * u_eff;
+            for (int i = 0; i < HD; ++i) S_col[i] = __half2float(src[i * HD + lane]);
+
+            for (int t = t_start; t < t_end; ++t) {
+                int local = t - t_start;
+                uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
+                if (!is_valid) {
+                    s_u[wid][local][lane] = 0.0f;
+                    s_vold[wid][local][lane] = 0.0f;
+                    continue;
+                }
+                size_t vec_off = (bh_base + t) * HD;
+                float kj = k[vec_off + lane];
+                float vj = v[vec_off + lane];
+                float alpha = expf(g[bh_base + t]);
+                float bt = beta[bh_base + t];
+
+                float v_old = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < HD; ++i) {
+                    float ki = __shfl_sync(0xffffffffu, kj, i);
+                    S_col[i] *= alpha;
+                    s_Sdec[wid][local][i][lane ^ i] = __float2half(S_col[i]);
+                    v_old += S_col[i] * ki;
+                }
+                float u_eff = bt * (vj - v_old);
+                s_vold[wid][local][lane] = v_old;
+                s_u[wid][local][lane] = u_eff;
+                #pragma unroll
+                for (int i = 0; i < HD; ++i) {
+                    float ki = __shfl_sync(0xffffffffu, kj, i);
+                    S_col[i] += ki * u_eff;
+                }
             }
         }
+        __syncwarp();
 
+        // --- Backward pass (lane = row i of dS_row[0..31]) ---
+        int i = lane;
         for (int t = t_end - 1; t >= t_start; --t) {
             int local = t - t_start;
             uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
             size_t vec_off = (bh_base + t) * HD;
 
             if (!is_valid) {
-                dq[vec_off + j] = 0.0f;
-                dk[vec_off + j] = 0.0f;
-                dv[vec_off + j] = 0.0f;
-                if (j == 0) {
+                dq[vec_off + i] = 0.0f;
+                dk[vec_off + i] = 0.0f;
+                dv[vec_off + i] = 0.0f;
+                if (i == 0) {
                     dg[bh_base + t] = 0.0f;
                     dbeta[bh_base + t] = 0.0f;
                 }
                 continue;
             }
 
-            float doj = dout[vec_off + j];
-            float qj = q[vec_off + j];
-            float kj = k[vec_off + j];
-            float vj = v[vec_off + j];
+            float doi = dout[vec_off + i];
+            float qi  = q[vec_off + i];
+            float ki  = k[vec_off + i];
+            float vi  = v[vec_off + i];
+            float ui  = s_u[wid][local][i];
+            float v_old_i = s_vold[wid][local][i];
             float alpha = expf(g[bh_base + t]);
             float bt = beta[bh_base + t];
-            float u_eff = s_u[wid][local][j];
-            float v_old = s_vold[wid][local][j];
 
+            // 1. dq[i] = sum_j S_t[i, j] * do[j]  AND  dS[i, j] += q[i] * do[j]  (ZERO reductions!)
+            float dq_i = 0.0f;
             #pragma unroll
-            for (int i = 0; i < HD; ++i) {
-                float qi = __shfl_sync(0xffffffffu, qj, i);
-                float ki = __shfl_sync(0xffffffffu, kj, i);
-                float s_t_ij = s_Sdec[wid][local][i][j] + ki * u_eff;
-                dS_col[i] += qi * doj;
-                float val = s_t_ij * doj;
-                for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
-                if (j == 0) s_dq[wid][i] = val;
+            for (int j = 0; j < HD; ++j) {
+                float do_j = __shfl_sync(0xffffffffu, doi, j);
+                float u_j  = __shfl_sync(0xffffffffu, ui, j);
+                float sdec_ij = __half2float(s_Sdec[wid][local][i][j ^ i]);
+                dq_i += (sdec_ij + ki * u_j) * do_j;
+                dS_row[j] += qi * do_j;
             }
-            __syncwarp();
-            dq[vec_off + j] = s_dq[wid][j];
+            dq[vec_off + i] = dq_i;
 
-            float du_eff = 0.0f;
+            // 2. du_eff[j] = sum_i k[i] * dS[i, j]  (4-way ILP butterfly -> lane j gets du_eff[j])
+            float du_i = 0.0f;
             #pragma unroll
-            for (int i = 0; i < HD; ++i) {
-                float ki = __shfl_sync(0xffffffffu, kj, i);
-                du_eff += dS_col[i] * ki;
+            for (int j0 = 0; j0 < HD; j0 += 4) {
+                float v0 = ki * dS_row[j0 + 0];
+                float v1 = ki * dS_row[j0 + 1];
+                float v2 = ki * dS_row[j0 + 2];
+                float v3 = ki * dS_row[j0 + 3];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    v0 += __shfl_xor_sync(0xffffffffu, v0, off);
+                    v1 += __shfl_xor_sync(0xffffffffu, v1, off);
+                    v2 += __shfl_xor_sync(0xffffffffu, v2, off);
+                    v3 += __shfl_xor_sync(0xffffffffu, v3, off);
+                }
+                if (i == j0 + 0) du_i = v0;
+                if (i == j0 + 1) du_i = v1;
+                if (i == j0 + 2) du_i = v2;
+                if (i == j0 + 3) du_i = v3;
             }
-            float dv_old = -bt * du_eff;
 
+            // 3. dv[j], dbeta, dv_old[j]
+            dv[vec_off + i] = bt * du_i;
+            float dv_old_i = -bt * du_i;
+
+            float db_part = du_i * (vi - v_old_i);
             #pragma unroll
-            for (int i = 0; i < HD; ++i) {
-                float val = dS_col[i] * u_eff + s_Sdec[wid][local][i][j] * dv_old;
-                for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
-                if (j == 0) s_dk[wid][i] = val;
-            }
-            __syncwarp();
-            dk[vec_off + j] = s_dk[wid][j];
-
-            dv[vec_off + j] = bt * du_eff;
-
-            float db_part = du_eff * (vj - v_old);
             for (int off = 16; off > 0; off >>= 1) db_part += __shfl_down_sync(0xffffffffu, db_part, off);
-            if (j == 0) dbeta[bh_base + t] = db_part;
+            if (i == 0) dbeta[bh_base + t] = db_part;
 
-            float dg_part = 0.0f;
+            // 4. dk[i], dS_dec, dg, dS_{t-1}  (ALL fused, ZERO reductions for dk!)
+            float dk_i = 0.0f;
+            float dg_i = 0.0f;
             #pragma unroll
-            for (int i = 0; i < HD; ++i) {
-                float ki = __shfl_sync(0xffffffffu, kj, i);
-                dS_col[i] += ki * dv_old;
-                dg_part += dS_col[i] * s_Sdec[wid][local][i][j];
-                dS_col[i] *= alpha;
+            for (int j = 0; j < HD; ++j) {
+                float u_j = __shfl_sync(0xffffffffu, ui, j);
+                float dv_old_j = __shfl_sync(0xffffffffu, dv_old_i, j);
+                float sdec_ij = __half2float(s_Sdec[wid][local][i][j ^ i]);
+                float ds_ij = dS_row[j];
+                dk_i += ds_ij * u_j + sdec_ij * dv_old_j;
+                ds_ij += ki * dv_old_j;
+                dg_i += ds_ij * sdec_ij;
+                dS_row[j] = ds_ij * alpha;
             }
-            for (int off = 16; off > 0; off >>= 1) dg_part += __shfl_down_sync(0xffffffffu, dg_part, off);
-            if (j == 0) dg[bh_base + t] = dg_part;
+            dk[vec_off + i] = dk_i;
+
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dg_i += __shfl_down_sync(0xffffffffu, dg_i, off);
+            if (i == 0) dg[bh_base + t] = dg_i;
         }
     }
 }
@@ -357,7 +375,7 @@ void jepa_deltanet_sram_fwd(
     jepa_stream_t stream,
     const float* q, const float* k, const float* v,
     const float* g, const float* beta, const uint8_t* valid_mask,
-    float* out, float* final_state, float* state_ckpts,
+    float* out, float* final_state, uint16_t* state_ckpts,
     int B, int H, int L
 ) {
     int total_bh = B * H;
@@ -373,7 +391,7 @@ void jepa_deltanet_fused_fwd(
     const float* a_in, const float* b_in,
     const float* A_log, const float* dt_bias, const float* norm_w,
     const uint8_t* valid_mask,
-    float* out_gated, float* state_ckpts,
+    float* out_gated, uint16_t* state_ckpts,
     int B, int H, int L, float rms_eps
 ) {
     int total_bh = B * H;
@@ -388,13 +406,13 @@ void jepa_deltanet_sram_bwd(
     jepa_stream_t stream,
     const float* dout, const float* q, const float* k, const float* v,
     const float* g, const float* beta, const uint8_t* valid_mask,
-    const float* state_ckpts,
+    const uint16_t* state_ckpts,
     float* dq, float* dk, float* dv, float* dg, float* dbeta,
     int B, int H, int L
 ) {
     int total_bh = B * H;
     int blocks = (total_bh + BWD_WARPS - 1) / BWD_WARPS;
-    k_deltanet_sram_bwd_2w<<<blocks, BWD_WARPS * HD, 0, (cudaStream_t)stream>>>(
+    k_deltanet_sram_bwd_v3<<<blocks, BWD_WARPS * HD, 0, (cudaStream_t)stream>>>(
         dout, q, k, v, g, beta, valid_mask, state_ckpts, dq, dk, dv, dg, dbeta, B, H, L
     );
 }

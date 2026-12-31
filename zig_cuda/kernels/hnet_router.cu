@@ -81,7 +81,7 @@ __global__ void k_pack_chunk_ending_ballot(
     if (b >= B) return;
 
     __shared__ int s_ends[1024];
-    __shared__ float s_ps_conf[1025]; // inclusive prefix sum of per-byte confidence
+    __shared__ float s_ps_conf[2049]; // inclusive prefix sum (supports seq_len up to 2048!)
     __shared__ int s_count;
 
     const float* pb = probs + (size_t)b * L;

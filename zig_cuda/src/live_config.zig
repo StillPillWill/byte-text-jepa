@@ -33,6 +33,8 @@ pub const LiveConfigWatcher = struct {
                     \\vicreg_var_weight={d:.4}
                     \\vicreg_cov_weight={d:.5}
                     \\ratio_loss_weight={d:.4}
+                    \\ema_decay={d:.5}
+                    \\ncm_grad_weight={d:.4}
                     \\target_compression={d:.2}
                     \\max_grad_norm={d:.2}
                     \\ckpt_interval={d}
@@ -51,6 +53,8 @@ pub const LiveConfigWatcher = struct {
                     cfg.vicreg_var_weight,
                     cfg.vicreg_cov_weight,
                     cfg.ratio_loss_weight,
+                    cfg.ema_decay,
+                    cfg.ncm_grad_weight,
                     cfg.target_compression,
                     cfg.max_grad_norm,
                     cfg.ckpt_interval,
@@ -112,6 +116,12 @@ pub const LiveConfigWatcher = struct {
                 res.changed = true;
             } else if (std.mem.eql(u8, key, "ratio_loss_weight")) {
                 cfg.ratio_loss_weight = std.fmt.parseFloat(f32, val) catch cfg.ratio_loss_weight;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "ema_decay")) {
+                cfg.ema_decay = std.fmt.parseFloat(f32, val) catch cfg.ema_decay;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "ncm_grad_weight")) {
+                cfg.ncm_grad_weight = std.fmt.parseFloat(f32, val) catch cfg.ncm_grad_weight;
                 res.changed = true;
             } else if (std.mem.eql(u8, key, "target_compression")) {
                 cfg.target_compression = std.fmt.parseFloat(f32, val) catch cfg.target_compression;

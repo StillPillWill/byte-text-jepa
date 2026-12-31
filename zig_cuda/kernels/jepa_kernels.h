@@ -103,6 +103,16 @@ JEPA_API void jepa_embedding_bwd(
 );
 
 JEPA_API void jepa_add_inplace(jepa_stream_t stream, float* a, const float* b, int n);
+JEPA_API void jepa_sub_inplace(jepa_stream_t stream, float* a, const float* b, int n);
+JEPA_API void jepa_add_row_bias_fwd(jepa_stream_t stream, const float* x, const float* bias_row, float* out, int B, int D);
+JEPA_API void jepa_add_row_bias_bwd(jepa_stream_t stream, const float* dx, float* dbias_row, int B, int D, float scale);
+JEPA_API void jepa_add_pos_emb_fwd(jepa_stream_t stream, float* x, const float* pos_emb, int B, int L, int D);
+JEPA_API void jepa_add_pos_emb_bwd(jepa_stream_t stream, const float* dx, float* dpos_emb, int B, int L, int D);
+JEPA_API void jepa_gather_i32_emb_fwd(jepa_stream_t stream, const int32_t* ids, const float* table, float* out, int N, int D);
+JEPA_API void jepa_gather_i32_emb_bwd(jepa_stream_t stream, const int32_t* ids, const float* dout, float* dtable, int N, int D);
+JEPA_API void jepa_u8_to_i32(jepa_stream_t stream, const uint8_t* src, int32_t* dst, int n);
+JEPA_API void jepa_argmax_rows(jepa_stream_t stream, const float* logits, int32_t* out_ids, int N, int V);
+JEPA_API void jepa_ema_update(jepa_stream_t stream, float* ema, const float* src, int n, float decay);
 JEPA_API void jepa_qkv_split_bhl(jepa_stream_t stream, const float* qkv, float* q, float* k, float* v, int B, int L, int H);
 JEPA_API void jepa_qkv_merge_bhl(jepa_stream_t stream, const float* dq, const float* dk, const float* dv, float* dqkv, int B, int L, int H);
 JEPA_API void jepa_l2norm_hd32_fwd(jepa_stream_t stream, const float* x, float* y, int N_vecs, float eps);
@@ -137,7 +147,7 @@ JEPA_API void jepa_deltanet_sram_fwd(
     jepa_stream_t stream,
     const float* q, const float* k, const float* v,
     const float* g, const float* beta, const uint8_t* valid_mask,
-    float* out, float* final_state, float* state_ckpts,
+    float* out, float* final_state, uint16_t* state_ckpts,
     int B, int H, int L
 );
 
@@ -147,7 +157,7 @@ JEPA_API void jepa_deltanet_fused_fwd(
     const float* a_in, const float* b_in,
     const float* A_log, const float* dt_bias, const float* norm_w,
     const uint8_t* valid_mask,
-    float* out_gated, float* state_ckpts,
+    float* out_gated, uint16_t* state_ckpts,
     int B, int H, int L, float rms_eps
 );
 
@@ -155,7 +165,7 @@ JEPA_API void jepa_deltanet_sram_bwd(
     jepa_stream_t stream,
     const float* dout, const float* q, const float* k, const float* v,
     const float* g, const float* beta, const uint8_t* valid_mask,
-    const float* state_ckpts,
+    const uint16_t* state_ckpts,
     float* dq, float* dk, float* dv, float* dg, float* dbeta,
     int B, int H, int L
 );
@@ -223,6 +233,20 @@ JEPA_API void jepa_infonce_fwd_bwd(
     float* out_loss, float* out_acc,
     float* scratch,
     int B, int D, float temp, float cosine_weight
+);
+
+/* All-blocks Hard-Negative InfoNCE (EMA Target, 1-sided query->pool):
+ *   pred: (B, D), pool: (N_pool, D) where N_pool = B * M_blocks, positive for b is b*M_blocks + block_j.
+ *   Computes BOTH full-pool top-1 acc AND strict in-document top-1 acc (kills topic cheating!).
+ *   Scratch >= ((B + N_pool)*D + 2*B*N_pool + B + N_pool) floats */
+JEPA_API void jepa_infonce_pool_fwd_bwd(
+    jepa_cublas_t cublas, jepa_stream_t stream,
+    const float* pred, const float* pool,
+    float* dpred,
+    float* out_loss, float* out_acc, float* out_indoc_acc,
+    float* scratch,
+    int B, int N_pool, int M_blocks, int block_j, int D,
+    float temp, float cosine_weight
 );
 
 /* Exact FP32 VICReg Var+Cov. Scratch >= (N*D + D*D + 2*D) floats */
@@ -302,8 +326,34 @@ JEPA_API void jepa_downsample_avg_1d(
     jepa_stream_t stream, const float* in, float* out, int B, int L_in, int D, int stride
 );
 
+JEPA_API void jepa_downsample_avg_bwd_1d(
+    jepa_stream_t stream, const float* dout, float* din, int B, int L_in, int D, int stride
+);
+
 JEPA_API void jepa_upsample_add_1d(
     jepa_stream_t stream, const float* coarse, float* fine_acc, int B, int L_fine, int D, int stride
+);
+
+JEPA_API void jepa_upsample_add_bwd_1d(
+    jepa_stream_t stream, const float* dfine, float* dcoarse, int B, int L_fine, int D, int stride
+);
+
+JEPA_API void jepa_ncm_pack_seq(
+    jepa_stream_t stream, const float* cond, const float* s_proj, const float* pos_emb,
+    float* seq_out, int B, int L_seq, int s0_len, int D
+);
+
+JEPA_API void jepa_ncm_unpack_grad(
+    jepa_stream_t stream, const float* dseq, float* dcond, float* ds_proj, float* dpos_emb,
+    int B, int L_seq, int s0_len, int D
+);
+
+JEPA_API void jepa_ncm_strip_prefix(
+    jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int D
+);
+
+JEPA_API void jepa_ncm_pad_prefix_grad(
+    jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int D
 );
 
 #ifdef __cplusplus
