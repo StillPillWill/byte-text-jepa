@@ -525,3 +525,128 @@ void jepa_cosine_router_bwd(
     cudaMemsetAsync(d_rk, 0, (size_t)B * L * D_byte * sizeof(float), s);
     k_cosine_router_bwd_w32<<<(B * L + 3) / 4, 128, 0, s>>>(dprobs, rq, rk, d_rq, d_rk, B, L, D_byte);
 }
+
+/* =========================================================================
+ * Reversed H-Net Strict-Causal Dechunker (Zero Future Leakage!)
+ *   For each byte t >= 1:
+ *     - If a chunk k ended at t - 1 (chunk_ends[k] == t - 1):
+ *         alpha = clamp(probs[t - 1], 0.05, 1.0)
+ *         s = alpha * z_chunks[k] + (1 - alpha) * s
+ *     - out[t] = s + h_byte[t - 1]
+ *   For t == 0: out[0] = 0.
+ *   1 block per doc b, 256 threads (1 per D_byte channel) -> 0 atomics, register-resident!
+ * ========================================================================= */
+__global__ void k_hnet_dechunk_causal_fwd(
+    const float* __restrict__ z_chunks,    /* (B, K_cap, D) */
+    const int32_t* __restrict__ chunk_ends,/* (B, K_cap) */
+    const uint8_t* __restrict__ valid_mask,/* (B, K_cap) */
+    const float* __restrict__ probs,       /* (B, L) */
+    const float* __restrict__ h_byte,      /* (B, L, D) */
+    float* __restrict__ out,               /* (B, L, D) */
+    int B, int L, int K_cap, int D
+) {
+    int b = blockIdx.x;
+    int d = threadIdx.x;
+    if (b >= B || d >= D) return;
+
+    const float* zb = z_chunks + (size_t)b * K_cap * D;
+    const int32_t* eb = chunk_ends + (size_t)b * K_cap;
+    const uint8_t* vb = valid_mask + (size_t)b * K_cap;
+    const float* pb = probs + (size_t)b * L;
+    const float* hb = h_byte + (size_t)b * L * D;
+    float* ob = out + (size_t)b * L * D;
+
+    // Cache chunk_ends & valid count into shared memory once per block
+    __shared__ int s_end_to_k[2048];
+    for (int t = d; t < L; t += blockDim.x) s_end_to_k[t] = -1;
+    __syncthreads();
+    for (int k = d; k < K_cap; k += blockDim.x) {
+        if (vb[k]) {
+            int tk = eb[k];
+            if (tk >= 0 && tk < L) s_end_to_k[tk] = k;
+        }
+    }
+    __syncthreads();
+
+    ob[d] = 0.0f;
+    float s = 0.0f;
+    for (int t = 1; t < L; ++t) {
+        int k = s_end_to_k[t - 1];
+        if (k >= 0) {
+            float alpha = fminf(fmaxf(pb[t - 1], 0.05f), 1.0f);
+            s = alpha * zb[(size_t)k * D + d] + (1.0f - alpha) * s;
+        }
+        ob[(size_t)t * D + d] = s + hb[(size_t)(t - 1) * D + d];
+    }
+}
+
+__global__ void k_hnet_dechunk_causal_bwd(
+    const float* __restrict__ dout,        /* (B, L, D) */
+    const int32_t* __restrict__ chunk_ends,/* (B, K_cap) */
+    const uint8_t* __restrict__ valid_mask,/* (B, K_cap) */
+    const float* __restrict__ probs,       /* (B, L) */
+    float* __restrict__ dz_chunks,         /* (B, K_cap, D) zeroed before launch */
+    float* __restrict__ dh_byte_accum,     /* optional (B, L, D) += dout[t] at t-1 */
+    int B, int L, int K_cap, int D, float skip_scale
+) {
+    int b = blockIdx.x;
+    int d = threadIdx.x;
+    if (b >= B || d >= D) return;
+
+    const float* dob = dout + (size_t)b * L * D;
+    const int32_t* eb = chunk_ends + (size_t)b * K_cap;
+    const uint8_t* vb = valid_mask + (size_t)b * K_cap;
+    const float* pb = probs + (size_t)b * L;
+    float* dzb = dz_chunks + (size_t)b * K_cap * D;
+    float* dhb = (dh_byte_accum != nullptr) ? (dh_byte_accum + (size_t)b * L * D) : nullptr;
+
+    __shared__ int s_end_to_k[2048];
+    for (int t = d; t < L; t += blockDim.x) s_end_to_k[t] = -1;
+    __syncthreads();
+    for (int k = d; k < K_cap; k += blockDim.x) {
+        if (vb[k]) {
+            int tk = eb[k];
+            if (tk >= 0 && tk < L) s_end_to_k[tk] = k;
+        }
+    }
+    __syncthreads();
+
+    float ds = 0.0f;
+    for (int t = L - 1; t >= 1; --t) {
+        float g = dob[(size_t)t * D + d];
+        if (dhb != nullptr && skip_scale != 0.0f) {
+            dhb[(size_t)(t - 1) * D + d] += skip_scale * g;
+        }
+        ds += g;
+        int k = s_end_to_k[t - 1];
+        if (k >= 0) {
+            float alpha = fminf(fmaxf(pb[t - 1], 0.05f), 1.0f);
+            dzb[(size_t)k * D + d] = alpha * ds;
+            ds = (1.0f - alpha) * ds;
+        }
+    }
+}
+
+void jepa_hnet_dechunk_causal_fwd(
+    jepa_stream_t stream,
+    const float* z_chunks, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    const float* probs, const float* h_byte, float* out,
+    int B, int L, int K_cap, int D
+) {
+    k_hnet_dechunk_causal_fwd<<<B, D, 0, (cudaStream_t)stream>>>(
+        z_chunks, chunk_ends, valid_mask, probs, h_byte, out, B, L, K_cap, D
+    );
+}
+
+void jepa_hnet_dechunk_causal_bwd(
+    jepa_stream_t stream,
+    const float* dout, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    const float* probs, float* dz_chunks, float* dh_byte_accum,
+    int B, int L, int K_cap, int D, float skip_scale
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaMemsetAsync(dz_chunks, 0, (size_t)B * K_cap * D * sizeof(float), s);
+    k_hnet_dechunk_causal_bwd<<<B, D, 0, s>>>(
+        dout, chunk_ends, valid_mask, probs, dz_chunks, dh_byte_accum, B, L, K_cap, D, skip_scale
+    );
+}

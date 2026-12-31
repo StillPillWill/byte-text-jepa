@@ -366,6 +366,27 @@ JEPA_API void jepa_scatter_ncm_prefix_bwd(
     float* dh_online, float* dpred_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix, float chunk_scale
 );
 
+JEPA_API void jepa_hnet_dechunk_causal_fwd(
+    jepa_stream_t stream,
+    const float* z_chunks, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    const float* probs, const float* h_byte, float* out,
+    int B, int L, int K_cap, int D
+);
+
+JEPA_API void jepa_hnet_dechunk_causal_bwd(
+    jepa_stream_t stream,
+    const float* dout, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    const float* probs, float* dz_chunks, float* dh_byte_accum,
+    int B, int L, int K_cap, int D, float skip_scale
+);
+
+JEPA_API void jepa_selective_byte_ce_fwd_bwd(
+    jepa_stream_t stream,
+    const float* logits, const float* conf_logit, const uint8_t* targets,
+    float* dlogits, float* dconf_logit, float* out_stats_4f,
+    int B, int L, float loss_scale, float aux_w, float abstain_tau
+);
+
 #ifdef __cplusplus
 }
 #endif

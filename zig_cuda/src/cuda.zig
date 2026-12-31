@@ -281,6 +281,9 @@ pub extern "c" fn jepa_ncm_strip_prefix(stream: Stream, seq_in: [*]const f32, ou
 pub extern "c" fn jepa_ncm_pad_prefix_grad(stream: Stream, dout_no_prefix: [*]const f32, dseq_out: [*]f32, B: c_int, L_seq: c_int, P_prefix: c_int, D: c_int) void;
 pub extern "c" fn jepa_gather_ncm_prefix(stream: Stream, h_online: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8, pred_1n: [*]const f32, prefix_out: [*]f32, B: c_int, K_cap: c_int, D: c_int, block_i: c_int, blk_len: c_int, P_prefix: c_int) void;
 pub extern "c" fn jepa_scatter_ncm_prefix_bwd(stream: Stream, dprefix: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8, dh_online: ?[*]f32, dpred_out: ?[*]f32, B: c_int, K_cap: c_int, D: c_int, block_i: c_int, blk_len: c_int, P_prefix: c_int, chunk_scale: f32) void;
+pub extern "c" fn jepa_hnet_dechunk_causal_fwd(stream: Stream, z_chunks: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8, probs: [*]const f32, h_byte: [*]const f32, out: [*]f32, B: c_int, L: c_int, K_cap: c_int, D: c_int) void;
+pub extern "c" fn jepa_hnet_dechunk_causal_bwd(stream: Stream, dout: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8, probs: [*]const f32, dz_chunks: [*]f32, dh_byte_accum: ?[*]f32, B: c_int, L: c_int, K_cap: c_int, D: c_int, skip_scale: f32) void;
+pub extern "c" fn jepa_selective_byte_ce_fwd_bwd(stream: Stream, logits: [*]const f32, conf_logit: [*]const f32, targets: [*]const u8, dlogits: ?[*]f32, dconf_logit: ?[*]f32, out_stats_4f: ?[*]f32, B: c_int, L: c_int, loss_scale: f32, aux_w: f32, abstain_tau: f32) void;
 
 // =========================================================================
 // Helpers: Streams, Memory Info, Pinned Host Buffers, Bump DeviceArena

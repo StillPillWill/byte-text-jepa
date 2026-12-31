@@ -925,3 +925,116 @@ void jepa_scatter_ncm_prefix_bwd(
         dprefix, chunk_ends, valid_mask, dh_online, dpred_out, B, K_cap, D, block_i, blk_len, P_prefix, chunk_scale
     );
 }
+
+/* =========================================================================
+ * Selective Confidence-Gated Byte Cross-Entropy (Chow's Rule / Adaptive Emit)
+ *   For each byte t >= 1 (skips t == 0 since out[0] = 0):
+ *     l_ce = -log softmax(logits[n])[target[n]]
+ *     c = sigmoid(conf_logit[n]) in (0, 1)
+ *     loss_n = aux_w * l_ce + (1 - aux_w) * (c * l_ce + (1 - c) * abstain_tau)
+ *   Model learns to commit (c -> 1) when confident (l_ce < tau) and stop early
+ *   (c -> 0) with lesser penalty tau when uncertain, while aux_w keeps true bpb sharp!
+ *   1 warp (32 threads) per row over V = 256 -> 8 bins/thread, ultra-fast!
+ * ========================================================================= */
+__global__ void k_selective_byte_ce_w32(
+    const float* __restrict__ logits,      /* (B*L, 256) */
+    const float* __restrict__ conf_logit,  /* (B*L,) */
+    const uint8_t* __restrict__ targets,   /* (B*L,) */
+    float* __restrict__ dlogits,           /* optional (B*L, 256) */
+    float* __restrict__ dconf_logit,       /* optional (B*L,) */
+    float* __restrict__ out_stats,         /* 4 floats: [ce_sum, sel_ce_sum, commit_cnt, sel_loss_sum] */
+    int B, int L, float loss_scale, float aux_w, float abstain_tau
+) {
+    int wid_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int N = B * L;
+    if (wid_global >= N) return;
+
+    int t = wid_global % L;
+    const float* row = logits + (size_t)wid_global * 256;
+    float* drow = (dlogits != nullptr) ? (dlogits + (size_t)wid_global * 256) : nullptr;
+
+    if (t == 0) {
+        if (drow != nullptr) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) drow[lane + i * 32] = 0.0f;
+        }
+        if (dconf_logit != nullptr && lane == 0) dconf_logit[wid_global] = 0.0f;
+        return;
+    }
+
+    float vals[8];
+    float mx = -1e30f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float v = row[lane + i * 32];
+        vals[i] = v;
+        if (v > mx) mx = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, mx, off);
+        if (ov > mx) mx = ov;
+    }
+
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i] = expf(vals[i] - mx);
+        sum += vals[i];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    float inv_sum = 1.0f / fmaxf(sum, 1e-12f);
+
+    int tgt = (int)targets[wid_global];
+    float p_tgt = expf(row[tgt] - mx) * inv_sum;
+    float l_ce = -logf(fmaxf(p_tgt, 1e-12f));
+
+    float gl = conf_logit[wid_global];
+    float c = 1.0f / (1.0f + expf(-gl));
+    float one_m_aux = 1.0f - aux_w;
+    float w_ce = aux_w + one_m_aux * c;
+    float inv_active = 1.0f / (float)(B * (L - 1));
+
+    if (drow != nullptr) {
+        float scale = loss_scale * inv_active * w_ce;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int v = lane + i * 32;
+            float p = vals[i] * inv_sum;
+            drow[v] = scale * (p - ((v == tgt) ? 1.0f : 0.0f));
+        }
+    }
+    if (lane == 0) {
+        if (dconf_logit != nullptr) {
+            dconf_logit[wid_global] = loss_scale * inv_active * one_m_aux * (l_ce - abstain_tau) * c * (1.0f - c);
+        }
+        if (out_stats != nullptr) {
+            float sel_l = aux_w * l_ce + one_m_aux * (c * l_ce + (1.0f - c) * abstain_tau);
+            atomicAdd(&out_stats[0], l_ce * inv_active);
+            if (c >= 0.5f) {
+                atomicAdd(&out_stats[1], l_ce);
+                atomicAdd(&out_stats[2], 1.0f);
+            }
+            atomicAdd(&out_stats[3], sel_l * inv_active);
+        }
+    }
+}
+
+void jepa_selective_byte_ce_fwd_bwd(
+    jepa_stream_t stream,
+    const float* logits, const float* conf_logit, const uint8_t* targets,
+    float* dlogits, float* dconf_logit, float* out_stats_4f,
+    int B, int L, float loss_scale, float aux_w, float abstain_tau
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    if (out_stats_4f != nullptr) cudaMemsetAsync(out_stats_4f, 0, 4 * sizeof(float), s);
+    int N = B * L;
+    int warps_per_blk = 4; // 128 threads/block
+    int blocks = (N + warps_per_blk - 1) / warps_per_blk;
+    k_selective_byte_ce_w32<<<blocks, warps_per_blk * 32, 0, s>>>(
+        logits, conf_logit, targets, dlogits, dconf_logit, out_stats_4f,
+        B, L, loss_scale, aux_w, abstain_tau
+    );
+}

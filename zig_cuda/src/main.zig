@@ -5,7 +5,7 @@ const data_mod = @import("data.zig");
 const ckpt_mod = @import("checkpoint.zig");
 const live_mod = @import("live_config.zig");
 const tape = @import("model_tape.zig");
-const ncm_mod = @import("ncm_concurrent.zig");
+const hnet_dec_mod = @import("hnet_decoder.zig");
 
 const CliArgs = struct {
     preset: []const u8 = "190m",
@@ -143,22 +143,22 @@ pub fn main() !void {
     var model = try tape.JepaFullModel.init(allocator, cfg, compute_stream);
     defer model.deinit(allocator);
 
-    var ncm = try ncm_mod.NcmConcurrent.init(allocator, cfg.batch_size, cfg.d_model, cfg.use_bf16, compute_stream);
-    defer ncm.deinit(allocator);
+    var hnet_dec = try hnet_dec_mod.HNetRevDecoder.init(allocator, cfg.batch_size, cfg.seq_len, cfg.kCap(), cfg.d_model, cfg.use_bf16, compute_stream);
+    defer hnet_dec.deinit(allocator);
 
     const actual_jepa_m = @as(f64, @floatFromInt(model.weightFloats())) / 1e6;
-    const actual_ncm_m = @as(f64, @floatFromInt(ncm.weightFloats())) / 1e6;
+    const actual_dec_m = @as(f64, @floatFromInt(hnet_dec.weightFloats())) / 1e6;
 
     std.debug.print(
         \\================================================================================
-        \\  Zig+CUDA v4: EMA Multi-Horizon Byte-JEPA + Concurrent Joint-Grad 4-Scale NCM
+        \\  Zig+CUDA v5: EMA Multi-Horizon Byte-JEPA + Reversed H-Net Adaptive Decoder
         \\  JEPA Core: {d:.2}M params (2L byte + 16L 3:1 Hybrid) + EMA Target (tau={d:.3})
-        \\  Concurrent NCM: {d:.2}M params (4-Scale RVQ-VAE V=1024 + 6L Block-Causal d=512)
+        \\  H-Net Rev Decoder: {d:.2}M params (Causal Dechunk + 4L DeltaNet + Conf Gate)
         \\  Seq={d}B ({d}x{d}B | 1n/2n/4n/8n | {d}-pool hard negs) | bs={d}x{d} | gw={d:.2}
         \\================================================================================
         \\
     , .{
-        actual_jepa_m, cfg.ema_decay, actual_ncm_m,
+        actual_jepa_m, cfg.ema_decay, actual_dec_m,
         cfg.seq_len, cfg.num_blocks, cfg.blockLen(), cfg.batch_size * (cfg.num_blocks - 1),
         cfg.batch_size, cfg.grad_accum, cfg.ncm_grad_weight,
     });
@@ -199,7 +199,6 @@ pub fn main() !void {
 
     const d_bytes = [2][*]u8{ io_arena.alloc(u8, B * L), io_arena.alloc(u8, B * L) };
     const d_tgt_bytes = io_arena.alloc(u8, B_tgt * blk_len);
-    const d_ncm_tgt_bytes = io_arena.alloc(u8, B * blk_len);
 
     // Online front-end & router buffers
     const d_dh_byte = io_arena.alloc(f32, B * L * D_b);
@@ -246,8 +245,7 @@ pub fn main() !void {
     const d_hz_act = io_arena.alloc(f32, B * d_ff);
     const d_pred_ij = io_arena.alloc(f32, B * D);
     const d_dpred = io_arena.alloc(f32, B * D);
-    const d_ncm_prefix = io_arena.alloc(f32, B * ncm_mod.NcmConcurrent.P_PREFIX * D);
-    const d_dncm_prefix = io_arena.alloc(f32, B * ncm_mod.NcmConcurrent.P_PREFIX * D);
+    const d_gen_bytes = io_arena.alloc(u8, 512);
     const d_dhz_act = io_arena.alloc(f32, B * d_ff);
     const d_dhz_gate = io_arena.alloc(f32, B * d_ff);
     const d_dhz_up = io_arena.alloc(f32, B * d_ff);
@@ -270,13 +268,13 @@ pub fn main() !void {
     const vic_scratch_len = B * M * D + D * D + 2 * D;
     const d_scratch = io_arena.alloc(f32, @max(@max(muon_scratch_len, pool_scratch_len), vic_scratch_len));
 
-    // Exact resumability (warm-starts 124.4M JEPA + aligns EMA Target + loads NCM if present!)
+    // Exact resumability (warm-starts 124.4M JEPA + aligns EMA Target + loads Reversed H-Net Decoder if present!)
     var start_step: usize = 0;
-    var ncm_start_step: usize = 0;
+    var dec_start_step: usize = 0;
     const w_ptr: [*]f32 = @ptrCast(@alignCast(model.w_arena.base));
     const o_ptr: [*]f32 = @ptrCast(@alignCast(model.o_arena.base));
-    const nw_ptr: [*]f32 = @ptrCast(@alignCast(ncm.w_arena.base));
-    const no_ptr: [*]f32 = @ptrCast(@alignCast(ncm.o_arena.base));
+    const dw_ptr: [*]f32 = @ptrCast(@alignCast(hnet_dec.w_arena.base));
+    const do_ptr: [*]f32 = @ptrCast(@alignCast(hnet_dec.o_arena.base));
 
     if (cli.stage != .bench and cli.stage != .profile) {
         if (cli.resume_path) |rp| {
@@ -293,25 +291,25 @@ pub fn main() !void {
                 model.syncEmaFromOnline(compute_stream);
             } else |_| {}
 
-            const ncm_latest = try std.fmt.allocPrint(allocator, "{s}/ncm_latest.bin", .{cli.ckpt_dir});
-            defer allocator.free(ncm_latest);
-            if (ckpt_mod.loadIntoDevice(allocator, ncm_latest, nw_ptr, ncm.weightFloats(), no_ptr, ncm.optFloats(), compute_stream)) |nhdr| {
-                ncm_start_step = @intCast(nhdr.step);
-                if (cfg.use_bf16) ncm.syncAllBf16(compute_stream);
-                std.debug.print("[ncm] Resumed {s} from ncm_step={d}\n", .{ ncm_latest, ncm_start_step });
+            const dec_latest = try std.fmt.allocPrint(allocator, "{s}/hnet_dec_latest.bin", .{cli.ckpt_dir});
+            defer allocator.free(dec_latest);
+            if (ckpt_mod.loadIntoDevice(allocator, dec_latest, dw_ptr, hnet_dec.weightFloats(), do_ptr, hnet_dec.optFloats(), compute_stream)) |dhdr| {
+                dec_start_step = @intCast(dhdr.step);
+                if (cfg.use_bf16) hnet_dec.syncAllBf16(compute_stream);
+                std.debug.print("[hnet-dec] Resumed {s} from dec_step={d}\n", .{ dec_latest, dec_start_step });
             } else |_| {
-                std.debug.print("[ncm] Starting fresh concurrent 4-Scale RVQ-VAE + 6L NCM (150-step codebook warmup before joint-grad flow!)\n", .{});
+                std.debug.print("[hnet-dec] Starting fresh Reversed H-Net 4L DeltaNet Byte Decoder + Confidence Gate (100-step warmup before joint-grad flow!)\n", .{});
             }
         }
     }
 
     const mem = cuda.memInfo();
-    std.debug.print("[gpu] Full {d:.2}M JEPA + {d:.2}M NCM ready | VRAM={d:.2}/{d:.2} GB | start_step={d}\n", .{
-        actual_jepa_m, actual_ncm_m, mem.used_gb, mem.total_gb, start_step,
+    std.debug.print("[gpu] Full {d:.2}M JEPA + {d:.2}M HNet-Dec ready | VRAM={d:.2}/{d:.2} GB | start_step={d}\n", .{
+        actual_jepa_m, actual_dec_m, mem.used_gb, mem.total_gb, start_step,
     });
 
     const total_steps = if (cli.stage == .bench) @min(cfg.steps, 20) else cfg.steps;
-    std.debug.print("\n=== Phase 1+2 Concurrent: EMA Multi-Horizon JEPA + Joint-Grad 4-Scale NCM ({d} steps) ===\n", .{total_steps});
+    std.debug.print("\n=== Phase 1+2 Concurrent: EMA Multi-Horizon JEPA + Reversed H-Net Adaptive Decoder ({d} steps) ===\n", .{total_steps});
 
     var prng = std.Random.Xoshiro256.init(1337 + start_step);
     const rand = prng.random();
@@ -331,24 +329,23 @@ pub fn main() !void {
         }
 
         model.zeroGrads(compute_stream);
-        ncm.zeroGrads(compute_stream);
+        hnet_dec.zeroGrads(compute_stream);
         const micro_scale: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum));
         var h_loss_sum = [_]f32{ 0, 0, 0, 0 };
         var h_acc_sum = [_]f32{ 0, 0, 0, 0 };
         var h_indoc_sum = [_]f32{ 0, 0, 0, 0 };
         var h_count = [_]usize{ 0, 0, 0, 0 };
-        var rvq_bpb_sum: f32 = 0.0;
-        var ncm_bpb_sum: f32 = 0.0;
-        var ncm_acc_sum: f32 = 0.0;
-        var ncm_cnt: usize = 0;
+        var dec_bpb_sum: f32 = 0.0;
+        var sel_bpb_sum: f32 = 0.0;
+        var commit_sum: f32 = 0.0;
+        var dec_cnt: usize = 0;
 
-        // Freeze RVQ-VAE once equal-weight S0/S1/S2/S3 codebook has converged (300 steps) -> strong coarse scales & zero drift!
-        const ncm_age = ncm_start_step + (step - start_step);
-        const rvq_frozen = (ncm_age >= 300);
-        const eff_ncm_gw: f32 = if (ncm_age < 300)
+        // Warm up fresh Reversed H-Net Byte Decoder for 100 steps before ramping joint-grad flow into JEPA!
+        const dec_age = dec_start_step + (step - start_step);
+        const eff_dec_gw: f32 = if (dec_age < 100)
             0.0
-        else if (ncm_age < 500)
-            cfg.ncm_grad_weight * (@as(f32, @floatFromInt(ncm_age - 300)) / 200.0)
+        else if (dec_age < 300)
+            cfg.ncm_grad_weight * (@as(f32, @floatFromInt(dec_age - 100)) / 200.0)
         else
             cfg.ncm_grad_weight;
 
@@ -450,47 +447,16 @@ pub fn main() !void {
                 }
             }
 
-            // --- C2. CONCURRENT JOINT-GRAD 4-SCALE NCM (P=8 JEPA Prefix: last 7 causal H-Net chunks + pred_1n!) ---
-            const i_ncm = (step * cfg.grad_accum + micro) % (M - 1);
-            const j_ncm = i_ncm + 1;
-            for (0..B) |b| {
-                cuda.memcpyD2D(d_ncm_tgt_bytes + b * blk_len, d_bytes[cur] + b * L + j_ncm * blk_len, blk_len, compute_stream);
-            }
-            cuda.jepa_gather_block_slice(compute_stream, d_h_blocks, d_ctx_i, @intCast(B), @intCast(M), @intCast(D), @intCast(i_ncm));
-            cuda.jepa_add_row_bias_fwd(compute_stream, d_ctx_i, model.horizon_emb, d_ctx_h, @intCast(B), @intCast(D));
-            model.horizon_gate.fwd(cublas, compute_stream, d_ctx_h, d_hz_gate, model.wk.x_bf16, B, cfg.use_bf16);
-            model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
-            model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-
-            cuda.jepa_gather_ncm_prefix(
-                compute_stream, d_h_online, d_chunk_ends, d_valid, d_pred_ij, d_ncm_prefix,
-                @intCast(B), @intCast(K_cap), @intCast(D), @intCast(i_ncm), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX,
-            );
-            const nmet = ncm.trainMicroBatch(
-                cublas, compute_stream, d_ncm_tgt_bytes, d_ncm_prefix, d_dncm_prefix,
-                micro_scale, eff_ncm_gw, rvq_frozen, collect_metrics,
+            // --- C2. CONCURRENT REVERSED H-NET BYTE DECODER + CONFIDENCE GATE (ALL 2,048B x 128 DOCS/STEP!) ---
+            const dmet = hnet_dec.forwardBackward(
+                cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, d_h_byte, d_bytes[cur],
+                micro_scale, collect_metrics,
             );
             if (collect_metrics) {
-                rvq_bpb_sum += nmet.rvq_bpb;
-                ncm_bpb_sum += nmet.ncm_bpb;
-                ncm_acc_sum += nmet.ncm_acc;
-                ncm_cnt += 1;
-            }
-
-            // Extract d_dpred from slot P-1 and flow through HorizonSwiGLU -> JEPA blocks!
-            if (eff_ncm_gw > 0.0) {
-                cuda.jepa_scatter_ncm_prefix_bwd(
-                    compute_stream, d_dncm_prefix, d_chunk_ends, d_valid, null, d_dpred,
-                    @intCast(B), @intCast(K_cap), @intCast(D), @intCast(i_ncm), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX, 0.0,
-                );
-                model.horizon_down.bwdScaled(cublas, compute_stream, d_hz_act, d_dpred, d_dhz_act, model.wk.x_bf16, model.wk.dy_bf16, B, eff_ncm_gw, cfg.use_bf16);
-                cuda.jepa_swiglu_bwd(compute_stream, d_dhz_act, d_hz_gate, d_hz_up, d_dhz_gate, d_dhz_up, @intCast(B * d_ff));
-                model.horizon_gate.bwd(cublas, compute_stream, d_ctx_h, d_dhz_gate, d_dctx_i, model.wk.x_bf16, model.wk.dy_bf16, B, cfg.use_bf16);
-                model.horizon_up.bwd(cublas, compute_stream, d_ctx_h, d_dhz_up, d_dctx_tmp, model.wk.x_bf16, model.wk.dy_bf16, B, cfg.use_bf16);
-                cuda.jepa_add_inplace(compute_stream, d_dctx_i, d_dctx_tmp, @intCast(B * D));
-                cuda.jepa_add_row_bias_bwd(compute_stream, d_dctx_i, model.d_horizon_emb, @intCast(B), @intCast(D), 1.0);
-                cuda.jepa_scatter_add_block_slice(compute_stream, d_dctx_i, d_dh_blocks, @intCast(B), @intCast(M), @intCast(D), @intCast(i_ncm), 1.0);
+                dec_bpb_sum += dmet.dec_bpb;
+                sel_bpb_sum += dmet.sel_bpb;
+                commit_sum += dmet.commit_rate;
+                dec_cnt += 1;
             }
 
             cuda.jepa_vicreg_var_cov_fwd_bwd(
@@ -501,16 +467,21 @@ pub fn main() !void {
 
             // --- D. ONLINE 16L BACKBONE + H-NET ROUTER + 2L BYTE FRONT-END BACKPROP ONLY (NO Target BWD!) ---
             cuda.jepa_causal_block_pool_bwd(compute_stream, d_dh_blocks, d_chunk_ends, d_valid, d_dh_online, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
-            if (eff_ncm_gw > 0.0) {
-                // Accumulate dense NCM prefix grads for slots 0..P-2 directly into the last 7 causal H-Net chunks!
-                cuda.jepa_scatter_ncm_prefix_bwd(
-                    compute_stream, d_dncm_prefix, d_chunk_ends, d_valid, d_dh_online, null,
-                    @intCast(B), @intCast(K_cap), @intCast(D), @intCast(i_ncm), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX, eff_ncm_gw,
-                );
-            }
+            // Accumulate Reversed H-Net concept gradients into JEPA's d_dh_online (and update dechunk_proj.dw!)
+            hnet_dec.accumulateIntoJepa(
+                cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs,
+                d_dh_online, null, eff_dec_gw,
+            );
             model.backwardBackboneOnline(cublas, compute_stream, d_valid, d_dh_online, d_inv_rms_on, B, K_cap);
             model.chunk_proj.bwd(cublas, compute_stream, d_packed, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
             cuda.jepa_hnet_pack_bwd(compute_stream, d_dpacked, d_chunk_ends, d_valid, d_dh_byte, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
+            if (eff_dec_gw > 0.0) {
+                // Accumulate shifted skip-connection byte gradients directly into 2L Byte Front-End!
+                cuda.jepa_hnet_dechunk_causal_bwd(
+                    compute_stream, hnet_dec.d_dh, d_chunk_ends, d_valid, d_probs, hnet_dec.d_dz_chunks, d_dh_byte,
+                    @intCast(B), @intCast(L), @intCast(K_cap), hnet_dec_mod.HNetRevDecoder.D_BYTE, eff_dec_gw,
+                );
+            }
 
             cuda.jepa_cosine_router_bwd(compute_stream, d_dprobs, d_rq, d_rk, d_drq, d_drk, @intCast(B), @intCast(L), @intCast(D_b));
             model.router_q.bwd(cublas, compute_stream, d_h_byte, d_drq, d_dh_router_tmp, model.byte_sc.x_bf16, model.byte_sc.dy_bf16, B * L, cfg.use_bf16);
@@ -528,9 +499,9 @@ pub fn main() !void {
         const lr_adamw = cfg.scheduledLr(step, cfg.adamw_lr, total_steps) * lr_mult;
         const mom = cfg_mod.ModelConfig.muonMomentum(step);
         const jepa_ok = model.clipAndStepAll(cublas, compute_stream, d_grad_norm_sq, d_nonfinite, d_scratch, lr_muon, lr_adamw, mom, step1, cfg.ema_decay);
-        const ncm_lr_m = @max(lr_muon, 0.0025);
-        const ncm_lr_a = @max(lr_adamw, 3e-4);
-        const ncm_ok = ncm.clipAndStepAll(cublas, compute_stream, d_scratch, ncm_lr_m, ncm_lr_a, mom, cfg.weight_decay, ncm_age + 1, rvq_frozen);
+        const dec_lr_m = @max(lr_muon, 0.004);
+        const dec_lr_a = @max(lr_adamw, 4e-4);
+        const dec_ok = hnet_dec.clipAndStepAll(cublas, compute_stream, d_scratch, dec_lr_m, dec_lr_a, mom, cfg.weight_decay, dec_age + 1);
 
         var force_save = false;
         if (step1 % cfg.log_interval == 0) {
@@ -554,9 +525,9 @@ pub fn main() !void {
             const r8: f32 = if (h_count[3] > 0) h_acc_sum[3] / @as(f32, @floatFromInt(h_count[3])) else 0.0;
             const id1: f32 = if (h_count[0] > 0) h_indoc_sum[0] / @as(f32, @floatFromInt(h_count[0])) else 0.0;
             const id8: f32 = if (h_count[3] > 0) h_indoc_sum[3] / @as(f32, @floatFromInt(h_count[3])) else 0.0;
-            const rvq_bpb: f32 = if (ncm_cnt > 0) rvq_bpb_sum / @as(f32, @floatFromInt(ncm_cnt)) else 0.0;
-            const ncm_bpb: f32 = if (ncm_cnt > 0) ncm_bpb_sum / @as(f32, @floatFromInt(ncm_cnt)) else 0.0;
-            const ncm_acc: f32 = if (ncm_cnt > 0) ncm_acc_sum / @as(f32, @floatFromInt(ncm_cnt)) else 0.0;
+            const dec_bpb: f32 = if (dec_cnt > 0) dec_bpb_sum / @as(f32, @floatFromInt(dec_cnt)) else 0.0;
+            const sel_bpb: f32 = if (dec_cnt > 0) sel_bpb_sum / @as(f32, @floatFromInt(dec_cnt)) else 0.0;
+            const commit_r: f32 = if (dec_cnt > 0) commit_sum / @as(f32, @floatFromInt(dec_cnt)) else 0.0;
 
             var h_var: f32 = 0;
             var h_cov: f32 = 0;
@@ -584,14 +555,14 @@ pub fn main() !void {
             const ds_mb = if (train_ds) |ds| ds.sizeMB() else 0.0;
 
             std.debug.print(
-                "[JEPA+NCM] step {d:5}/{d} | nce={d:.3} ret240(1/2/4/8n)={d:.2}/{d:.2}/{d:.2}/{d:.2} inDoc(1/8n)={d:.2}/{d:.2} | rvqBpb={d:.2} ncmBpb={d:.2} gw={d:.2} | var={d:.2} cov={d:.2} comp={d:.2}B/c | gn={d:.2} nf={d} lr={d:.5} | {d:.0}ms/st VRAM={d:.2}GB\n",
-                .{ step1, total_steps, h_nce, r1, r2, r4, r8, id1, id8, rvq_bpb, ncm_bpb, eff_ncm_gw, h_var, h_cov, comp_ratio, @sqrt(gn2), nf, lr_muon, ms_step, mi.used_gb },
+                "[JEPA+HNET] step {d:5}/{d} | nce={d:.3} ret240(1/2/4/8n)={d:.2}/{d:.2}/{d:.2}/{d:.2} inDoc(1/8n)={d:.2}/{d:.2} | decBpb={d:.3} selBpb={d:.3} cmt={d:.0}% gw={d:.2} | var={d:.2} cov={d:.2} comp={d:.2}B/c | gn={d:.2} nf={d} lr={d:.5} | {d:.0}ms/st VRAM={d:.2}GB\n",
+                .{ step1, total_steps, h_nce, r1, r2, r4, r8, id1, id8, dec_bpb, sel_bpb, commit_r * 100.0, eff_dec_gw, h_var, h_cov, comp_ratio, @sqrt(gn2), nf, lr_muon, ms_step, mi.used_gb },
             );
 
             const line = std.fmt.bufPrint(
                 &log_buf,
-                "{{\"step\":{d},\"loss/nce\":{d:.6},\"loss/vicreg_var\":{d:.6},\"loss/vicreg_cov\":{d:.6},\"loss/ratio\":{d:.6},\"diag/zo_ret_h1\":{d:.4},\"diag/zo_ret_h2\":{d:.4},\"diag/zo_ret_h4\":{d:.4},\"diag/zo_ret_h8\":{d:.4},\"diag/indoc_h1\":{d:.4},\"diag/indoc_h8\":{d:.4},\"ncm/rvq_bpb\":{d:.4},\"ncm/pred_bpb\":{d:.4},\"ncm/code_acc\":{d:.4},\"ncm/grad_weight\":{d:.4},\"router/compression_ratio\":{d:.3},\"opt/grad_norm\":{d:.4},\"opt/nonfinite\":{d},\"opt/lr_muon\":{d:.6},\"data/stream_mb\":{d:.1},\"perf/ms_per_step\":{d:.2},\"perf/mb_per_sec\":{d:.3},\"sys/vram_used_gb\":{d:.2}}}\n",
-                .{ step1, h_nce, h_var, h_cov, h_rat, r1, r2, r4, r8, id1, id8, rvq_bpb, ncm_bpb, ncm_acc, eff_ncm_gw, comp_ratio, @sqrt(gn2), nf, lr_muon, ds_mb, ms_step, mb_s, mi.used_gb },
+                "{{\"step\":{d},\"loss/nce\":{d:.6},\"loss/vicreg_var\":{d:.6},\"loss/vicreg_cov\":{d:.6},\"loss/ratio\":{d:.6},\"diag/zo_ret_h1\":{d:.4},\"diag/zo_ret_h2\":{d:.4},\"diag/zo_ret_h4\":{d:.4},\"diag/zo_ret_h8\":{d:.4},\"diag/indoc_h1\":{d:.4},\"diag/indoc_h8\":{d:.4},\"dec/bpb\":{d:.4},\"dec/sel_bpb\":{d:.4},\"dec/commit_rate\":{d:.4},\"ncm/pred_bpb\":{d:.4},\"ncm/grad_weight\":{d:.4},\"router/compression_ratio\":{d:.3},\"opt/grad_norm\":{d:.4},\"opt/nonfinite\":{d},\"opt/lr_muon\":{d:.6},\"data/stream_mb\":{d:.1},\"perf/ms_per_step\":{d:.2},\"perf/mb_per_sec\":{d:.3},\"sys/vram_used_gb\":{d:.2}}}\n",
+                .{ step1, h_nce, h_var, h_cov, h_rat, r1, r2, r4, r8, id1, id8, dec_bpb, sel_bpb, commit_r, dec_bpb, eff_dec_gw, comp_ratio, @sqrt(gn2), nf, lr_muon, ds_mb, ms_step, mb_s, mi.used_gb },
             ) catch "";
             appendMetricLine(cli.metrics_jsonl, line);
         }
@@ -649,42 +620,66 @@ pub fn main() !void {
             const val_indoc = val_indoc_sum / @as(f32, @floatFromInt(M - 1));
             last_val_acc = val_acc;
 
-            std.debug.print("  [VAL held-out] step {d} | val_nce={d:.4} val_ret240_h1={d:.3} val_indoc_h1={d:.3}\n", .{ step1, val_nce, val_acc, val_indoc });
-            const vline = std.fmt.bufPrint(&log_buf, "{{\"step\":{d},\"val/nce\":{d:.6},\"val/zo_ret_h1\":{d:.4},\"val/indoc_h1\":{d:.4}}}\n", .{ step1, val_nce, val_acc, val_indoc }) catch "";
+            const val_dec = hnet_dec.evalBatch(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0]);
+            std.debug.print("  [VAL held-out] step {d} | val_nce={d:.4} val_ret240_h1={d:.3} val_indoc_h1={d:.3} | val_dec_bpb={d:.3} val_sel_bpb={d:.3} cmt={d:.0}%\n", .{
+                step1, val_nce, val_acc, val_indoc, val_dec.dec_bpb, val_dec.sel_bpb, val_dec.commit_rate * 100.0,
+            });
+            const vline = std.fmt.bufPrint(&log_buf, "{{\"step\":{d},\"val/nce\":{d:.6},\"val/zo_ret_h1\":{d:.4},\"val/indoc_h1\":{d:.4},\"val/dec_bpb\":{d:.4},\"val/sel_bpb\":{d:.4},\"val/commit_rate\":{d:.4}}}\n", .{
+                step1, val_nce, val_acc, val_indoc, val_dec.dec_bpb, val_dec.sel_bpb, val_dec.commit_rate,
+            }) catch "";
             appendMetricLine(cli.metrics_jsonl, vline);
 
-            // Live 4-Step Parallel NCM Prediction Sample on held-out doc 0 (block 7 -> block 8)!
+            // Live Adaptive-Horizon Reversed H-Net Generation on held-out doc 0 (prompt=128B -> generate 128B!)
+            // Emits up to MAX_EMIT=12 bytes per JEPA concept refresh, stopping early whenever conf < 0.50!
             const sample_i: usize = 7;
-            cuda.jepa_gather_block_slice(compute_stream, d_h_blocks, d_ctx_i, @intCast(B), @intCast(M), @intCast(D), @intCast(sample_i));
-            cuda.jepa_add_row_bias_fwd(compute_stream, d_ctx_i, model.horizon_emb, d_ctx_h, @intCast(B), @intCast(D));
-            model.horizon_gate.fwd(cublas, compute_stream, d_ctx_h, d_hz_gate, model.wk.x_bf16, B, cfg.use_bf16);
-            model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
-            model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_gather_ncm_prefix(
-                compute_stream, d_h_online, d_chunk_ends, d_valid, d_pred_ij, d_ncm_prefix,
-                @intCast(B), @intCast(K_cap), @intCast(D), @intCast(sample_i), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX,
-            );
-            var gen_bytes: [ncm_mod.NcmConcurrent.BLK_LEN]u8 = undefined;
-            ncm.sample4StepParallel(cublas, compute_stream, d_ncm_prefix, &gen_bytes);
-            std.debug.print("  [LIVE 4-STEP PARALLEL NCM SAMPLE (held-out FineWeb-Edu)]\n", .{});
+            var gen_seq: [256]u8 = undefined;
+            @memcpy(gen_seq[0..128], h_val_bytes.slice[sample_i * blk_len .. (sample_i + 1) * blk_len]);
+            var gen_pos: usize = 128;
+            var jepa_bursts: usize = 0;
+            var burst_len: usize = hnet_dec_mod.HNetRevDecoder.MAX_EMIT; // force initial JEPA pass
+            var gen_k_cur: usize = 0;
+            while (gen_pos < 256) {
+                const L_cur = gen_pos + 1;
+                gen_seq[gen_pos] = 0; // causal placeholder (never seen by byte[t-1] or chunks<t!)
+                cuda.memcpyH2D(d_gen_bytes, &gen_seq, L_cur, compute_stream);
+                const g_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_gen_bytes, 1, L_cur, false);
+                if (burst_len >= hnet_dec_mod.HNetRevDecoder.MAX_EMIT) {
+                    // Refresh 124.4M JEPA concept states!
+                    model.router_q.fwd(cublas, compute_stream, g_hb, d_rq, model.byte_sc.x_bf16, L_cur, cfg.use_bf16);
+                    model.router_k.fwd(cublas, compute_stream, g_hb, d_rk, model.byte_sc.x_bf16, L_cur, cfg.use_bf16);
+                    gen_k_cur = @min(K_cap, @max(16, (L_cur + 3) / 4));
+                    cuda.jepa_hnet_route_and_pack(compute_stream, g_hb, d_rq, d_rk, d_probs, d_bmask, d_packed, d_chunk_conf, d_chunk_ends, d_valid, d_counts, 1, @intCast(L_cur), @intCast(D_b), @intCast(gen_k_cur));
+                    model.chunk_proj.fwd(cublas, compute_stream, d_packed, model.online_inputs[0], model.wk.x_bf16, gen_k_cur, cfg.use_bf16);
+                    model.forwardBackboneOnline(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, 1, gen_k_cur, false);
+                    jepa_bursts += 1;
+                    burst_len = 0;
+                }
+                const pred_res = hnet_dec.predictNextByte(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, g_hb, L_cur, gen_k_cur, 0.70, rand);
+                gen_seq[gen_pos] = pred_res.byte;
+                gen_pos += 1;
+                burst_len += 1;
+                // Adaptive early-stop: if unsure (conf < 0.50), stop emitting from this concept and consult JEPA immediately!
+                if (pred_res.conf < 0.50) burst_len = hnet_dec_mod.HNetRevDecoder.MAX_EMIT;
+            }
+            const avg_emit = 128.0 / @as(f32, @floatFromInt(@max(1, jepa_bursts)));
+            std.debug.print("  [LIVE REVERSED H-NET ADAPTIVE SAMPLE (avgEmit={d:.1}B/JEPA-step, max={d}B, T=0.70)]\n", .{ avg_emit, hnet_dec_mod.HNetRevDecoder.MAX_EMIT });
             printSanitizedBytes("PROMPT   ", h_val_bytes.slice[sample_i * blk_len .. (sample_i + 1) * blk_len]);
             printSanitizedBytes("TRUE NEXT", h_val_bytes.slice[(sample_i + 1) * blk_len .. (sample_i + 2) * blk_len]);
-            printSanitizedBytes("NCM 4STEP", &gen_bytes);
+            printSanitizedBytes("HNET-REV ", gen_seq[128..256]);
         }
 
         const preempted = ckpt_mod.stop_requested.load(.seq_cst);
-        if (cli.stage != .bench and jepa_ok and ncm_ok and (preempted or force_save or step1 % cfg.ckpt_interval == 0 or step1 == total_steps)) {
+        if (cli.stage != .bench and jepa_ok and dec_ok and (preempted or force_save or step1 % cfg.ckpt_interval == 0 or step1 == total_steps)) {
             const rng_s = if (train_ds) |ds| ds.getRngState() else .{ 0, 0, 0, 0 };
-            if (preempted) std.debug.print("\n[signal] Preemption/Ctrl+C — saving JEPA + NCM checkpoints!\n", .{});
+            if (preempted) std.debug.print("\n[signal] Preemption/Ctrl+C — saving JEPA + HNet-Dec checkpoints!\n", .{});
             try ckpt_mod.saveAtomicAndBackup(
                 allocator, cli.ckpt_dir, "jepa", 0, step1, D, cfg.num_layers, last_val_acc,
                 rng_s, w_ptr, model.weightFloats(), o_ptr, model.optFloats(),
                 compute_stream, cli.enable_gdrive, preempted,
             );
             try ckpt_mod.saveAtomicAndBackup(
-                allocator, cli.ckpt_dir, "ncm", 2, ncm_age + 1, ncm_mod.NcmConcurrent.D_NCM, ncm_mod.NcmConcurrent.NUM_LAYERS, last_val_acc,
-                rng_s, nw_ptr, ncm.weightFloats(), no_ptr, ncm.optFloats(),
+                allocator, cli.ckpt_dir, "hnet_dec", 3, dec_age + 1, hnet_dec_mod.HNetRevDecoder.D_BYTE, hnet_dec_mod.HNetRevDecoder.NUM_LAYERS, last_val_acc,
+                rng_s, dw_ptr, hnet_dec.weightFloats(), do_ptr, hnet_dec.optFloats(),
                 compute_stream, cli.enable_gdrive, false,
             );
             if (preempted) return;
