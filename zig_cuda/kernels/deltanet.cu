@@ -19,8 +19,9 @@
  * ========================================================================= */
 
 static constexpr int HD = 32;
-static constexpr int WARPS_PER_BLK = 4;
-static constexpr int BWD_WARPS = 2;
+// 1 warp/block = 128..384 blocks across all 82 RTX 3090 SMs (fixes 61% idle SMs at B=16, H=8/12!)
+static constexpr int WARPS_PER_BLK = 1;
+static constexpr int BWD_WARPS = 1;
 static constexpr int CKPT_STRIDE = 4;
 
 __global__ void k_deltanet_sram_fwd_4w(

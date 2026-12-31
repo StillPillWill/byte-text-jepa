@@ -546,7 +546,7 @@ __global__ void k_hnet_dechunk_causal_fwd(
     int B, int L, int K_cap, int D
 ) {
     int b = blockIdx.x;
-    int d = threadIdx.x;
+    int d = blockIdx.y * 32 + threadIdx.x;
     if (b >= B || d >= D) return;
 
     const float* zb = z_chunks + (size_t)b * K_cap * D;
@@ -556,17 +556,17 @@ __global__ void k_hnet_dechunk_causal_fwd(
     const float* hb = h_byte + (size_t)b * L * D;
     float* ob = out + (size_t)b * L * D;
 
-    // Cache chunk_ends & valid count into shared memory once per block
+    // Cache chunk_ends & valid count into shared memory once per 32-thread warp-block (192 blocks across 82 SMs!)
     __shared__ int s_end_to_k[2048];
-    for (int t = d; t < L; t += blockDim.x) s_end_to_k[t] = -1;
-    __syncthreads();
-    for (int k = d; k < K_cap; k += blockDim.x) {
+    for (int t = threadIdx.x; t < L; t += 32) s_end_to_k[t] = -1;
+    __syncwarp();
+    for (int k = threadIdx.x; k < K_cap; k += 32) {
         if (vb[k]) {
             int tk = eb[k];
             if (tk >= 0 && tk < L) s_end_to_k[tk] = k;
         }
     }
-    __syncthreads();
+    __syncwarp();
 
     ob[d] = 0.0f;
     float s = 0.0f;
@@ -590,7 +590,7 @@ __global__ void k_hnet_dechunk_causal_bwd(
     int B, int L, int K_cap, int D, float skip_scale
 ) {
     int b = blockIdx.x;
-    int d = threadIdx.x;
+    int d = blockIdx.y * 32 + threadIdx.x;
     if (b >= B || d >= D) return;
 
     const float* dob = dout + (size_t)b * L * D;
@@ -601,15 +601,15 @@ __global__ void k_hnet_dechunk_causal_bwd(
     float* dhb = (dh_byte_accum != nullptr) ? (dh_byte_accum + (size_t)b * L * D) : nullptr;
 
     __shared__ int s_end_to_k[2048];
-    for (int t = d; t < L; t += blockDim.x) s_end_to_k[t] = -1;
-    __syncthreads();
-    for (int k = d; k < K_cap; k += blockDim.x) {
+    for (int t = threadIdx.x; t < L; t += 32) s_end_to_k[t] = -1;
+    __syncwarp();
+    for (int k = threadIdx.x; k < K_cap; k += 32) {
         if (vb[k]) {
             int tk = eb[k];
             if (tk >= 0 && tk < L) s_end_to_k[tk] = k;
         }
     }
-    __syncthreads();
+    __syncwarp();
 
     float ds = 0.0f;
     for (int t = L - 1; t >= 1; --t) {
@@ -633,7 +633,8 @@ void jepa_hnet_dechunk_causal_fwd(
     const float* probs, const float* h_byte, float* out,
     int B, int L, int K_cap, int D
 ) {
-    k_hnet_dechunk_causal_fwd<<<B, D, 0, (cudaStream_t)stream>>>(
+    dim3 grid(B, (D + 31) / 32);
+    k_hnet_dechunk_causal_fwd<<<grid, 32, 0, (cudaStream_t)stream>>>(
         z_chunks, chunk_ends, valid_mask, probs, h_byte, out, B, L, K_cap, D
     );
 }
@@ -646,7 +647,8 @@ void jepa_hnet_dechunk_causal_bwd(
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     cudaMemsetAsync(dz_chunks, 0, (size_t)B * K_cap * D * sizeof(float), s);
-    k_hnet_dechunk_causal_bwd<<<B, D, 0, s>>>(
+    dim3 grid(B, (D + 31) / 32);
+    k_hnet_dechunk_causal_bwd<<<grid, 32, 0, s>>>(
         dout, chunk_ends, valid_mask, probs, dz_chunks, dh_byte_accum, B, L, K_cap, D, skip_scale
     );
 }

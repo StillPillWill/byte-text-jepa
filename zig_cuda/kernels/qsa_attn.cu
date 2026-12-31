@@ -67,19 +67,36 @@ __global__ void k_qsa_gqa_fwd_flash(
 
         if (q_active) {
             int s_end = min(tile_len, t + 1 - s0);
+            // Parallel-32 Tile-Max Online Softmax: compute all 32 key dots, then 1 parallel expf across 32 lanes!
+            float score_lane = -1e30f;
             for (int s_loc = 0; s_loc < s_end; ++s_loc) {
                 if (!s_vm[s_loc]) continue;
                 float dot = qd * s_K[s_loc][d];
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-                float score = dot * scale;
+                if (d == s_loc) score_lane = dot * scale;
+            }
+            float m_tile = score_lane;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off));
 
-                float m_new = fmaxf(m_max, score);
+            if (m_tile > -1e20f) {
+                float m_new = fmaxf(m_max, m_tile);
                 float exp_old = expf(m_max - m_new);
-                float exp_cur = expf(score - m_new);
-                l_sum = l_sum * exp_old + exp_cur;
-                acc = acc * exp_old + exp_cur * s_V[s_loc][d];
+                float p_lane = (d < s_end && s_vm[d]) ? expf(score_lane - m_new) : 0.0f;
+
+                float l_tile = p_lane;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off);
+
+                acc *= exp_old;
+                l_sum = l_sum * exp_old + l_tile;
                 m_max = m_new;
+
+                for (int s_loc = 0; s_loc < s_end; ++s_loc) {
+                    float w = __shfl_sync(0xffffffffu, p_lane, s_loc);
+                    acc += w * s_V[s_loc][d];
+                }
             }
         }
         __syncthreads();
@@ -159,22 +176,27 @@ __global__ void k_qsa_gqa_bwd_dq(
 
         if (q_active) {
             int s_end = min(tile_len, t + 1 - s0);
+            // Parallel-32 expf across all 32 keys in tile -> 32x fewer SFU expf stalls!
+            float score_lane = -1e30f;
+            float dp_lane = 0.0f;
             for (int s_loc = 0; s_loc < s_end; ++s_loc) {
                 if (!s_vm[s_loc]) continue;
-                float ks = s_K[s_loc][d];
-                float vs = s_V[s_loc][d];
-
-                float dot = qd * ks;
+                float dot = qd * s_K[s_loc][d];
+                float dp  = dod * s_V[s_loc][d];
                 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-                float p = expf(dot * scale - lse_t);
-
-                float dp = dod * vs;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) dp += __shfl_xor_sync(0xffffffffu, dp, off);
-                float ds = p * (dp - D_t) * scale;
-
-                dqd += ds * ks;
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    dp  += __shfl_xor_sync(0xffffffffu, dp, off);
+                }
+                if (d == s_loc) {
+                    score_lane = dot * scale;
+                    dp_lane = dp;
+                }
+            }
+            float ds_lane = (d < s_end && s_vm[d]) ? (expf(score_lane - lse_t) * (dp_lane - D_t) * scale) : 0.0f;
+            for (int s_loc = 0; s_loc < s_end; ++s_loc) {
+                float ds = __shfl_sync(0xffffffffu, ds_lane, s_loc);
+                dqd += ds * s_K[s_loc][d];
             }
         }
         __syncthreads();
@@ -264,23 +286,31 @@ __global__ void k_qsa_gqa_bwd_dkv(
 
             if (kv_active) {
                 int q_start = max(0, s - t0);
+                // Parallel-32 expf across all 32 queries in tile -> 32x fewer SFU expf stalls!
+                float score_lane = -1e30f;
+                float dp_lane = 0.0f;
                 for (int q_loc = q_start; q_loc < tile_len; ++q_loc) {
                     if (!s_vm[q_loc]) continue;
-                    float qt = s_Q[q_loc][d];
-                    float dot_t = s_dO[q_loc][d];
-
-                    float dot = qt * kd;
+                    float dot = s_Q[q_loc][d] * kd;
+                    float dp  = s_dO[q_loc][d] * vd;
                     #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-                    float p = expf(dot * scale - s_lse[q_loc]);
-
-                    float dp = dot_t * vd;
-                    #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) dp += __shfl_xor_sync(0xffffffffu, dp, off);
-                    float ds = p * (dp - s_D[q_loc]) * scale;
-
-                    dkd += ds * qt;
-                    dvd += p * dot_t;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                        dp  += __shfl_xor_sync(0xffffffffu, dp, off);
+                    }
+                    if (d == q_loc) {
+                        score_lane = dot * scale;
+                        dp_lane = dp;
+                    }
+                }
+                bool active_q = (d >= q_start && d < tile_len && s_vm[d]);
+                float p_lane  = active_q ? expf(score_lane - s_lse[d]) : 0.0f;
+                float ds_lane = active_q ? (p_lane * (dp_lane - s_D[d]) * scale) : 0.0f;
+                for (int q_loc = q_start; q_loc < tile_len; ++q_loc) {
+                    float ds = __shfl_sync(0xffffffffu, ds_lane, q_loc);
+                    float p  = __shfl_sync(0xffffffffu, p_lane, q_loc);
+                    dkd += ds * s_Q[q_loc][d];
+                    dvd += p  * s_dO[q_loc][d];
                 }
             }
             __syncthreads();
