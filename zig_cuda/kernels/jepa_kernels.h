@@ -156,6 +156,33 @@ JEPA_API void jepa_deltanet_sram_bwd(
     int B, int H, int L
 );
 
+/* Fused Causal GQA / QSA Attention (head_dim == 32, online softmax in FP32) */
+JEPA_API void jepa_qsa_gqa_fwd(
+    jepa_stream_t stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    const uint8_t* valid_mask,
+    float* out,
+    float* lse,
+    int B, int H_q, int H_kv, int L
+);
+
+JEPA_API void jepa_qsa_gqa_bwd(
+    jepa_stream_t stream,
+    const float* dout,
+    const float* out,
+    const float* lse,
+    const float* q,
+    const float* k,
+    const float* v,
+    const uint8_t* valid_mask,
+    float* dq,
+    float* dk,
+    float* dv,
+    int B, int H_q, int H_kv, int L
+);
+
 /* Fused H-Net Dynamic Cosine Router + Chunk-Ending Packer (zero CPU-GPU sync) */
 JEPA_API void jepa_hnet_route_and_pack(
     jepa_stream_t stream,

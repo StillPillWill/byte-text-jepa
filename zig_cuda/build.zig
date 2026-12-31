@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const cu_files = [_][]const u8{
         "kernels/elementwise.cu",
         "kernels/deltanet.cu",
+        "kernels/qsa_attn.cu",
         "kernels/hnet_router.cu",
         "kernels/jepa_ops.cu",
     };

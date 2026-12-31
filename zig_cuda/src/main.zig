@@ -157,4 +157,29 @@ pub fn main() !void {
         "Completed {d} steps in {d:.2} ms ({d:.3} ms/step, {d:.2} MB/s) | nce={d:.4} acc={d:.3}\n",
         .{ n_steps, elapsed_ms, ms_per_step, mb_per_sec, h_loss, h_acc },
     );
+
+    // Append JSONL metric line (tailed live by wandb_tail.py with zero PyTorch dependency)
+    if (std.fs.cwd().createFile("metrics.jsonl", .{ .truncate = false })) |mf| {
+        defer mf.close();
+        try mf.seekFromEnd(0);
+        try mf.writer().print(
+            "{{\"step\": {d}, \"loss/nce\": {d:.6}, \"diag/zo_ret_h1\": {d:.4}, \"perf/ms_per_step\": {d:.3}, \"perf/mb_per_sec\": {d:.2}}}\n",
+            .{ n_steps, h_loss, h_acc, ms_per_step, mb_per_sec },
+        );
+    } else |_| {}
+
+    // Save raw checkpoint and asynchronously back up to Google Drive (reuses RL_DRIVE_* env vars)
+    const ckpt_path = "jepa_zig_latest.bin";
+    if (std.fs.cwd().createFile(ckpt_path, .{})) |cf| {
+        defer cf.close();
+        const h_w = try allocator.alloc(f32, D * D);
+        defer allocator.free(h_w);
+        cuda.memcpyD2H(h_w.ptr, d_w, h_w.len * @sizeOf(f32), stream);
+        cuda.sync(stream);
+        try cf.writeAll(std.mem.sliceAsBytes(h_w));
+
+        // Non-blocking async upload so the RTX 3090 never stalls waiting on Google Drive
+        var child = std.process.Child.init(&.{ "python3", "gdrive_backup.py", "--file", ckpt_path }, allocator);
+        _ = child.spawn() catch {};
+    } else |_| {}
 }
