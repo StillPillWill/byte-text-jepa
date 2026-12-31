@@ -604,14 +604,7 @@ pub fn main() !void {
             cuda.jepa_hnet_route_and_pack(compute_stream, vt_hb, d_t_rq, d_t_rk, d_t_probs, d_t_bmask, d_t_packed, d_t_conf, d_t_ends, d_t_valid, d_t_counts, @intCast(B_tgt), @intCast(blk_len), @intCast(D_b), @intCast(K_tgt));
             model.ema_chunk_proj.fwd(cublas, compute_stream, d_t_packed, model.tgt_ping[0], model.wk.x_bf16, B_tgt * K_tgt, cfg.use_bf16);
             model.forwardBackboneEma(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
-            // Shift previous EMA targets in FIFO ring buffer (slots 0..2 -> 1..3) so slot 0 holds current microbatch!
-            var qs: usize = Q_SLOTS - 1;
-            while (qs > 0) : (qs -= 1) {
-                cuda.memcpyD2D(d_y_pool + qs * B_tgt * D, d_y_pool + (qs - 1) * B_tgt * D, B_tgt * D * @sizeOf(f32), compute_stream);
-            }
             cuda.jepa_causal_block_pool(compute_stream, d_h_tgt_out, d_t_ends, d_t_valid, d_y_future, @intCast(B_tgt), @intCast(K_tgt), @intCast(D), 1, @intCast(blk_len));
-            const cur_pool_n = q_filled_slots * B_tgt;
-            if (q_filled_slots < Q_SLOTS) q_filled_slots += 1;
 
             const vo_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[0], B, L, false);
             model.router_q.fwd(cublas, compute_stream, vo_hb, d_rq, model.byte_sc.x_bf16, B * L, cfg.use_bf16);
