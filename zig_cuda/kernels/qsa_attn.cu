@@ -3,110 +3,136 @@
 #include <math.h>
 
 /* =========================================================================
- * Fused Causal GQA / QSA Attention (head_dim == 32) for RTX 3090 (sm_86)
- *   - 1 CUDA block per (batch, head, query_pos), 32 threads (1 warp)
- *   - Online numerically stable softmax in FP32 with causal + padding mask
- *   - Exact backward pass (dq, dk, dv) via atomicAdd on GQA kv_heads
+ * RTX 3090 (sm_86) Flash-Style 4-Warp SRAM-Tiled Causal GQA / QSA Attention
+ *   - Br = 4 query rows per block (4 warps = 128 threads), Bc = 32 KV tile
+ *   - Cooperative coalesced K/V load into 8 KB SRAM -> 4x less HBM reads!
+ *   - Backward accumulates dK/dV in 8 KB SRAM per tile -> 4x fewer global atomics!
+ *   - Exact online softmax in FP32 with causal + padding mask (head_dim == 32)
  * ========================================================================= */
 
 static constexpr int HD = 32;
+static constexpr int BR = 4;
+static constexpr int BC = 32;
 
-__global__ void k_qsa_gqa_fwd(
+__global__ void k_qsa_gqa_fwd_flash(
     const float* __restrict__ q,          /* (B, H_q, L, 32) */
     const float* __restrict__ k,          /* (B, H_kv, L, 32) */
     const float* __restrict__ v,          /* (B, H_kv, L, 32) */
     const uint8_t* __restrict__ valid_mask,/* optional (B, L) */
     float* __restrict__ out,              /* (B, H_q, L, 32) */
-    float* __restrict__ lse,              /* (B, H_q, L) log-sum-exp for exact backward */
+    float* __restrict__ lse,              /* (B, H_q, L) */
     int B, int H_q, int H_kv, int L
 ) {
     int bhq = blockIdx.x;
-    int t = blockIdx.y;
-    if (bhq >= B * H_q || t >= L) return;
+    int tile_q = blockIdx.y;
+    if (bhq >= B * H_q) return;
+
+    int wid = threadIdx.x >> 5;   // 0..3 (query row within tile)
+    int d = threadIdx.x & 31;     // 0..31 (head dim lane)
+    int t = tile_q * BR + wid;
+    int t_max_blk = min((tile_q + 1) * BR - 1, L - 1);
 
     int b = bhq / H_q;
     int hq = bhq % H_q;
     int groups = H_q / H_kv;
     int hkv = hq / groups;
-    int d = threadIdx.x; // 0..31
 
-    if (valid_mask != nullptr && !valid_mask[(size_t)b * L + t]) {
-        out[((size_t)bhq * L + t) * HD + d] = 0.0f;
-        if (d == 0 && lse != nullptr) lse[(size_t)bhq * L + t] = 0.0f;
-        return;
-    }
-
+    bool q_active = (t < L) && (valid_mask == nullptr || valid_mask[(size_t)b * L + t]);
     const float scale = rsqrtf((float)HD);
-    float qd = q[((size_t)bhq * L + t) * HD + d];
+    float qd = q_active ? q[((size_t)bhq * L + t) * HD + d] : 0.0f;
 
     const float* k_base = k + ((size_t)b * H_kv + hkv) * L * HD;
     const float* v_base = v + ((size_t)b * H_kv + hkv) * L * HD;
 
-    // Online softmax over causal keys s = 0..t
+    __shared__ float s_K[BC][HD];
+    __shared__ float s_V[BC][HD];
+    __shared__ uint8_t s_vm[BC];
+
     float m_max = -1e30f;
     float l_sum = 0.0f;
     float acc = 0.0f;
 
-    for (int s = 0; s <= t; ++s) {
-        if (valid_mask != nullptr && !valid_mask[(size_t)b * L + s]) continue;
-        float ks = k_base[(size_t)s * HD + d];
-        float vs = v_base[(size_t)s * HD + d];
+    for (int s0 = 0; s0 <= t_max_blk; s0 += BC) {
+        int tile_len = min(BC, t_max_blk + 1 - s0);
+        // All 4 warps cooperatively load K and V tile into SRAM (coalesced 128B loads!)
+        for (int s_loc = wid; s_loc < tile_len; s_loc += BR) {
+            int s = s0 + s_loc;
+            uint8_t vm = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + s];
+            if (d == 0) s_vm[s_loc] = vm;
+            s_K[s_loc][d] = vm ? k_base[(size_t)s * HD + d] : 0.0f;
+            s_V[s_loc][d] = vm ? v_base[(size_t)s * HD + d] : 0.0f;
+        }
+        __syncthreads();
 
-        float dot = qd * ks;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-        float score = dot * scale;
+        if (q_active) {
+            int s_end = min(tile_len, t + 1 - s0);
+            for (int s_loc = 0; s_loc < s_end; ++s_loc) {
+                if (!s_vm[s_loc]) continue;
+                float dot = qd * s_K[s_loc][d];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                float score = dot * scale;
 
-        float m_new = fmaxf(m_max, score);
-        float exp_old = expf(m_max - m_new);
-        float exp_cur = expf(score - m_new);
-        l_sum = l_sum * exp_old + exp_cur;
-        acc = acc * exp_old + exp_cur * vs;
-        m_max = m_new;
+                float m_new = fmaxf(m_max, score);
+                float exp_old = expf(m_max - m_new);
+                float exp_cur = expf(score - m_new);
+                l_sum = l_sum * exp_old + exp_cur;
+                acc = acc * exp_old + exp_cur * s_V[s_loc][d];
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
     }
 
-    out[((size_t)bhq * L + t) * HD + d] = acc / fmaxf(l_sum, 1e-12f);
-    if (d == 0 && lse != nullptr) {
-        lse[(size_t)bhq * L + t] = m_max + logf(fmaxf(l_sum, 1e-12f));
+    if (t < L) {
+        if (q_active) {
+            out[((size_t)bhq * L + t) * HD + d] = acc / fmaxf(l_sum, 1e-12f);
+            if (d == 0 && lse != nullptr) {
+                lse[(size_t)bhq * L + t] = m_max + logf(fmaxf(l_sum, 1e-12f));
+            }
+        } else {
+            out[((size_t)bhq * L + t) * HD + d] = 0.0f;
+            if (d == 0 && lse != nullptr) lse[(size_t)bhq * L + t] = 0.0f;
+        }
     }
 }
 
-__global__ void k_qsa_gqa_bwd(
-    const float* __restrict__ dout,       /* (B, H_q, L, 32) */
-    const float* __restrict__ out,        /* (B, H_q, L, 32) */
-    const float* __restrict__ lse,        /* (B, H_q, L) */
-    const float* __restrict__ q,          /* (B, H_q, L, 32) */
-    const float* __restrict__ k,          /* (B, H_kv, L, 32) */
-    const float* __restrict__ v,          /* (B, H_kv, L, 32) */
-    const uint8_t* __restrict__ valid_mask,/* optional (B, L) */
-    float* __restrict__ dq,               /* (B, H_q, L, 32) */
-    float* __restrict__ dk,               /* (B, H_kv, L, 32) zero-init before launch */
-    float* __restrict__ dv,               /* (B, H_kv, L, 32) zero-init before launch */
+__global__ void k_qsa_gqa_bwd_flash(
+    const float* __restrict__ dout,
+    const float* __restrict__ out,
+    const float* __restrict__ lse,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ dq,
+    float* __restrict__ dk,
+    float* __restrict__ dv,
     int B, int H_q, int H_kv, int L
 ) {
     int bhq = blockIdx.x;
-    int t = blockIdx.y;
-    if (bhq >= B * H_q || t >= L) return;
+    int tile_q = blockIdx.y;
+    if (bhq >= B * H_q) return;
+
+    int wid = threadIdx.x >> 5;
+    int d = threadIdx.x & 31;
+    int t = tile_q * BR + wid;
+    int t_max_blk = min((tile_q + 1) * BR - 1, L - 1);
 
     int b = bhq / H_q;
     int hq = bhq % H_q;
     int groups = H_q / H_kv;
     int hkv = hq / groups;
-    int d = threadIdx.x; // 0..31
 
-    size_t q_off = ((size_t)bhq * L + t) * HD;
-    if (valid_mask != nullptr && !valid_mask[(size_t)b * L + t]) {
-        dq[q_off + d] = 0.0f;
-        return;
-    }
-
+    bool q_active = (t < L) && (valid_mask == nullptr || valid_mask[(size_t)b * L + t]);
     const float scale = rsqrtf((float)HD);
-    float qd = q[q_off + d];
-    float dod = dout[q_off + d];
-    float od = out[q_off + d];
-    float lse_t = lse[(size_t)bhq * L + t];
 
-    // D_t = sum_d dout_t[d] * out_t[d]
+    size_t q_off = ((size_t)bhq * L + (t < L ? t : 0)) * HD;
+    float qd = q_active ? q[q_off + d] : 0.0f;
+    float dod = q_active ? dout[q_off + d] : 0.0f;
+    float od = q_active ? out[q_off + d] : 0.0f;
+    float lse_t = q_active ? lse[(size_t)bhq * L + t] : 0.0f;
+
     float D_t = dod * od;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) D_t += __shfl_xor_sync(0xffffffffu, D_t, off);
@@ -116,27 +142,64 @@ __global__ void k_qsa_gqa_bwd(
     float* dk_base = dk + ((size_t)b * H_kv + hkv) * L * HD;
     float* dv_base = dv + ((size_t)b * H_kv + hkv) * L * HD;
 
+    __shared__ float s_K[BC][HD];
+    __shared__ float s_V[BC][HD];
+    __shared__ float s_dK[BC][HD];
+    __shared__ float s_dV[BC][HD];
+    __shared__ uint8_t s_vm[BC];
+
     float dqd = 0.0f;
-    for (int s = 0; s <= t; ++s) {
-        if (valid_mask != nullptr && !valid_mask[(size_t)b * L + s]) continue;
-        float ks = k_base[(size_t)s * HD + d];
-        float vs = v_base[(size_t)s * HD + d];
 
-        float dot = qd * ks;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-        float p = expf(dot * scale - lse_t);
+    for (int s0 = 0; s0 <= t_max_blk; s0 += BC) {
+        int tile_len = min(BC, t_max_blk + 1 - s0);
+        for (int s_loc = wid; s_loc < tile_len; s_loc += BR) {
+            int s = s0 + s_loc;
+            uint8_t vm = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + s];
+            if (d == 0) s_vm[s_loc] = vm;
+            s_K[s_loc][d] = vm ? k_base[(size_t)s * HD + d] : 0.0f;
+            s_V[s_loc][d] = vm ? v_base[(size_t)s * HD + d] : 0.0f;
+            s_dK[s_loc][d] = 0.0f;
+            s_dV[s_loc][d] = 0.0f;
+        }
+        __syncthreads();
 
-        float dp = dod * vs;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dp += __shfl_xor_sync(0xffffffffu, dp, off);
-        float ds = p * (dp - D_t) * scale;
+        if (q_active) {
+            int s_end = min(tile_len, t + 1 - s0);
+            for (int s_loc = 0; s_loc < s_end; ++s_loc) {
+                if (!s_vm[s_loc]) continue;
+                float ks = s_K[s_loc][d];
+                float vs = s_V[s_loc][d];
 
-        dqd += ds * ks;
-        atomicAdd(&dk_base[(size_t)s * HD + d], ds * qd);
-        atomicAdd(&dv_base[(size_t)s * HD + d], p * dod);
+                float dot = qd * ks;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                float p = expf(dot * scale - lse_t);
+
+                float dp = dod * vs;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dp += __shfl_xor_sync(0xffffffffu, dp, off);
+                float ds = p * (dp - D_t) * scale;
+
+                dqd += ds * ks;
+                atomicAdd(&s_dK[s_loc][d], ds * qd);
+                atomicAdd(&s_dV[s_loc][d], p * dod);
+            }
+        }
+        __syncthreads();
+
+        // Flush SRAM tile gradients once to HBM (4x fewer global atomics!)
+        for (int s_loc = wid; s_loc < tile_len; s_loc += BR) {
+            if (!s_vm[s_loc]) continue;
+            int s = s0 + s_loc;
+            atomicAdd(&dk_base[(size_t)s * HD + d], s_dK[s_loc][d]);
+            atomicAdd(&dv_base[(size_t)s * HD + d], s_dV[s_loc][d]);
+        }
+        __syncthreads();
     }
-    dq[q_off + d] = dqd;
+
+    if (t < L) {
+        dq[q_off + d] = q_active ? dqd : 0.0f;
+    }
 }
 
 void jepa_qsa_gqa_fwd(
@@ -144,8 +207,10 @@ void jepa_qsa_gqa_fwd(
     const float* q, const float* k, const float* v, const uint8_t* valid_mask,
     float* out, float* lse, int B, int H_q, int H_kv, int L
 ) {
-    dim3 grid(B * H_q, L);
-    k_qsa_gqa_fwd<<<grid, HD, 0, (cudaStream_t)stream>>>(q, k, v, valid_mask, out, lse, B, H_q, H_kv, L);
+    dim3 grid(B * H_q, (L + BR - 1) / BR);
+    k_qsa_gqa_fwd_flash<<<grid, BR * HD, 0, (cudaStream_t)stream>>>(
+        q, k, v, valid_mask, out, lse, B, H_q, H_kv, L
+    );
 }
 
 void jepa_qsa_gqa_bwd(
@@ -157,6 +222,8 @@ void jepa_qsa_gqa_bwd(
     cudaStream_t s = (cudaStream_t)stream;
     cudaMemsetAsync(dk, 0, (size_t)B * H_kv * L * HD * sizeof(float), s);
     cudaMemsetAsync(dv, 0, (size_t)B * H_kv * L * HD * sizeof(float), s);
-    dim3 grid(B * H_q, L);
-    k_qsa_gqa_bwd<<<grid, HD, 0, s>>>(dout, out, lse, q, k, v, valid_mask, dq, dk, dv, B, H_q, H_kv, L);
+    dim3 grid(B * H_q, (L + BR - 1) / BR);
+    k_qsa_gqa_bwd_flash<<<grid, BR * HD, 0, s>>>(
+        dout, out, lse, q, k, v, valid_mask, dq, dk, dv, B, H_q, H_kv, L
+    );
 }

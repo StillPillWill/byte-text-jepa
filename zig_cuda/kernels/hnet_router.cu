@@ -3,95 +3,70 @@
 #include <math.h>
 
 /* =========================================================================
- * Architecture-Specific Fused H-Net Dynamic Cosine Router + Chunk-Ending Packer
- * (Eliminates ~12 separate PyTorch launches & zero CPU-GPU sync on RTX 3090!)
- *
- * Step 1: k_cosine_router_probs
- *   Computes unit-normalized q_t . k_{t-1} in FP32 -> p_t = 0.5 * (1 - sim_t)
- *   Forces b_{L-1} = 1, p_{L-1} = 1.0 (chunk-ending semantics).
- *
- * Step 2: k_pack_chunk_ending
- *   Single-block per sequence b: scans L bytes, assigns byte_to_chunk[b, t],
- *   computes chunk-averaged routing confidence c_k = mean_{t in chunk k} conf_t,
- *   gathers h_byte[t_k] into packed_chunks[b, k, :] (padded up to K_cap with valid_mask).
- *
- * Step 3: k_causal_block_pool
- *   Pools online chunk states strictly within each of M non-overlapping blocks
- *   [i * block_len, (i+1) * block_len) with strictly causal fallback.
+ * RTX 3090 (sm_86) Optimized H-Net Dynamic Cosine Router + Warp-Ballot Packer
+ *   1. k_cosine_router_probs_w32: 1 warp per byte, float4 loads, zero SRAM!
+ *   2. k_pack_chunk_ending_ballot: __ballot_sync + __popc 32-byte parallel
+ *      boundary prefix-sum + float4 coalesced chunk gather!
+ *   3. k_causal_block_pool_f4: single-scan bounds + float4 coalesced pooling!
+ *   4. jepa_router_ratio_loss_bwd: exact FP32 STE boundary-rate + H-Net LB loss!
  * ========================================================================= */
 
-__global__ void k_cosine_router_probs(
+static __device__ __forceinline__ float warp_reduce_sum_h(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__global__ void k_cosine_router_probs_w32(
     const float* __restrict__ q,   /* (B, L, D_byte) */
     const float* __restrict__ k,   /* (B, L, D_byte) */
     float* __restrict__ probs,     /* (B, L) FP32 */
     uint8_t* __restrict__ bmask,   /* (B, L) uint8 */
     int B, int L, int D
 ) {
-    int bl = blockIdx.x;
+    // 4 warps per block = 4 tokens per block (128 threads/block -> 100% SM occupancy)
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int bl = blockIdx.x * 4 + wid;
     if (bl >= B * L) return;
     int t = bl % L;
 
     if (t == L - 1) {
-        if (threadIdx.x == 0) {
-            probs[bl] = 1.0f;
-            bmask[bl] = 1;
-        }
+        if (lane == 0) { probs[bl] = 1.0f; bmask[bl] = 1; }
         return;
     }
     if (t == 0) {
-        if (threadIdx.x == 0) {
-            probs[bl] = 0.5f;
-            bmask[bl] = 1; // or 0; match PyTorch: sim[:, 0] = 0 -> p = 0.5 -> b = 1
-        }
+        if (lane == 0) { probs[bl] = 0.5f; bmask[bl] = 1; }
         return;
     }
 
-    const float* qt = q + (size_t)bl * D;
-    const float* km1 = k + (size_t)(bl - 1) * D;
+    int D4 = D >> 2;
+    const float4* qt = reinterpret_cast<const float4*>(q + (size_t)bl * D);
+    const float4* km1 = reinterpret_cast<const float4*>(k + (size_t)(bl - 1) * D);
 
     float dq = 0.0f, dk = 0.0f, dot = 0.0f;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float qv = qt[d];
-        float kv = km1[d];
-        dq += qv * qv;
-        dk += kv * kv;
-        dot += qv * kv;
+    for (int i = lane; i < D4; i += 32) {
+        float4 qv = qt[i];
+        float4 kv = km1[i];
+        dq += qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+        dk += kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+        dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
     }
 
-    __shared__ float smem[96];
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    for (int off = 16; off > 0; off >>= 1) {
-        dq += __shfl_down_sync(0xffffffffu, dq, off);
-        dk += __shfl_down_sync(0xffffffffu, dk, off);
-        dot += __shfl_down_sync(0xffffffffu, dot, off);
-    }
+    dq = warp_reduce_sum_h(dq);
+    dk = warp_reduce_sum_h(dk);
+    dot = warp_reduce_sum_h(dot);
+
     if (lane == 0) {
-        smem[wid] = dq;
-        smem[32 + wid] = dk;
-        smem[64 + wid] = dot;
-    }
-    __syncthreads();
-
-    if (wid == 0) {
-        int nw = blockDim.x >> 5;
-        dq = (lane < nw) ? smem[lane] : 0.0f;
-        dk = (lane < nw) ? smem[32 + lane] : 0.0f;
-        dot = (lane < nw) ? smem[64 + lane] : 0.0f;
-        for (int off = 16; off > 0; off >>= 1) {
-            dq += __shfl_down_sync(0xffffffffu, dq, off);
-            dk += __shfl_down_sync(0xffffffffu, dk, off);
-            dot += __shfl_down_sync(0xffffffffu, dot, off);
-        }
-        if (lane == 0) {
-            float sim = dot * rsqrtf(dq + 1e-12f) * rsqrtf(dk + 1e-12f);
-            float p = fminf(fmaxf(0.5f * (1.0f - sim), 1e-6f), 1.0f - 1e-6f);
-            probs[bl] = p;
-            bmask[bl] = (p >= 0.5f) ? 1 : 0;
-        }
+        float sim = dot * rsqrtf(dq + 1e-12f) * rsqrtf(dk + 1e-12f);
+        float p = fminf(fmaxf(0.5f * (1.0f - sim), 1e-6f), 1.0f - 1e-6f);
+        probs[bl] = p;
+        bmask[bl] = (p >= 0.5f) ? 1 : 0;
     }
 }
 
-__global__ void k_pack_chunk_ending(
+/* Warp-ballot parallel boundary scan + vectorized float4 chunk-ending gather */
+__global__ void k_pack_chunk_ending_ballot(
     const float* __restrict__ h_byte,    /* (B, L, D_byte) */
     const float* __restrict__ probs,     /* (B, L) */
     const uint8_t* __restrict__ bmask,   /* (B, L) */
@@ -106,44 +81,64 @@ __global__ void k_pack_chunk_ending(
     if (b >= B) return;
 
     __shared__ int s_ends[1024];
-    __shared__ float s_conf[1024];
+    __shared__ float s_ps_conf[1025]; // inclusive prefix sum of per-byte confidence
     __shared__ int s_count;
 
-    // Thread 0 performs fast linear scan over L <= 1024 bytes (~2 microseconds in L1)
-    if (threadIdx.x == 0) {
-        int k = 0;
-        float conf_sum = 0.0f;
-        int len = 0;
-        const float* pb = probs + (size_t)b * L;
-        const uint8_t* bb = bmask + (size_t)b * L;
-        for (int t = 0; t < L; ++t) {
-            uint8_t is_end = bb[t];
-            conf_sum += is_end ? pb[t] : (1.0f - pb[t]);
-            len += 1;
-            if (is_end && k < K_cap) {
-                s_ends[k] = t;
-                s_conf[k] = conf_sum / (float)len;
-                k++;
-                conf_sum = 0.0f;
-                len = 0;
+    const float* pb = probs + (size_t)b * L;
+    const uint8_t* bb = bmask + (size_t)b * L;
+
+    // Warp 0: 32-byte parallel ballot scan for boundary positions + prefix-sum of byte confidences!
+    if (threadIdx.x < 32) {
+        int lane = threadIdx.x;
+        int k_offset = 0;
+        float running_conf = 0.0f;
+        if (lane == 0) s_ps_conf[0] = 0.0f;
+
+        for (int base = 0; base < L; base += 32) {
+            int t = base + lane;
+            bool in_rng = (t < L);
+            uint8_t is_end = in_rng ? bb[t] : 0;
+            float c_val = in_rng ? (is_end ? pb[t] : (1.0f - pb[t])) : 0.0f;
+
+            // Warp inclusive scan of c_val
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                float prev = __shfl_up_sync(0xffffffffu, c_val, off);
+                if (lane >= off) c_val += prev;
             }
+            if (in_rng) s_ps_conf[t + 1] = running_conf + c_val;
+            running_conf += __shfl_sync(0xffffffffu, c_val, 31);
+
+            // Warp ballot prefix-count of boundary bits (32 bytes in 1 cycle!)
+            unsigned mask = __ballot_sync(0xffffffffu, is_end != 0);
+            int local_rank = __popc(mask & ((1u << lane) - 1u));
+            if (is_end) {
+                int k = k_offset + local_rank;
+                if (k < K_cap) s_ends[k] = t;
+            }
+            k_offset += __popc(mask);
         }
-        s_count = k;
-        chunk_counts[b] = k;
+        if (lane == 0) {
+            int final_k = (k_offset < K_cap) ? k_offset : K_cap;
+            s_count = final_k;
+            chunk_counts[b] = final_k;
+        }
     }
     __syncthreads();
 
     int K_b = s_count;
-    const float* hb = h_byte + (size_t)b * L * D;
-    float* dst_h = packed_h + (size_t)b * K_cap * D;
     float* dst_c = chunk_conf + (size_t)b * K_cap;
     int32_t* dst_e = chunk_ends + (size_t)b * K_cap;
     uint8_t* dst_v = valid_mask + (size_t)b * K_cap;
 
+    // Parallel O(1) chunk-averaged confidence using prefix sum s_ps_conf!
     for (int k = threadIdx.x; k < K_cap; k += blockDim.x) {
         if (k < K_b) {
-            dst_e[k] = s_ends[k];
-            dst_c[k] = s_conf[k];
+            int end_t = s_ends[k];
+            int start_t = (k == 0) ? 0 : (s_ends[k - 1] + 1);
+            float avg_c = (s_ps_conf[end_t + 1] - s_ps_conf[start_t]) / (float)(end_t - start_t + 1);
+            dst_e[k] = end_t;
+            dst_c[k] = avg_c;
             dst_v[k] = 1;
         } else {
             dst_e[k] = 0;
@@ -151,27 +146,29 @@ __global__ void k_pack_chunk_ending(
             dst_v[k] = 0;
         }
     }
-    __syncthreads();
 
-    // Parallel gather of h_byte[t_k] -> packed_h[k]
-    int total = K_cap * D;
-    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
-        int k = idx / D;
-        int d = idx % D;
+    // Vectorized float4 parallel gather of h_byte[t_k] -> packed_h[k]
+    int D4 = D >> 2;
+    const float4* hb4 = reinterpret_cast<const float4*>(h_byte + (size_t)b * L * D);
+    float4* dst_h4 = reinterpret_cast<float4*>(packed_h + (size_t)b * K_cap * D);
+    int total4 = K_cap * D4;
+    for (int idx = threadIdx.x; idx < total4; idx += blockDim.x) {
+        int k = idx / D4;
+        int d4 = idx % D4;
         if (k < K_b) {
             int t_k = s_ends[k];
-            dst_h[idx] = hb[(size_t)t_k * D + d];
+            dst_h4[idx] = hb4[(size_t)t_k * D4 + d4];
         } else {
-            dst_h[idx] = 0.0f;
+            dst_h4[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
 }
 
-__global__ void k_causal_block_pool(
-    const float* __restrict__ h_online,    /* (B, K_cap, D) */
-    const int32_t* __restrict__ chunk_ends,/* (B, K_cap) */
-    const uint8_t* __restrict__ valid_mask,/* (B, K_cap) */
-    float* __restrict__ h_blocks,          /* (B, M, D) */
+__global__ void k_causal_block_pool_f4(
+    const float* __restrict__ h_online,
+    const int32_t* __restrict__ chunk_ends,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ h_blocks,
     int B, int K_cap, int D, int M, int block_len
 ) {
     int bm = blockIdx.x;
@@ -181,25 +178,111 @@ __global__ void k_causal_block_pool(
     int lo = i * block_len;
     int hi = (i + 1) * block_len;
 
-    const float* hb = h_online + (size_t)b * K_cap * D;
     const int32_t* eb = chunk_ends + (size_t)b * K_cap;
     const uint8_t* vb = valid_mask + (size_t)b * K_cap;
-    float* out = h_blocks + (size_t)bm * D;
 
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float sum = 0.0f;
-        int count = 0;
-        int last_valid = 0;
+    // Thread 0 finds [k_lo, k_hi) and last_valid ONCE (zero repeated index scans!)
+    __shared__ int s_klo, s_khi, s_last;
+    if (threadIdx.x == 0) {
+        int klo = -1, khi = -1, last_v = 0;
         for (int k = 0; k < K_cap; ++k) {
             if (!vb[k]) break;
             int tk = eb[k];
-            if (tk < hi) last_valid = k;
+            if (tk < hi) last_v = k;
             if (tk >= lo && tk < hi) {
-                sum += hb[(size_t)k * D + d];
-                count++;
+                if (klo < 0) klo = k;
+                khi = k + 1;
             }
         }
-        out[d] = (count > 0) ? (sum / (float)count) : hb[(size_t)last_valid * D + d];
+        s_klo = klo;
+        s_khi = khi;
+        s_last = last_v;
+    }
+    __syncthreads();
+
+    int D4 = D >> 2;
+    const float4* hb4 = reinterpret_cast<const float4*>(h_online + (size_t)b * K_cap * D);
+    float4* out4 = reinterpret_cast<float4*>(h_blocks + (size_t)bm * D);
+    int klo = s_klo, khi = s_khi, last_v = s_last;
+
+    if (klo >= 0) {
+        float inv_cnt = 1.0f / (float)(khi - klo);
+        for (int d4 = threadIdx.x; d4 < D4; d4 += blockDim.x) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int k = klo; k < khi; ++k) {
+                float4 v = hb4[(size_t)k * D4 + d4];
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            acc.x *= inv_cnt; acc.y *= inv_cnt; acc.z *= inv_cnt; acc.w *= inv_cnt;
+            out4[d4] = acc;
+        }
+    } else {
+        for (int d4 = threadIdx.x; d4 < D4; d4 += blockDim.x) {
+            out4[d4] = hb4[(size_t)last_v * D4 + d4];
+        }
+    }
+}
+
+/* Exact FP32 H-Net STE Boundary-Rate + Load-Balancing Ratio Loss & dprobs */
+__global__ void k_router_ratio_accum(
+    const float* __restrict__ probs, const uint8_t* __restrict__ bmask,
+    float* __restrict__ sum_b, float* __restrict__ sum_p, int B, int L
+) {
+    int Lm1 = L - 1;
+    int total = B * Lm1;
+    float sb = 0.0f, sp = 0.0f;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += blockDim.x * gridDim.x) {
+        int b = idx / Lm1;
+        int t = idx % Lm1;
+        size_t off = (size_t)b * L + t;
+        sb += (float)bmask[off];
+        sp += probs[off];
+    }
+    __shared__ float s1[8], s2[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    sb = warp_reduce_sum_h(sb);
+    sp = warp_reduce_sum_h(sp);
+    if (lane == 0) { s1[wid] = sb; s2[wid] = sp; }
+    __syncthreads();
+    int nw = blockDim.x >> 5;
+    float t1 = (threadIdx.x < nw) ? s1[lane] : 0.0f;
+    float t2 = (threadIdx.x < nw) ? s2[lane] : 0.0f;
+    if (wid == 0) { t1 = warp_reduce_sum_h(t1); t2 = warp_reduce_sum_h(t2); }
+    if (threadIdx.x == 0) {
+        atomicAdd(sum_b, t1);
+        atomicAdd(sum_p, t2);
+    }
+}
+
+__global__ void k_router_ratio_bwd(
+    const float* __restrict__ sum_b, const float* __restrict__ sum_p,
+    float* __restrict__ dprobs, float* __restrict__ out_loss,
+    int B, int L, float target_ratio, float loss_weight
+) {
+    int Lm1 = L - 1;
+    int total = B * Lm1;
+    float inv_n = 1.0f / (float)total;
+    float F_act = (*sum_b) * inv_n;
+    float G_prob = (*sum_p) * inv_n;
+    float target_rate = 1.0f / target_ratio;
+    float N = target_ratio;
+
+    float rate_diff = F_act - target_rate;
+    float lb = (N / (N - 1.0f)) * ((N - 1.0f) * F_act * G_prob + (1.0f - F_act) * (1.0f - G_prob));
+    float lb_excess = fmaxf(lb - 1.0f, 0.0f);
+
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *out_loss = 10.0f * rate_diff * rate_diff + 0.25f * lb_excess;
+    }
+
+    // dL/dp_t (exact STE derivative wrt mean(p) + active LB hinge)
+    float d_rate = 20.0f * rate_diff * inv_n;
+    float d_lb = (lb > 1.0f) ? (0.25f * (N / (N - 1.0f)) * (N * F_act - 1.0f) * inv_n) : 0.0f;
+    float dp = loss_weight * (d_rate + d_lb);
+
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < B * L; idx += blockDim.x * gridDim.x) {
+        int t = idx % L;
+        dprobs[idx] = (t < Lm1) ? dp : 0.0f;
     }
 }
 
@@ -218,8 +301,9 @@ void jepa_hnet_route_and_pack(
     int B, int L, int D_byte, int K_cap
 ) {
     cudaStream_t s = (cudaStream_t)stream;
-    k_cosine_router_probs<<<B * L, 128, 0, s>>>(router_q, router_k, probs, bmask, B, L, D_byte);
-    k_pack_chunk_ending<<<B, 256, 0, s>>>(
+    int router_blocks = (B * L + 3) / 4;
+    k_cosine_router_probs_w32<<<router_blocks, 128, 0, s>>>(router_q, router_k, probs, bmask, B, L, D_byte);
+    k_pack_chunk_ending_ballot<<<B, 256, 0, s>>>(
         h_byte, probs, bmask, packed_h, chunk_conf, chunk_ends, valid_mask, chunk_counts,
         B, L, D_byte, K_cap
     );
@@ -233,7 +317,123 @@ void jepa_causal_block_pool(
     float* h_blocks,
     int B, int K_cap, int D, int M, int block_len
 ) {
-    k_causal_block_pool<<<B * M, 256, 0, (cudaStream_t)stream>>>(
+    int threads = (D <= 256) ? 64 : 128;
+    k_causal_block_pool_f4<<<B * M, threads, 0, (cudaStream_t)stream>>>(
         h_online, chunk_ends, valid_mask, h_blocks, B, K_cap, D, M, block_len
     );
+}
+
+void jepa_router_ratio_loss_bwd(
+    jepa_stream_t stream,
+    const float* probs,
+    const uint8_t* bmask,
+    float* dprobs,
+    float* out_loss,
+    float* scratch_2f,
+    int B, int L,
+    float target_ratio,
+    float loss_weight
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaMemsetAsync(scratch_2f, 0, 2 * sizeof(float), s);
+    int total = B * (L - 1);
+    int blocks = (total + 255) / 256;
+    if (blocks > 256) blocks = 256;
+    k_router_ratio_accum<<<blocks, 256, 0, s>>>(probs, bmask, scratch_2f, scratch_2f + 1, B, L);
+    int b2 = (B * L + 255) / 256;
+    if (b2 > 256) b2 = 256;
+    k_router_ratio_bwd<<<b2, 256, 0, s>>>(
+        scratch_2f, scratch_2f + 1, dprobs, out_loss, B, L, target_ratio, loss_weight
+    );
+}
+
+/* Exact backward of k_causal_block_pool_f4: scatters dh_blocks (B, M, D) -> dh_online (B, K_cap, D) */
+__global__ void k_causal_block_pool_bwd(
+    const float* __restrict__ dh_blocks,
+    const int32_t* __restrict__ chunk_ends,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ dh_online,
+    int B, int K_cap, int D, int M, int block_len
+) {
+    int bm = blockIdx.x;
+    if (bm >= B * M) return;
+    int b = bm / M;
+    int i = bm % M;
+    int lo = i * block_len;
+    int hi = (i + 1) * block_len;
+
+    const int32_t* eb = chunk_ends + (size_t)b * K_cap;
+    const uint8_t* vb = valid_mask + (size_t)b * K_cap;
+    __shared__ int s_klo, s_khi, s_last;
+    if (threadIdx.x == 0) {
+        int klo = -1, khi = -1, last_v = 0;
+        for (int k = 0; k < K_cap; ++k) {
+            if (!vb[k]) break;
+            int tk = eb[k];
+            if (tk < hi) last_v = k;
+            if (tk >= lo && tk < hi) {
+                if (klo < 0) klo = k;
+                khi = k + 1;
+            }
+        }
+        s_klo = klo; s_khi = khi; s_last = last_v;
+    }
+    __syncthreads();
+
+    const float* g_in = dh_blocks + (size_t)bm * D;
+    float* g_out = dh_online + (size_t)b * K_cap * D;
+    int klo = s_klo, khi = s_khi, last_v = s_last;
+
+    if (klo >= 0) {
+        float inv_cnt = 1.0f / (float)(khi - klo);
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float gv = g_in[d] * inv_cnt;
+            for (int k = klo; k < khi; ++k) atomicAdd(&g_out[(size_t)k * D + d], gv);
+        }
+    } else {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            atomicAdd(&g_out[(size_t)last_v * D + d], g_in[d]);
+        }
+    }
+}
+
+/* Exact backward of chunk-ending packer: scatters dpacked_h (B, K_cap, D) -> dh_byte (B, L, D) */
+__global__ void k_hnet_pack_bwd(
+    const float* __restrict__ dpacked_h,
+    const int32_t* __restrict__ chunk_ends,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ dh_byte,
+    int B, int L, int D, int K_cap
+) {
+    int bk = blockIdx.x;
+    if (bk >= B * K_cap) return;
+    int b = bk / K_cap;
+    int k = bk % K_cap;
+    if (!valid_mask[(size_t)b * K_cap + k]) return;
+    int t_k = chunk_ends[(size_t)b * K_cap + k];
+    const float* src = dpacked_h + (size_t)bk * D;
+    float* dst = dh_byte + ((size_t)b * L + t_k) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+void jepa_causal_block_pool_bwd(
+    jepa_stream_t stream,
+    const float* dh_blocks, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    float* dh_online, int B, int K_cap, int D, int M, int block_len
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaMemsetAsync(dh_online, 0, (size_t)B * K_cap * D * sizeof(float), s);
+    k_causal_block_pool_bwd<<<B * M, 128, 0, s>>>(dh_blocks, chunk_ends, valid_mask, dh_online, B, K_cap, D, M, block_len);
+}
+
+void jepa_hnet_pack_bwd(
+    jepa_stream_t stream,
+    const float* dpacked_h, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    float* dh_byte, int B, int L, int D, int K_cap
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaMemsetAsync(dh_byte, 0, (size_t)B * L * D * sizeof(float), s);
+    k_hnet_pack_bwd<<<B * K_cap, 128, 0, s>>>(dpacked_h, chunk_ends, valid_mask, dh_byte, B, L, D, K_cap);
 }

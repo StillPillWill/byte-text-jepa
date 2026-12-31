@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
         "kernels/qsa_attn.cu",
         "kernels/hnet_router.cu",
         "kernels/jepa_ops.cu",
+        "kernels/ncm_ops.cu",
     };
 
     const exe = b.addExecutable(.{
@@ -21,13 +22,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Compile each CUDA translation unit with nvcc targeting RTX 3090 (sm_86)
     for (cu_files) |cu_src| {
         const obj_name = std.fmt.allocPrint(b.allocator, "{s}.o", .{std.fs.path.stem(cu_src)}) catch @panic("OOM");
         const nvcc_cmd = b.addSystemCommand(&.{
             "nvcc",
             "-O3",
             "--use_fast_math",
+            "-Wno-deprecated-gpu-targets",
             "-Xcompiler",
             "-fPIC",
             "-I",

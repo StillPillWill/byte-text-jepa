@@ -1,4 +1,4 @@
-"""Reusable Google Drive v3 resumable checkpoint backup (reuses e:/qwen-rl Drive OAuth env vars).
+"""Reusable Google Drive v3 resumable checkpoint backup & restore (reuses e:/qwen-rl OAuth env vars).
 
 Required environment variables (never committed to repo):
     RL_DRIVE_CLIENT_ID
@@ -7,7 +7,9 @@ Required environment variables (never committed to repo):
     JEPA_DRIVE_FOLDER        (or pass --folder FOLDER_ID)
 
 Usage:
-    python3 gdrive_backup.py --file checkpoints/jepa_step1000.bin [--folder FOLDER_ID]
+    Upload:   python3 gdrive_backup.py --file checkpoints_zig/jepa_step001000.bin --also-latest checkpoints_zig/jepa_latest.bin
+    Download: python3 gdrive_backup.py --download jepa_latest.bin --out checkpoints_zig/jepa_latest.bin
+    Verify:   python3 gdrive_backup.py --check
 """
 import argparse
 import os
@@ -18,12 +20,12 @@ from pathlib import Path
 
 import requests
 
-CHUNK = 64 << 20  # 64 MiB resumable upload chunks (exact qwen-rl convention)
+CHUNK = 64 << 20  # 64 MiB resumable chunks (exact qwen-rl convention)
 API = "https://www.googleapis.com"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 
-class DriveUploader:
+class DriveSync:
     def __init__(self, folder_id: str) -> None:
         self.folder_id = folder_id
         self.client_id = os.environ.get("RL_DRIVE_CLIENT_ID", "")
@@ -76,12 +78,12 @@ class DriveUploader:
     def _q(s: str) -> str:
         return s.replace("\\", "\\\\").replace("'", "\\'")
 
-    def _find_existing(self, name: str):
+    def find_existing(self, name: str):
         q = f"'{self._q(self.folder_id)}' in parents and name = '{self._q(name)}' and trashed = false"
         r = self._req(
             "GET",
             f"{API}/drive/v3/files",
-            params=dict(q=q, fields="files(id,name)", pageSize=10, spaces="drive"),
+            params=dict(q=q, fields="files(id,name,size)", pageSize=10, spaces="drive"),
         )
         r.raise_for_status()
         return r.json().get("files", [])
@@ -89,7 +91,7 @@ class DriveUploader:
     def upload_file(self, path: Path, remote_name: str = "") -> str:
         name = remote_name or path.name
         size = path.stat().st_size
-        found = self._find_existing(name)
+        found = self.find_existing(name)
         if found:
             fid = found[0]["id"]
             init = self._req(
@@ -122,27 +124,86 @@ class DriveUploader:
                 r.raise_for_status()
                 return r.json()["id"]
 
+    def download_file(self, remote_name: str, out_path: Path) -> bool:
+        found = self.find_existing(remote_name)
+        if not found:
+            print(f"[gdrive_backup] Remote file not found: {remote_name}", file=sys.stderr)
+            return False
+        fid = found[0]["id"]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(out_path.suffix + ".part")
+        r = self._req("GET", f"{API}/drive/v3/files/{fid}?alt=media", stream=True)
+        r.raise_for_status()
+        written = 0
+        with tmp.open("wb") as f:
+            for chunk in r.iter_content(chunk_size=8 << 20):
+                if chunk:
+                    f.write(chunk)
+                    written += len(chunk)
+        tmp.replace(out_path)
+        print(f"[gdrive_backup] Downloaded {remote_name} ({written / (1024*1024):.1f} MB) -> {out_path}", flush=True)
+        return True
+
+
+def prune_local_checkpoints(file_path: Path, keep: int = 3) -> None:
+    if keep <= 0:
+        return
+    prefix = file_path.name.split("_step")[0] + "_step"
+    siblings = sorted(file_path.parent.glob(f"{prefix}*.bin"))
+    for old in siblings[:-keep]:
+        try:
+            old.unlink()
+            print(f"[gdrive_backup] Pruned old local checkpoint: {old.name}", flush=True)
+        except OSError:
+            pass
+
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Upload checkpoint/artifact to Google Drive (qwen-rl OAuth)")
-    p.add_argument("--file", type=str, required=True)
+    p = argparse.ArgumentParser(description="Upload/download checkpoints on Google Drive (qwen-rl OAuth)")
+    p.add_argument("--file", type=str, default="")
+    p.add_argument("--also-latest", type=str, default="")
+    p.add_argument("--download", type=str, default="", help="Remote filename to download for resume")
+    p.add_argument("--out", type=str, default="", help="Local output path for --download")
     p.add_argument("--folder", type=str, default=os.environ.get("JEPA_DRIVE_FOLDER", ""))
     p.add_argument("--name", type=str, default="")
+    p.add_argument("--keep-local", type=int, default=3)
+    p.add_argument("--check", action="store_true", help="Verify Drive OAuth and folder access")
     args = p.parse_args()
 
     if not args.folder:
-        print("[gdrive_backup] JEPA_DRIVE_FOLDER not set — skipping upload", file=sys.stderr)
+        print("[gdrive_backup] JEPA_DRIVE_FOLDER not set — skipping Drive sync", file=sys.stderr)
         return
+
+    sync = DriveSync(args.folder)
+    if args.check:
+        files = sync.find_existing("jepa_latest.bin")
+        print(f"[gdrive_backup] OAuth OK! Folder={args.folder} | existing jepa_latest.bin={len(files)}", flush=True)
+        return
+
+    if args.download:
+        out_p = Path(args.out or args.download)
+        ok = sync.download_file(args.download, out_p)
+        sys.exit(0 if ok else 1)
+
+    if not args.file:
+        raise ValueError("Pass --file, --download, or --check")
+
     path = Path(args.file)
     if not path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {path}")
 
     t0 = time.perf_counter()
-    uploader = DriveUploader(args.folder)
-    fid = uploader.upload_file(path, remote_name=args.name)
+    fid = sync.upload_file(path, remote_name=args.name)
     mb = path.stat().st_size / (1024 * 1024)
-    dt = time.perf_counter() - t0
-    print(f"[gdrive_backup] Uploaded {path.name} ({mb:.1f} MB) -> id={fid} in {dt:.1f}s", flush=True)
+    print(f"[gdrive_backup] Uploaded {path.name} ({mb:.1f} MB) -> id={fid} in {time.perf_counter() - t0:.1f}s", flush=True)
+
+    if args.also_latest and Path(args.also_latest).is_file():
+        lp = Path(args.also_latest)
+        sync.upload_file(lp, remote_name=lp.name)
+        print(f"[gdrive_backup] Updated Drive pointer {lp.name}", flush=True)
+
+    if "_step" in path.name:
+        prune_local_checkpoints(path, keep=args.keep_local)
 
 
 if __name__ == "__main__":
