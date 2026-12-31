@@ -351,7 +351,7 @@ pub fn main() !void {
 
         const collect_metrics = ((step + 1) == 1 or (step + 1) % cfg.log_interval == 0 or (step + 1) == total_steps);
 
-        for (0..cfg.grad_accum) |micro| {
+        for (0..cfg.grad_accum) |_| {
             const cur = buf_idx & 1;
             const nxt = cur ^ 1;
             buf_idx += 1;
