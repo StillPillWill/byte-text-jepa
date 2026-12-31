@@ -76,8 +76,8 @@ pub const HNetRevDecoder = struct {
         var g_a = cuda.DeviceArena.init(48 * 1024 * 1024);
         var o_a = cuda.DeviceArena.init(64 * 1024 * 1024);
         var b_a = cuda.DeviceArena.init(24 * 1024 * 1024);
-        // Activation cache for 3x DeltaNet + 1x QSA at B=16, L=2048, D=384, FF=1408 (~5.8 GB, fits in 24GB 3090!)
-        var act_a = cuda.DeviceArena.init(6400 * 1024 * 1024);
+        // Activation cache for 3x DeltaNet + 1x QSA at B=16, L=2048, D=384, FF=1408 (~6.7 GB -> 22.2/23.6 GB VRAM!)
+        var act_a = cuda.DeviceArena.init(7200 * 1024 * 1024);
 
         const dechunk_proj = tape.Linear.init(&w_a, &g_a, &o_a, &b_a, d_jepa, D_DEC);
         const skip_proj = tape.Linear.init(&w_a, &g_a, &o_a, &b_a, D_BYTE_IN, D_DEC);
