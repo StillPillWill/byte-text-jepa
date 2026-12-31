@@ -8,14 +8,20 @@ import torch
 from torch.utils.data import DataLoader, IterableDataset
 
 
-def _collect_stdlib_python_files() -> List[bytes]:
-    """Collect local Python stdlib .py files as an instant zero-network fallback dataset."""
+def _collect_stdlib_python_files(split: str = "all") -> List[bytes]:
+    """Collect local Python stdlib .py files as an instant zero-network fallback dataset.
+
+    split:
+      - "all": all collected files (up to 600)
+      - "train": first 80% of files (strictly disjoint from "eval")
+      - "eval": last 20% of files (strictly held-out for local validation)
+    """
     stdlib_dir = Path(os.__file__).resolve().parent
     docs: List[bytes] = []
-    for py_file in stdlib_dir.rglob("*.py"):
+    for py_file in sorted(stdlib_dir.rglob("*.py")):
         try:
             raw = py_file.read_bytes()
-            if len(raw) >= 256:
+            if len(raw) >= 512:
                 docs.append(raw)
         except OSError:
             continue
@@ -23,6 +29,11 @@ def _collect_stdlib_python_files() -> List[bytes]:
             break
     if not docs:
         raise RuntimeError(f"No .py files found in stdlib directory: {stdlib_dir}")
+    cut = max(1, int(0.8 * len(docs)))
+    if split == "train":
+        return docs[:cut]
+    if split == "eval":
+        return docs[cut:]
     return docs
 
 
@@ -48,9 +59,10 @@ class StreamingCodeByteDataset(IterableDataset):
         self._stdlib_cache: List[bytes] = []
 
     def _iter_raw_docs(self, rng: random.Random) -> Iterator[bytes]:
-        if self.dataset_name == "stdlib":
+        if self.dataset_name in ("stdlib", "stdlib-train", "stdlib-eval"):
+            split = "all" if self.dataset_name == "stdlib" else self.dataset_name.split("-")[1]
             if not self._stdlib_cache:
-                self._stdlib_cache = _collect_stdlib_python_files()
+                self._stdlib_cache = _collect_stdlib_python_files(split=split)
             while True:
                 order = list(range(len(self._stdlib_cache)))
                 rng.shuffle(order)

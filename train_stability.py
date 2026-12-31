@@ -15,12 +15,11 @@ import torch.nn.functional as F
 from jepa_model.config import ModelConfig, TrainConfig
 from jepa_model.data import build_code_dataloader, format_chunked_bytes
 from jepa_model.losses import (
-    DualAxisSIGReg,
     compute_stability_diagnostics,
     hnet_ratio_loss,
-    multi_horizon_jepa_loss,
     ncm_probe_loss,
     vicreg_var_cov_loss,
+    zero_overlap_multiblock_jepa_loss,
 )
 from jepa_model.model import ByteTextJEPA
 from jepa_model.optim import Muon, build_muon_adamw_optimizers, partition_muon_and_adamw_params
@@ -46,15 +45,6 @@ def cosine_ema_decay(step: int, total_steps: int, start: float, end: float) -> f
     return end - 0.5 * (end - start) * (1.0 + math.cos(math.pi * progress))
 
 
-def sample_horizons(rng: random.Random, n_max: int, num_rand: int) -> List[int]:
-    horizons = [1]
-    if n_max >= 2 and num_rand > 0:
-        pool = list(range(2, n_max + 1))
-        k = min(num_rand, len(pool))
-        horizons.extend(sorted(rng.sample(pool, k)))
-    return horizons
-
-
 def module_grad_norm(module: nn.Module) -> float:
     total_sq = 0.0
     for p in module.parameters():
@@ -64,15 +54,45 @@ def module_grad_norm(module: nn.Module) -> float:
     return math.sqrt(total_sq)
 
 
+def _future_block_probe_inputs(
+    out,
+    byte_ids: torch.Tensor,
+):
+    """Build (pred_concepts, byte_to_block, target_future_bytes) for the stop-grad future block probe.
+
+    Maps each predicted future block vector pred(h^{(i)}, horizon=1) -> unseen bytes of block i+1.
+    """
+    B = byte_ids.shape[0]
+    M = out.num_blocks
+    blk_len = out.block_len_bytes
+    # Future blocks j = 1..M-1 predicted from prefix block i = j-1
+    pred_list = [out.preds_by_pair[(j - 1, j)].detach() for j in range(1, M)]
+    pred_blocks = torch.stack(pred_list, dim=1)  # (B, M-1, D)
+    future_bytes = byte_ids[:, blk_len : M * blk_len]  # (B, (M-1)*blk_len)
+    b2blk = (
+        torch.arange(M - 1, device=byte_ids.device, dtype=torch.long)
+        .repeat_interleave(blk_len)
+        .unsqueeze(0)
+        .expand(B, -1)
+    )
+    return pred_blocks, b2blk, future_bytes
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Byte-Level Causal Text-JEPA v0.1 Stability Test")
+    p = argparse.ArgumentParser(description="Byte-Level Zero-Overlap Multi-Block Text-JEPA Stability Test")
     # Model overrides
     p.add_argument("--d-model", type=int, default=256)
     p.add_argument("--num-layers", type=int, default=8)
     p.add_argument("--d-byte", type=int, default=128)
+    p.add_argument("--num-blocks", type=int, default=4)
     p.add_argument("--target-compression", type=float, default=6.0)
     # Data & batch
-    p.add_argument("--dataset", type=str, default="codeparrot", choices=["codeparrot", "stack-smol-xs", "stdlib"])
+    p.add_argument(
+        "--dataset",
+        type=str,
+        default="codeparrot",
+        choices=["codeparrot", "stack-smol-xs", "stdlib", "stdlib-train", "stdlib-eval"],
+    )
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--grad-accum", type=int, default=1)
@@ -80,17 +100,14 @@ def parse_args() -> argparse.Namespace:
     # Training
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--optimizer", type=str, default="muon", choices=["muon", "adamw"])
-    p.add_argument("--lr", type=float, default=3e-4, help="AdamW learning rate (and non-2D params under Muon)")
+    p.add_argument("--lr", type=float, default=3e-4, help="AdamW lr (and non-2D params under Muon)")
     p.add_argument("--min-lr", type=float, default=3e-5)
-    p.add_argument("--muon-lr", type=float, default=0.015, help="Muon learning rate for 2D hidden matrices")
-    p.add_argument("--muon-min-lr", type=float, default=0.0015)
+    p.add_argument("--muon-lr", type=float, default=0.008, help="Muon lr for 2D hidden matrices")
+    p.add_argument("--muon-min-lr", type=float, default=0.0008)
     p.add_argument("--warmup-steps", type=int, default=150)
-    p.add_argument("--n-max", type=int, default=8)
-    p.add_argument("--num-rand-horizons", type=int, default=2)
-    p.add_argument("--sigreg-weight", type=float, default=0.25)
-    p.add_argument("--sigreg-slices", type=int, default=512)
-    p.add_argument("--vicreg-var-weight", type=float, default=1.0)
-    p.add_argument("--vicreg-cov-weight", type=float, default=0.1)
+    p.add_argument("--cosine-loss-weight", type=float, default=0.15)
+    p.add_argument("--vicreg-var-weight", type=float, default=0.10)
+    p.add_argument("--vicreg-cov-weight", type=float, default=0.005)
     p.add_argument("--router-ratio-weight", type=float, default=0.5)
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--no-ncm-probe", action="store_true")
@@ -111,7 +128,6 @@ def main() -> None:
     args = parse_args()
     set_seed(args.seed)
 
-    # Build configs
     num_heads = max(4, args.d_model // 32)
     num_kv_heads = max(2, num_heads // 2)
     ffn_hidden = int(round((args.d_model * 8 / 3) / 16) * 16)
@@ -124,6 +140,7 @@ def main() -> None:
         num_kv_heads=num_kv_heads,
         head_dim=32,
         ffn_hidden=ffn_hidden,
+        num_blocks=args.num_blocks,
         target_compression_ratio=args.target_compression,
     )
     tcfg = TrainConfig(
@@ -136,10 +153,7 @@ def main() -> None:
         min_lr=args.min_lr,
         warmup_steps=args.warmup_steps,
         use_amp_fp16=(not args.no_amp),
-        n_max=args.n_max,
-        num_rand_horizons=args.num_rand_horizons,
-        sigreg_weight=args.sigreg_weight,
-        sigreg_num_slices=args.sigreg_slices,
+        cosine_loss_weight=args.cosine_loss_weight,
         vicreg_var_weight=args.vicreg_var_weight,
         vicreg_cov_weight=args.vicreg_cov_weight,
         router_ratio_weight=args.router_ratio_weight,
@@ -165,13 +179,7 @@ def main() -> None:
     param_counts = model.count_parameters()
     print("Parameter counts:", json.dumps(param_counts, indent=2))
 
-    sigreg = DualAxisSIGReg(
-        num_slices=tcfg.sigreg_num_slices,
-        num_knots=tcfg.sigreg_num_knots,
-        t_max=tcfg.sigreg_t_max,
-    ).to(device)
-
-    # Separate optimizers guarantee zero coupling between Phase 1 JEPA core and Phase 2 stop-grad probe
+    # Separate optimizers guarantee zero coupling between Phase 1 JEPA core and read-only probes
     core_optimizers: List[torch.optim.Optimizer] = []
     muon_opt: Optional[Muon] = None
     if args.optimizer == "muon":
@@ -198,32 +206,32 @@ def main() -> None:
         )
         core_optimizers = [adamw_opt]
 
-    ncm_optimizers: List[torch.optim.Optimizer] = (
-        build_muon_adamw_optimizers(
-            model.ncm_decoder,
-            muon_lr=args.muon_lr,
-            adamw_lr=tcfg.ncm_probe_lr,
+    probe_optimizers: List[torch.optim.Optimizer] = []
+    if tcfg.enable_ncm_probe and model.ncm_decoder is not None:
+        probe_optimizers.extend(
+            build_muon_adamw_optimizers(model.ncm_decoder, muon_lr=args.muon_lr, adamw_lr=tcfg.ncm_probe_lr)
         )
-        if (tcfg.enable_ncm_probe and model.ncm_decoder is not None)
-        else []
-    )
+    if tcfg.enable_ncm_probe and model.future_probe is not None:
+        probe_optimizers.extend(
+            build_muon_adamw_optimizers(model.future_probe, muon_lr=args.muon_lr, adamw_lr=tcfg.ncm_probe_lr)
+        )
 
     scaler_core = torch.amp.GradScaler("cuda", enabled=use_amp)
-    scaler_ncm = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler_probe = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-    # W&B initialization
     wandb_run = None
     if tcfg.wandb_mode != "disabled":
         import wandb
 
         wandb_run = wandb.init(
             project=tcfg.wandb_project,
-            name=tcfg.wandb_run_name or f"jepa-v0.1-{mcfg.num_layers}L-d{mcfg.d_model}-{tcfg.dataset}",
+            name=tcfg.wandb_run_name or f"jepa-zo-{mcfg.num_layers}L-d{mcfg.d_model}-{tcfg.dataset}",
             mode=tcfg.wandb_mode,
             config={
                 "model": asdict(mcfg),
                 "train": asdict(tcfg),
                 "params": param_counts,
+                "optimizer": args.optimizer,
                 "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
             },
         )
@@ -236,7 +244,6 @@ def main() -> None:
         num_workers=args.num_workers,
     )
     data_iter = iter(loader)
-    horizon_rng = random.Random(tcfg.seed + 777)
 
     out_dir = Path(tcfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -259,7 +266,7 @@ def main() -> None:
 
         for opt in core_optimizers:
             opt.zero_grad(set_to_none=True)
-        for opt in ncm_optimizers:
+        for opt in probe_optimizers:
             opt.zero_grad(set_to_none=True)
 
         accum_metrics: Dict[str, float] = {}
@@ -267,9 +274,7 @@ def main() -> None:
         last_bytes = None
         last_ncm_logits = None
 
-        horizons = sample_horizons(horizon_rng, tcfg.n_max, tcfg.num_rand_horizons)
-
-        for micro in range(tcfg.grad_accum_steps):
+        for _ in range(tcfg.grad_accum_steps):
             try:
                 byte_ids = next(data_iter)
             except StopIteration:
@@ -279,15 +284,13 @@ def main() -> None:
             byte_ids = byte_ids.to(device, non_blocking=True)
             bytes_since_log += int(byte_ids.numel())
 
-            # --- Phase 1 Pure Latent JEPA Core ---
+            # --- Phase 1 Pure Latent Zero-Overlap Multi-Block JEPA Core ---
             with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                out = model(byte_ids, horizons=horizons)
+                out = model(byte_ids)
 
-            # Mandatory FP32 losses (SIGReg, VICReg var/cov, router ratio, JEPA pred)
-            loss_pred, pred_metrics = multi_horizon_jepa_loss(
+            loss_nce, nce_metrics = zero_overlap_multiblock_jepa_loss(
                 out, cosine_weight=tcfg.cosine_loss_weight
             )
-            loss_sig_b, loss_sig_s = sigreg(out.h_online, out.chunk_out.valid_mask)
             loss_var, loss_cov = vicreg_var_cov_loss(out.h_online, out.chunk_out.valid_mask)
             loss_ratio = hnet_ratio_loss(
                 out.chunk_out.boundary_probs,
@@ -296,8 +299,7 @@ def main() -> None:
             )
 
             loss_core = (
-                loss_pred
-                + tcfg.sigreg_weight * (loss_sig_b + loss_sig_s)
+                loss_nce
                 + tcfg.vicreg_var_weight * loss_var
                 + tcfg.vicreg_cov_weight * loss_cov
                 + tcfg.router_ratio_weight * loss_ratio
@@ -306,15 +308,15 @@ def main() -> None:
             if not torch.isfinite(loss_core):
                 raise RuntimeError(
                     f"Non-finite core loss at step {step}: total={loss_core.item()}, "
-                    f"pred={loss_pred.item()}, sig_b={loss_sig_b.item()}, sig_s={loss_sig_s.item()}, "
-                    f"ratio={loss_ratio.item()}"
+                    f"nce={loss_nce.item()}, var={loss_var.item()}, cov={loss_cov.item()}, ratio={loss_ratio.item()}"
                 )
 
             scaler_core.scale(loss_core / tcfg.grad_accum_steps).backward()
 
-            # --- Online Stop-Gradient NCM Probe (ZERO gradient into JEPA core) ---
+            # --- Online Stop-Gradient Probes (ZERO gradient into JEPA core) ---
             probe_metrics: Dict[str, float] = {}
-            if tcfg.enable_ncm_probe and model.ncm_decoder is not None:
+            if tcfg.enable_ncm_probe and model.ncm_decoder is not None and model.future_probe is not None:
+                # 1. Current-chunk reconstruction probe
                 with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                     byte_logits, jbp_logits = model.ncm_decoder(
                         out.h_online.detach(),
@@ -322,36 +324,39 @@ def main() -> None:
                         byte_ids,
                         valid_mask=out.chunk_out.valid_mask.detach(),
                     )
-                loss_probe, probe_metrics = ncm_probe_loss(
-                    byte_logits,
-                    jbp_logits,
-                    byte_ids,
-                    out.chunk_out.boundary_mask.detach(),
+                loss_recon_p, recon_m = ncm_probe_loss(
+                    byte_logits, jbp_logits, byte_ids, out.chunk_out.boundary_mask.detach()
                 )
-                if torch.isfinite(loss_probe):
-                    scaler_ncm.scale(loss_probe / tcfg.grad_accum_steps).backward()
+                probe_metrics.update(recon_m)
+
+                # 2. Unseen future-block predictive probe: pred(h^{(i)}, 1) -> unseen bytes of block i+1
+                pred_blocks, b2blk, fut_bytes = _future_block_probe_inputs(out, byte_ids)
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    fut_logits, _ = model.future_probe(pred_blocks, b2blk, fut_bytes)
+                loss_fut_p = F.cross_entropy(fut_logits.reshape(-1, 256), fut_bytes.reshape(-1))
+                probe_metrics["probe/future_block_bpb"] = float(loss_fut_p.item()) / math.log(2.0)
+
+                total_probe_loss = loss_recon_p + loss_fut_p
+                if torch.isfinite(total_probe_loss):
+                    scaler_probe.scale(total_probe_loss / tcfg.grad_accum_steps).backward()
                 last_ncm_logits = byte_logits.detach()
 
             chunks_since_log += int(out.chunk_out.chunk_counts.sum().item())
             last_out = out
             last_bytes = byte_ids
 
-            # Accumulate scalar metrics
             step_scalars = {
                 "loss/total": float(loss_core.item()),
-                "loss/pred_total": float(loss_pred.item()),
-                "loss/sigreg_batch": float(loss_sig_b.item()),
-                "loss/sigreg_seq": float(loss_sig_s.item()),
                 "loss/vicreg_var": float(loss_var.item()),
                 "loss/vicreg_cov": float(loss_cov.item()),
                 "loss/router_ratio": float(loss_ratio.item()),
-                **pred_metrics,
+                **nce_metrics,
                 **probe_metrics,
             }
             for k, v in step_scalars.items():
                 accum_metrics[k] = accum_metrics.get(k, 0.0) + v / tcfg.grad_accum_steps
 
-        # Optimizer step (JEPA core: Muon + AdamW, or AdamW only)
+        # Optimizer step (JEPA core: Muon + AdamW)
         for opt in core_optimizers:
             scaler_core.unscale_(opt)
         grad_norm_byte = module_grad_norm(model.byte_frontend)
@@ -364,20 +369,18 @@ def main() -> None:
             scaler_core.step(opt)
         scaler_core.update()
 
-        # EMA update of target frontend + backbone
         ema_decay = cosine_ema_decay(step, tcfg.total_steps, tcfg.ema_decay_start, tcfg.ema_decay_end)
         model.update_ema(ema_decay)
 
-        # Optimizer step (stop-grad NCM probe: Muon + AdamW)
-        if ncm_optimizers:
-            for opt in ncm_optimizers:
-                scaler_ncm.unscale_(opt)
+        # Optimizer step (stop-grad diagnostic probes)
+        if probe_optimizers:
+            for opt in probe_optimizers:
+                scaler_probe.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.ncm_parameters(), tcfg.grad_clip)
-            for opt in ncm_optimizers:
-                scaler_ncm.step(opt)
-            scaler_ncm.update()
+            for opt in probe_optimizers:
+                scaler_probe.step(opt)
+            scaler_probe.update()
 
-        # Logging
         should_log = (step == 1) or (step % tcfg.log_every == 0) or (step == tcfg.total_steps)
         should_diag = (step == 1) or (step % tcfg.diag_every == 0) or (step == tcfg.total_steps)
         should_viz = (step == 1) or (step % tcfg.viz_every == 0) or (step == tcfg.total_steps)
@@ -393,7 +396,6 @@ def main() -> None:
                 "opt/grad_norm_byte": grad_norm_byte,
                 "opt/grad_norm_backbone": grad_norm_backbone,
                 "opt/grad_norm_head": grad_norm_head,
-                "opt/max_horizon_sampled": max(horizons),
                 "perf/bytes_per_sec": bytes_since_log / elapsed,
                 "perf/chunks_per_sec": chunks_since_log / elapsed,
             }
@@ -404,41 +406,41 @@ def main() -> None:
                 diag = compute_stability_diagnostics(last_out)
                 log_dict.update(diag)
 
-                # Online NCM zero-concept & predictive next-chunk ablation (verifies real JEPA bpb gain)
-                if tcfg.enable_ncm_probe and model.ncm_decoder is not None and last_bytes is not None:
+                # Online zero-concept ablations for BOTH recon probe and unseen future-block probe
+                if (
+                    tcfg.enable_ncm_probe
+                    and model.ncm_decoder is not None
+                    and model.future_probe is not None
+                    and last_bytes is not None
+                ):
                     with torch.no_grad():
                         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                            z_logits, _ = model.ncm_decoder(
+                            z_recon, _ = model.ncm_decoder(
                                 torch.zeros_like(last_out.h_online),
                                 last_out.chunk_out.byte_to_chunk,
                                 last_bytes,
                                 valid_mask=last_out.chunk_out.valid_mask,
                             )
-                        zero_bpb = float(
-                            F.cross_entropy(z_logits.reshape(-1, 256), last_bytes.reshape(-1)).item()
+                        zero_recon_bpb = float(
+                            F.cross_entropy(z_recon.reshape(-1, 256), last_bytes.reshape(-1)).item()
                         ) / math.log(2.0)
-                        log_dict["probe/zero_concept_bpb"] = zero_bpb
+                        log_dict["probe/zero_recon_bpb"] = zero_recon_bpb
                         if "probe/byte_bpb" in accum_metrics:
-                            log_dict["probe/jepa_recon_gain_bpb"] = zero_bpb - accum_metrics["probe/byte_bpb"]
+                            log_dict["probe/jepa_recon_gain_bpb"] = zero_recon_bpb - accum_metrics["probe/byte_bpb"]
 
-                        if 1 in last_out.preds_by_horizon:
-                            pred_shifted = torch.cat(
-                                [last_out.h_online[:, :1, :], last_out.preds_by_horizon[1]], dim=1
+                        pred_blocks, b2blk, fut_bytes = _future_block_probe_inputs(last_out, last_bytes)
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                            z_fut, _ = model.future_probe(
+                                torch.zeros_like(pred_blocks), b2blk, fut_bytes
                             )
-                            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                                p_logits, _ = model.ncm_decoder(
-                                    pred_shifted.detach(),
-                                    last_out.chunk_out.byte_to_chunk,
-                                    last_bytes,
-                                    valid_mask=last_out.chunk_out.valid_mask,
-                                )
-                            mask_k1 = last_out.chunk_out.byte_to_chunk >= 1
-                            if mask_k1.any():
-                                pred_bpb = float(
-                                    F.cross_entropy(p_logits[mask_k1], last_bytes[mask_k1]).item()
-                                ) / math.log(2.0)
-                                log_dict["probe/predictive_next_chunk_bpb"] = pred_bpb
-                                log_dict["probe/jepa_pred_gain_bpb"] = zero_bpb - pred_bpb
+                        zero_fut_bpb = float(
+                            F.cross_entropy(z_fut.reshape(-1, 256), fut_bytes.reshape(-1)).item()
+                        ) / math.log(2.0)
+                        log_dict["probe/zero_future_bpb"] = zero_fut_bpb
+                        if "probe/future_block_bpb" in accum_metrics:
+                            log_dict["probe/jepa_pred_gain_bpb"] = (
+                                zero_fut_bpb - accum_metrics["probe/future_block_bpb"]
+                            )
 
             if should_viz and wandb_run is not None and last_out is not None and last_bytes is not None:
                 import wandb
@@ -462,32 +464,31 @@ def main() -> None:
             if wandb_run is not None:
                 wandb_run.log(log_dict, step=step)
 
-            # Concise console summary
             msg = (
                 f"step {step:4d}/{tcfg.total_steps} | "
                 f"loss={accum_metrics['loss/total']:.4f} "
-                f"pred={accum_metrics['loss/pred_total']:.4f} "
-                f"sigB={accum_metrics['loss/sigreg_batch']:.4f} "
-                f"sigS={accum_metrics['loss/sigreg_seq']:.4f} "
+                f"nce={accum_metrics['loss/nce_total']:.4f} "
+                f"h1={accum_metrics.get('loss/nce_h1', 0.0):.3f} "
+                f"hfar={accum_metrics.get('loss/nce_hfar', 0.0):.3f} "
                 f"var={accum_metrics['loss/vicreg_var']:.3f} "
-                f"cov={accum_metrics['loss/vicreg_cov']:.3f} "
+                f"cov={accum_metrics['loss/vicreg_cov']:.2f} "
                 f"ratio={accum_metrics['loss/router_ratio']:.4f}"
             )
             if "probe/byte_bpb" in accum_metrics:
-                msg += f" | probe_bpb={accum_metrics['probe/byte_bpb']:.3f}"
+                msg += f" | rBpb={accum_metrics['probe/byte_bpb']:.3f} fBpb={accum_metrics.get('probe/future_block_bpb', 0.0):.3f}"
             if should_diag and "geom/effective_rank" in log_dict:
                 msg += (
                     f" | effRank={log_dict['geom/effective_rank']:.1f}/{mcfg.d_model} "
                     f"docSNR={log_dict.get('geom/doc_mean_snr', 0.0):.2f} "
                     f"comp={log_dict['router/compression_ratio']:.2f}B/c "
-                    f"gainCopy={log_dict.get('diag/gain_over_copy_h1', 0.0):.3f} "
-                    f"retAcc={log_dict.get('diag/same_pos_retrieval_acc', 0.0):.3f} "
+                    f"zoRetH1={log_dict.get('diag/zero_overlap_ret_acc_h1', 0.0):.3f} "
+                    f"zoRetH3={log_dict.get('diag/zero_overlap_ret_acc_h3', 0.0):.3f} "
                     f"xDocCos={log_dict.get('geom/cos_sim_cross_doc_same_pos', 0.0):.3f}"
                 )
                 if "probe/jepa_recon_gain_bpb" in log_dict:
                     msg += (
-                        f" jepaGain={log_dict['probe/jepa_recon_gain_bpb']:+.3f}bpb"
-                        f" predGain={log_dict.get('probe/jepa_pred_gain_bpb', 0.0):+.3f}bpb"
+                        f" rGain={log_dict['probe/jepa_recon_gain_bpb']:+.3f}"
+                        f" fGain={log_dict.get('probe/jepa_pred_gain_bpb', 0.0):+.3f}"
                     )
             print(msg, flush=True)
 

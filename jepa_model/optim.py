@@ -135,11 +135,12 @@ def partition_muon_and_adamw_params(
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        # Only Phase 1 core modules (exclude EMA and NCM probe)
+        # Only Phase 1 core modules (exclude EMA and probes)
         if not (
             name.startswith("byte_frontend.")
             or name.startswith("backbone.")
             or name.startswith("horizon_head.")
+            or name == "log_temp"
         ):
             continue
 

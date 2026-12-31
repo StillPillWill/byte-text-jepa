@@ -8,4 +8,5 @@ wandb/
 *.pth
 .venv/
 venv/
+.hf_cache/
 .DS_Store

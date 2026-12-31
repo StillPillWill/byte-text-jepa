@@ -104,13 +104,15 @@ def extract_jepa_features_and_bpb(
 
     recon_ce_sum = 0.0
     recon_tokens = 0
-    zero_ce_sum = 0.0
-    pred_ce_sum = 0.0
-    pred_tokens = 0
+    zero_recon_ce_sum = 0.0
+    fut_ce_sum = 0.0
+    zero_fut_ce_sum = 0.0
+    fut_tokens = 0
+    zo_ret_h1_list = []
 
     for i in range(0, N, batch_size):
         b_ids = byte_batch[i : i + batch_size].to(device)
-        out = model(b_ids, horizons=[1])
+        out = model(b_ids)
         h = out.h_online.float()  # (B, K, D)
         valid = out.chunk_out.valid_mask.float()  # (B, K)
 
@@ -118,56 +120,68 @@ def extract_jepa_features_and_bpb(
         pooled = (h * valid.unsqueeze(-1)).sum(dim=1) / valid.sum(dim=1, keepdim=True).clamp(min=1.0)
         pooled_list.append(pooled.cpu())
 
+        # Zero-overlap h=1 retrieval accuracy on eval batch
+        B_cur = b_ids.shape[0]
+        if B_cur >= 2 and (0, 1) in out.preds_by_pair:
+            labels = torch.arange(B_cur, device=device)
+            p_n = F.normalize(out.preds_by_pair[(0, 1)].float(), p=2, dim=-1, eps=1e-6)
+            t_n = F.normalize(out.y_future_blocks[:, 0, :].float(), p=2, dim=-1, eps=1e-6)
+            zo_ret_h1_list.append(float((torch.matmul(p_n, t_n.T).argmax(dim=-1) == labels).float().mean().item()))
+
         if model.ncm_decoder is not None:
-            # 1. Current-chunk reconstruction bpb (decoding chunk k from h_k)
             logits_cur, _ = model.ncm_decoder(
                 out.h_online, out.chunk_out.byte_to_chunk, b_ids, valid_mask=out.chunk_out.valid_mask
             )
-            ce_cur = F.cross_entropy(logits_cur.reshape(-1, 256), b_ids.reshape(-1), reduction="sum")
-            recon_ce_sum += float(ce_cur.item())
-            recon_tokens += int(b_ids.numel())
-
-            # 2. Zero-concept ablation (how much bpb comes solely from NCM's prev-byte state?)
+            recon_ce_sum += float(
+                F.cross_entropy(logits_cur.reshape(-1, 256), b_ids.reshape(-1), reduction="sum").item()
+            )
             logits_zero, _ = model.ncm_decoder(
                 torch.zeros_like(out.h_online),
                 out.chunk_out.byte_to_chunk,
                 b_ids,
                 valid_mask=out.chunk_out.valid_mask,
             )
-            ce_zero = F.cross_entropy(logits_zero.reshape(-1, 256), b_ids.reshape(-1), reduction="sum")
-            zero_ce_sum += float(ce_zero.item())
+            zero_recon_ce_sum += float(
+                F.cross_entropy(logits_zero.reshape(-1, 256), b_ids.reshape(-1), reduction="sum").item()
+            )
+            recon_tokens += int(b_ids.numel())
 
-            # 3. Predictive next-chunk bpb (decoding chunk k+1 from PREDICTED y_hat_{k+1}!)
-            if 1 in out.preds_by_horizon:
-                # Shift predictions right by 1 slot so index k+1 holds pred(h_k) -> y_hat_{k+1}
-                pred_shifted = torch.cat([out.h_online[:, :1, :], out.preds_by_horizon[1]], dim=1)
-                logits_pred, _ = model.ncm_decoder(
-                    pred_shifted,
-                    out.chunk_out.byte_to_chunk,
-                    b_ids,
-                    valid_mask=out.chunk_out.valid_mask,
-                )
-                # Score only bytes belonging to chunks k >= 1 (where prediction actually came from h_{k-1})
-                mask_k1 = out.chunk_out.byte_to_chunk >= 1
-                if mask_k1.any():
-                    ce_pred = F.cross_entropy(
-                        logits_pred[mask_k1], b_ids[mask_k1], reduction="sum"
-                    )
-                    pred_ce_sum += float(ce_pred.item())
-                    pred_tokens += int(mask_k1.sum().item())
+        if model.future_probe is not None and (0, 1) in out.preds_by_pair:
+            M = out.num_blocks
+            blk_len = out.block_len_bytes
+            pred_blocks = torch.stack([out.preds_by_pair[(j - 1, j)] for j in range(1, M)], dim=1)
+            fut_bytes = b_ids[:, blk_len : M * blk_len]
+            b2blk = (
+                torch.arange(M - 1, device=device, dtype=torch.long)
+                .repeat_interleave(blk_len)
+                .unsqueeze(0)
+                .expand(B_cur, -1)
+            )
+            logits_f, _ = model.future_probe(pred_blocks, b2blk, fut_bytes)
+            logits_fz, _ = model.future_probe(torch.zeros_like(pred_blocks), b2blk, fut_bytes)
+            fut_ce_sum += float(
+                F.cross_entropy(logits_f.reshape(-1, 256), fut_bytes.reshape(-1), reduction="sum").item()
+            )
+            zero_fut_ce_sum += float(
+                F.cross_entropy(logits_fz.reshape(-1, 256), fut_bytes.reshape(-1), reduction="sum").item()
+            )
+            fut_tokens += int(fut_bytes.numel())
 
     metrics: Dict[str, float] = {}
+    if zo_ret_h1_list:
+        metrics["zo_ret_h1"] = sum(zo_ret_h1_list) / len(zo_ret_h1_list)
     if recon_tokens > 0:
         recon_bpb = (recon_ce_sum / recon_tokens) / math.log(2.0)
-        zero_bpb = (zero_ce_sum / recon_tokens) / math.log(2.0)
+        zero_bpb = (zero_recon_ce_sum / recon_tokens) / math.log(2.0)
         metrics["recon_bpb"] = recon_bpb
-        metrics["zero_concept_bpb"] = zero_bpb
+        metrics["zero_recon_bpb"] = zero_bpb
         metrics["jepa_recon_gain_bpb"] = zero_bpb - recon_bpb
-    if pred_tokens > 0:
-        pred_bpb = (pred_ce_sum / pred_tokens) / math.log(2.0)
-        metrics["predictive_next_chunk_bpb"] = pred_bpb
-        if "zero_concept_bpb" in metrics:
-            metrics["jepa_pred_gain_bpb"] = metrics["zero_concept_bpb"] - pred_bpb
+    if fut_tokens > 0:
+        fut_bpb = (fut_ce_sum / fut_tokens) / math.log(2.0)
+        zero_fbpb = (zero_fut_ce_sum / fut_tokens) / math.log(2.0)
+        metrics["future_block_bpb"] = fut_bpb
+        metrics["zero_future_bpb"] = zero_fbpb
+        metrics["jepa_pred_gain_bpb"] = zero_fbpb - fut_bpb
 
     return torch.cat(pooled_list, dim=0), metrics
 
@@ -250,7 +264,12 @@ def parse_args() -> argparse.Namespace:
         default=["Qwen/Qwen2.5-Coder-0.5B", "galilai-group/platonic-jepa-wiki-bert-l"],
         help="HuggingFace reference models to compare against",
     )
-    p.add_argument("--dataset", type=str, default="codeparrot", choices=["codeparrot", "stack-smol-xs", "stdlib"])
+    p.add_argument(
+        "--dataset",
+        type=str,
+        default="codeparrot",
+        choices=["codeparrot", "stack-smol-xs", "stdlib", "stdlib-train", "stdlib-eval"],
+    )
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--num-samples", type=int, default=256)
     p.add_argument("--knn-k", type=int, default=10)

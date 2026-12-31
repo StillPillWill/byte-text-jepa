@@ -109,6 +109,15 @@ def test_strict_causality():
             diff = (out1.h_online[b, :k_prefix] - out2.h_online[b, :k_prefix]).abs().max().item()
             assert diff < 1e-5, f"Causality violated in prefix chunks: max diff={diff}"
 
+    # Zero-overlap target invariance: mutating prefix block 0 MUST NOT change y_future_blocks (blocks 1..M-1)
+    x3 = x1.clone()
+    blk_len = out1.block_len_bytes
+    x3[:, :blk_len] = (x3[:, :blk_len] + 29) % 256
+    with torch.no_grad():
+        out3 = model(x3, horizons=[1])
+    target_diff = (out1.y_future_blocks - out3.y_future_blocks).abs().max().item()
+    assert target_diff == 0.0, f"Prefix leaked into future target blocks! diff={target_diff}"
+
 
 def test_ncm_hard_stop_gradient_isolation():
     torch.manual_seed(3)
@@ -186,19 +195,18 @@ def test_end_to_end_forward_backward_and_diagnostics():
     torch.manual_seed(6)
     cfg = ModelConfig()
     model = ByteTextJEPA(cfg, include_ncm=True)
-    sigreg = DualAxisSIGReg(num_slices=128)
 
     byte_ids = torch.randint(0, 256, (8, 128))
-    out = model(byte_ids, horizons=[1, 3, 6])
+    out = model(byte_ids)
     loss_pred, _ = multi_horizon_jepa_loss(out)
-    sb, ss = sigreg(out.h_online, out.chunk_out.valid_mask)
     lr = hnet_ratio_loss(out.chunk_out.boundary_probs, out.chunk_out.boundary_mask)
-    total = 0.85 * loss_pred + 0.15 * (sb + ss) + 0.05 * lr
+    total = loss_pred + 0.5 * lr
     total.backward()
 
     diag = compute_stability_diagnostics(out)
     assert "geom/effective_rank" in diag
-    assert "diag/same_pos_retrieval_acc" in diag
+    assert "geom/doc_mean_snr" in diag
+    assert "diag/zero_overlap_ret_acc_h1" in diag
     assert "router/compression_ratio" in diag
     assert torch.isfinite(total)
 
@@ -265,8 +273,45 @@ def test_muon_optimizer_partition_and_step():
 
     opt_m = Muon(muon_p, lr=0.015)
     opt_a = torch.optim.AdamW(adamw_p, lr=3e-4)
-    out = model(torch.randint(0, 256, (4, 96)), horizons=[1])
+    out = model(torch.randint(0, 256, (4, 128)))
     loss, _ = multi_horizon_jepa_loss(out)
     loss.backward()
     opt_m.step()
     opt_a.step()
+
+
+def test_zero_overlap_nce_blocks_clock_and_prefix_hash_shortcuts():
+    """Verify both step-counting clocks and independent prefix hashes get chance-level InfoNCE loss."""
+    import math
+    from jepa_model.losses import zero_overlap_multiblock_jepa_loss
+    from jepa_model.model import JEPAForwardOutput
+
+    torch.manual_seed(9)
+    B, M, D = 32, 4, 64
+    chance_ce = math.log(B)
+    temp = torch.tensor(0.1)
+
+    def _dummy_out(preds, targets):
+        dummy_h = torch.randn(B, 8, D)
+        return JEPAForwardOutput(
+            chunk_out=None,
+            h_online=dummy_h,
+            h_blocks=torch.randn(B, M, D),
+            y_future_blocks=targets,
+            preds_by_pair=preds,
+            temperature=temp,
+            num_blocks=M,
+            block_len_bytes=128,
+        )
+
+    # 1. Pure clock cheat: identical vector across all docs b at each block j
+    clock_tgt = torch.randn(1, M - 1, D).expand(B, M - 1, D)
+    clock_pred = {(0, 1): clock_tgt[:, 0, :]}
+    loss_clk, _ = zero_overlap_multiblock_jepa_loss(_dummy_out(clock_pred, clock_tgt), cosine_weight=0.0)
+    assert abs(loss_clk.item() - chance_ce) < 1e-3, f"Clock cheat beat chance: {loss_clk.item()} vs {chance_ce}"
+
+    # 2. Uncorrelated prefix-hash cheat: pred(B0) is a random doc hash independent of unseen B1
+    hash_pred = {(0, 1): torch.randn(B, D)}
+    unseen_tgt = torch.randn(B, M - 1, D)
+    loss_hash, _ = zero_overlap_multiblock_jepa_loss(_dummy_out(hash_pred, unseen_tgt), cosine_weight=0.0)
+    assert loss_hash.item() > chance_ce - 0.3, f"Prefix hash cheated InfoNCE: {loss_hash.item()} vs {chance_ce}"
