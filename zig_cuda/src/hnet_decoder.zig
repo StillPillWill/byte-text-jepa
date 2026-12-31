@@ -73,8 +73,8 @@ pub const HNetRevDecoder = struct {
         var g_a = cuda.DeviceArena.init(32 * 1024 * 1024);
         var o_a = cuda.DeviceArena.init(48 * 1024 * 1024);
         var b_a = cuda.DeviceArena.init(16 * 1024 * 1024);
-        // Activation cache for 4x DeltaNet at B=16, L=2048, D=256 (~3.4 GB, fits comfortably in 6.5 GB headroom!)
-        var act_a = cuda.DeviceArena.init(3800 * 1024 * 1024);
+        // Activation cache for 4x DeltaNet at B=16, L=2048, D=256 (~4.5 GB, fits cleanly in 6.5 GB headroom!)
+        var act_a = cuda.DeviceArena.init(4800 * 1024 * 1024);
 
         const dechunk_proj = tape.Linear.init(&w_a, &g_a, &o_a, &b_a, d_jepa, D_BYTE);
         const layers = try allocator.alloc(tape.HybridLayer, NUM_LAYERS);
