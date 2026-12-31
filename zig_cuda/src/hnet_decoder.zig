@@ -364,7 +364,25 @@ pub const HNetRevDecoder = struct {
         cuda.memcpyD2H(&h_conf, self.d_conf, @sizeOf(f32), s);
         cuda.sync(s);
 
-        const conf = 1.0 / (1.0 + @exp(-h_conf));
+        // Compute exact Shannon entropy H(p) directly from the 256-way byte distribution (collapse-proof confidence!)
+        var mx_raw: f32 = -1e30;
+        for (h_logits) |v| if (v > mx_raw) { mx_raw = v; };
+        var sum_raw: f32 = 0.0;
+        var p_raw: [256]f32 = undefined;
+        for (h_logits, 0..) |v, i| {
+            const e = @exp(v - mx_raw);
+            p_raw[i] = e;
+            sum_raw += e;
+        }
+        var ent: f32 = 0.0;
+        const inv_raw = 1.0 / @max(sum_raw, 1e-12);
+        for (p_raw) |e| {
+            const p = e * inv_raw;
+            if (p > 1e-12) ent -= p * @log(p);
+        }
+        // dist_conf = 1 - H(p)/ln(256) in [0, 1]; high when distribution is sharp, low at word/thought boundaries!
+        const conf = @max(0.0, @min(1.0, 1.0 - ent / @log(@as(f32, 256.0))));
+        _ = h_conf;
         if (temp <= 0.05) {
             var best_i: usize = 32;
             var best_v: f32 = -1e30;
@@ -373,13 +391,11 @@ pub const HNetRevDecoder = struct {
             }
             return .{ .byte = @intCast(best_i), .conf = conf };
         }
-        // Top-k (k=24) temperature sampling
-        var mx: f32 = -1e30;
-        for (h_logits) |v| if (v > mx) { mx = v; };
+        // Temperature sampling
         var probs_h: [256]f32 = undefined;
         var sum: f32 = 0.0;
         for (h_logits, 0..) |v, i| {
-            const p = @exp((v - mx) / temp);
+            const p = @exp((v - mx_raw) / temp);
             probs_h[i] = p;
             sum += p;
         }

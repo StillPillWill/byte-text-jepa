@@ -677,8 +677,8 @@ pub fn main() !void {
                 gen_seq[gen_pos] = pred_res.byte;
                 gen_pos += 1;
                 burst_len += 1;
-                // Adaptive early-stop: if unsure (conf < 0.50), stop emitting from this concept and consult JEPA immediately!
-                if (pred_res.conf < 0.50) burst_len = hnet_dec_mod.HNetRevDecoder.MAX_EMIT;
+                // Adaptive early-stop: stop emitting & re-consult JEPA whenever distribution entropy > ABSTAIN_TAU (1.80 nats => conf < 0.675)!
+                if (pred_res.conf < (1.0 - hnet_dec_mod.HNetRevDecoder.ABSTAIN_TAU / @log(@as(f32, 256.0)))) burst_len = hnet_dec_mod.HNetRevDecoder.MAX_EMIT;
             }
             const avg_emit = 128.0 / @as(f32, @floatFromInt(@max(1, jepa_bursts)));
             std.debug.print("  [LIVE REVERSED H-NET ADAPTIVE SAMPLE (avgEmit={d:.1}B/JEPA-step, max={d}B, T=0.70)]\n", .{ avg_emit, hnet_dec_mod.HNetRevDecoder.MAX_EMIT });

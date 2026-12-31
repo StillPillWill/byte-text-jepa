@@ -927,13 +927,14 @@ void jepa_scatter_ncm_prefix_bwd(
 }
 
 /* =========================================================================
- * Selective Confidence-Gated Byte Cross-Entropy (Chow's Rule / Adaptive Emit)
+ * 100% Full Byte Cross-Entropy + Distribution-Entropy Commit + Self-Calibrated Conf
  *   For each byte t >= 1 (skips t == 0 since out[0] = 0):
- *     l_ce = -log softmax(logits[n])[target[n]]
- *     c = sigmoid(conf_logit[n]) in (0, 1)
- *     loss_n = aux_w * l_ce + (1 - aux_w) * (c * l_ce + (1 - c) * abstain_tau)
- *   Model learns to commit (c -> 1) when confident (l_ce < tau) and stop early
- *   (c -> 0) with lesser penalty tau when uncertain, while aux_w keeps true bpb sharp!
+ *     - Byte head gets 100% FULL CE gradient on EVERY byte (4x stronger learning on
+ *       hard bytes; strictly proper scoring rule -> mathematically collapse-proof!).
+ *     - Distribution entropy H(p) = -sum_v p_v log(p_v) measures the model's OWN
+ *       uncertainty directly from its 256-way byte distribution (committed iff H(p) <= tau).
+ *     - conf_logit trains via stop-grad proper BCE against detach(p(y_true)):
+ *       dL_conf / d(conf_logit) = (c - p_tgt) -> calibrated to true accuracy, zero collapse!
  *   1 warp (32 threads) per row over V = 256 -> 8 bins/thread, ultra-fast!
  * ========================================================================= */
 __global__ void k_selective_byte_ce_w32(
@@ -942,9 +943,10 @@ __global__ void k_selective_byte_ce_w32(
     const uint8_t* __restrict__ targets,   /* (B*L,) */
     float* __restrict__ dlogits,           /* optional (B*L, 256) */
     float* __restrict__ dconf_logit,       /* optional (B*L,) */
-    float* __restrict__ out_stats,         /* 4 floats: [ce_sum, sel_ce_sum, commit_cnt, sel_loss_sum] */
+    float* __restrict__ out_stats,         /* 4 floats: [ce_sum, sel_ce_sum, commit_cnt, ent_sum] */
     int B, int L, float loss_scale, float aux_w, float abstain_tau
 ) {
+    (void)aux_w;
     int wid_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     int N = B * L;
@@ -987,18 +989,27 @@ __global__ void k_selective_byte_ce_w32(
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
     float inv_sum = 1.0f / fmaxf(sum, 1e-12f);
 
+    // Exact Shannon entropy H(p) = -sum_v p_v log(p_v) directly from the model's byte distribution
+    float ent = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float p = vals[i] * inv_sum;
+        if (p > 1e-12f) ent -= p * logf(p);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ent += __shfl_xor_sync(0xffffffffu, ent, off);
+
     int tgt = (int)targets[wid_global];
     float p_tgt = expf(row[tgt] - mx) * inv_sum;
     float l_ce = -logf(fmaxf(p_tgt, 1e-12f));
 
     float gl = conf_logit[wid_global];
     float c = 1.0f / (1.0f + expf(-gl));
-    float one_m_aux = 1.0f - aux_w;
-    float w_ce = aux_w + one_m_aux * c;
     float inv_active = 1.0f / (float)(B * (L - 1));
 
+    // 100% full CE gradient on every byte (zero discounting on hard bytes!)
     if (drow != nullptr) {
-        float scale = loss_scale * inv_active * w_ce;
+        float scale = loss_scale * inv_active;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int v = lane + i * 32;
@@ -1008,16 +1019,16 @@ __global__ void k_selective_byte_ce_w32(
     }
     if (lane == 0) {
         if (dconf_logit != nullptr) {
-            dconf_logit[wid_global] = loss_scale * inv_active * one_m_aux * (l_ce - abstain_tau) * c * (1.0f - c);
+            // Stop-grad proper BCE against detach(p_tgt) -> calibrated confidence, mathematically collapse-proof!
+            dconf_logit[wid_global] = loss_scale * inv_active * (c - p_tgt);
         }
         if (out_stats != nullptr) {
-            float sel_l = aux_w * l_ce + one_m_aux * (c * l_ce + (1.0f - c) * abstain_tau);
             atomicAdd(&out_stats[0], l_ce * inv_active);
-            if (c >= 0.5f) {
+            if (ent <= abstain_tau) {
                 atomicAdd(&out_stats[1], l_ce);
                 atomicAdd(&out_stats[2], 1.0f);
             }
-            atomicAdd(&out_stats[3], sel_l * inv_active);
+            atomicAdd(&out_stats[3], ent * inv_active);
         }
     }
 }
