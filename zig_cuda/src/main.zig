@@ -236,7 +236,10 @@ pub fn main() !void {
 
     const d_h_blocks = io_arena.alloc(f32, B * M * D);
     const d_dh_blocks = io_arena.alloc(f32, B * M * D);
-    const d_y_future = io_arena.alloc(f32, B_tgt * D); // full (B*(M-1), D) hard-neg pool!
+    const Q_SLOTS: usize = 4; // 4 x 240 = 960 EMA hard-negative FIFO queue!
+    const d_y_pool = io_arena.alloc(f32, Q_SLOTS * B_tgt * D);
+    const d_y_future = d_y_pool; // slot 0 always holds the current microbatch's 240 EMA targets
+    var q_filled_slots: usize = 1;
 
     const d_ctx_i = io_arena.alloc(f32, B * D);
     const d_ctx_h = io_arena.alloc(f32, B * D); // ctx_i + horizon_emb[hi]
@@ -264,7 +267,7 @@ pub fn main() !void {
 
     const max_dim = @max(3 * D, d_ff);
     const muon_scratch_len = 6 * max_dim * max_dim + 1024;
-    const pool_scratch_len = (B + B_tgt) * D + 2 * B * B_tgt + B + B_tgt + 256;
+    const pool_scratch_len = (B + Q_SLOTS * B_tgt) * D + 2 * B * (Q_SLOTS * B_tgt) + B + (Q_SLOTS * B_tgt) + 256;
     const vic_scratch_len = B * M * D + D * D + 2 * D;
     const d_scratch = io_arena.alloc(f32, @max(@max(muon_scratch_len, pool_scratch_len), vic_scratch_len));
 
@@ -308,14 +311,14 @@ pub fn main() !void {
                 }
             } else |_| {}
 
-            const dec_latest = try std.fmt.allocPrint(allocator, "{s}/hnet_dec_latest.bin", .{cli.ckpt_dir});
+            const dec_latest = try std.fmt.allocPrint(allocator, "{s}/hnet_dec_v53_latest.bin", .{cli.ckpt_dir});
             defer allocator.free(dec_latest);
             if (ckpt_mod.loadIntoDevice(allocator, dec_latest, dw_ptr, hnet_dec.weightFloats(), do_ptr, hnet_dec.optFloats(), compute_stream)) |dhdr| {
                 dec_start_step = @intCast(dhdr.step);
                 if (cfg.use_bf16) hnet_dec.syncAllBf16(compute_stream);
                 std.debug.print("[hnet-dec] Resumed {s} from dec_step={d}\n", .{ dec_latest, dec_start_step });
             } else |_| {
-                std.debug.print("[hnet-dec] Starting fresh Reversed H-Net 4L DeltaNet Byte Decoder + Confidence Gate (100-step warmup before joint-grad flow!)\n", .{});
+                std.debug.print("[hnet-dec] Starting fresh v5.3 9.63M Scaled-Down JEPA-Mirror Decoder (3L DeltaNet + 1L QSA)\n", .{});
             }
         }
     }
@@ -388,7 +391,14 @@ pub fn main() !void {
             );
             model.ema_chunk_proj.fwd(cublas, compute_stream, d_t_packed, model.tgt_ping[0], model.wk.x_bf16, B_tgt * K_tgt, cfg.use_bf16);
             model.forwardBackboneEma(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
+            // Shift previous EMA targets in FIFO ring buffer (slots 0..2 -> 1..3) so slot 0 holds current microbatch!
+            var qs: usize = Q_SLOTS - 1;
+            while (qs > 0) : (qs -= 1) {
+                cuda.memcpyD2D(d_y_pool + qs * B_tgt * D, d_y_pool + (qs - 1) * B_tgt * D, B_tgt * D * @sizeOf(f32), compute_stream);
+            }
             cuda.jepa_causal_block_pool(compute_stream, d_h_tgt_out, d_t_ends, d_t_valid, d_y_future, @intCast(B_tgt), @intCast(K_tgt), @intCast(D), 1, @intCast(blk_len));
+            const cur_pool_n = q_filled_slots * B_tgt;
+            if (q_filled_slots < Q_SLOTS) q_filled_slots += 1;
 
             // --- B. ONLINE FULL-SEQUENCE ENCODING (ZERO-recompute cache!) ---
             const d_h_byte = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[cur], B, L, true);
@@ -432,11 +442,11 @@ pub fn main() !void {
                     model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
                     // No forced +ctx_i copy-skip! Lets horizon_emb freely rotate forward away from current block i!
 
-                    // All-blocks Hard-Negative InfoNCE (B=16 queries vs N_pool=240 EMA targets, incl. 14 in-doc hard negs!)
+                    // All-blocks Hard-Negative InfoNCE (B=16 queries vs up to 960 FIFO EMA targets, incl. 14 in-doc hard negs!)
                     cuda.jepa_infonce_pool_fwd_bwd(
-                        cublas, compute_stream, d_pred_ij, d_y_future, d_dpred,
+                        cublas, compute_stream, d_pred_ij, d_y_pool, d_dpred,
                         d_nce_loss, d_nce_acc, d_indoc_acc, d_scratch,
-                        @intCast(B), @intCast(B_tgt), @intCast(M - 1), @intCast(j - 1), @intCast(D),
+                        @intCast(B), @intCast(cur_pool_n), @intCast(M - 1), @intCast(j - 1), @intCast(D),
                         cfg.temp, cfg.cosine_weight,
                     );
                     if (collect_metrics) {
@@ -484,19 +494,18 @@ pub fn main() !void {
 
             // --- D. ONLINE 16L BACKBONE + H-NET ROUTER + 2L BYTE FRONT-END BACKPROP ONLY (NO Target BWD!) ---
             cuda.jepa_causal_block_pool_bwd(compute_stream, d_dh_blocks, d_chunk_ends, d_valid, d_dh_online, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
-            // Accumulate Reversed H-Net concept gradients into JEPA's d_dh_online (and update dechunk_proj.dw!)
+            // Update dechunk_proj.dw & skip_proj.dw (and accumulate into JEPA ONLY if eff_dec_gw > 0!)
             hnet_dec.accumulateIntoJepa(
-                cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs,
+                cublas, compute_stream, d_h_online, d_h_byte, d_chunk_ends, d_valid, d_probs,
                 d_dh_online, null, eff_dec_gw,
             );
             model.backwardBackboneOnline(cublas, compute_stream, d_valid, d_dh_online, d_inv_rms_on, B, K_cap);
             model.chunk_proj.bwd(cublas, compute_stream, d_packed, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
             cuda.jepa_hnet_pack_bwd(compute_stream, d_dpacked, d_chunk_ends, d_valid, d_dh_byte, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
             if (eff_dec_gw > 0.0) {
-                // Accumulate shifted skip-connection byte gradients directly into 2L Byte Front-End!
-                cuda.jepa_hnet_dechunk_causal_bwd(
-                    compute_stream, hnet_dec.d_dh, d_chunk_ends, d_valid, d_probs, hnet_dec.d_dz_chunks, d_dh_byte,
-                    @intCast(B), @intCast(L), @intCast(K_cap), hnet_dec_mod.HNetRevDecoder.D_BYTE, eff_dec_gw,
+                hnet_dec.accumulateIntoJepa(
+                    cublas, compute_stream, d_h_online, d_h_byte, d_chunk_ends, d_valid, d_probs,
+                    null, d_dh_byte, eff_dec_gw,
                 );
             }
 
@@ -516,8 +525,8 @@ pub fn main() !void {
         const lr_adamw = cfg.scheduledLr(step, cfg.adamw_lr, total_steps) * lr_mult;
         const mom = cfg_mod.ModelConfig.muonMomentum(step);
         const jepa_ok = model.clipAndStepAll(cublas, compute_stream, d_grad_norm_sq, d_nonfinite, d_scratch, lr_muon, lr_adamw, mom, step1, cfg.ema_decay);
-        const dec_lr_m = @max(lr_muon, 0.004);
-        const dec_lr_a = @max(lr_adamw, 4e-4);
+        const dec_lr_m = hnet_dec_mod.HNetRevDecoder.scheduledDecLr(dec_age, 0.005);
+        const dec_lr_a = hnet_dec_mod.HNetRevDecoder.scheduledDecLr(dec_age, 4e-4);
         const dec_ok = hnet_dec.clipAndStepAll(cublas, compute_stream, d_scratch, dec_lr_m, dec_lr_a, mom, cfg.weight_decay, dec_age + 1);
 
         var force_save = false;
@@ -595,7 +604,14 @@ pub fn main() !void {
             cuda.jepa_hnet_route_and_pack(compute_stream, vt_hb, d_t_rq, d_t_rk, d_t_probs, d_t_bmask, d_t_packed, d_t_conf, d_t_ends, d_t_valid, d_t_counts, @intCast(B_tgt), @intCast(blk_len), @intCast(D_b), @intCast(K_tgt));
             model.ema_chunk_proj.fwd(cublas, compute_stream, d_t_packed, model.tgt_ping[0], model.wk.x_bf16, B_tgt * K_tgt, cfg.use_bf16);
             model.forwardBackboneEma(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
+            // Shift previous EMA targets in FIFO ring buffer (slots 0..2 -> 1..3) so slot 0 holds current microbatch!
+            var qs: usize = Q_SLOTS - 1;
+            while (qs > 0) : (qs -= 1) {
+                cuda.memcpyD2D(d_y_pool + qs * B_tgt * D, d_y_pool + (qs - 1) * B_tgt * D, B_tgt * D * @sizeOf(f32), compute_stream);
+            }
             cuda.jepa_causal_block_pool(compute_stream, d_h_tgt_out, d_t_ends, d_t_valid, d_y_future, @intCast(B_tgt), @intCast(K_tgt), @intCast(D), 1, @intCast(blk_len));
+            const cur_pool_n = q_filled_slots * B_tgt;
+            if (q_filled_slots < Q_SLOTS) q_filled_slots += 1;
 
             const vo_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[0], B, L, false);
             model.router_q.fwd(cublas, compute_stream, vo_hb, d_rq, model.byte_sc.x_bf16, B * L, cfg.use_bf16);
@@ -716,7 +732,7 @@ pub fn main() !void {
                 } else |_| {}
             }
             try ckpt_mod.saveAtomicAndBackup(
-                allocator, cli.ckpt_dir, "hnet_dec", 3, dec_age + 1, hnet_dec_mod.HNetRevDecoder.D_BYTE, hnet_dec_mod.HNetRevDecoder.NUM_LAYERS, last_val_acc,
+                allocator, cli.ckpt_dir, "hnet_dec_v53", 3, dec_age + 1, hnet_dec_mod.HNetRevDecoder.D_DEC, hnet_dec_mod.HNetRevDecoder.NUM_LAYERS, last_val_acc,
                 rng_s, dw_ptr, hnet_dec.weightFloats(), do_ptr, hnet_dec.optFloats(),
                 compute_stream, cli.enable_gdrive, false,
             );
