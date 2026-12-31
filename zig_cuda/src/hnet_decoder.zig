@@ -382,7 +382,6 @@ pub const HNetRevDecoder = struct {
         }
         // dist_conf = 1 - H(p)/ln(256) in [0, 1]; high when distribution is sharp, low at word/thought boundaries!
         const conf = @max(0.0, @min(1.0, 1.0 - ent / @log(@as(f32, 256.0))));
-        _ = h_conf;
         if (temp <= 0.05) {
             var best_i: usize = 32;
             var best_v: f32 = -1e30;
