@@ -340,13 +340,13 @@ pub fn main() !void {
         var ncm_acc_sum: f32 = 0.0;
         var ncm_cnt: usize = 0;
 
-        // Freeze RVQ-VAE once codebook has locked lossless (<0.15 bpb after 120 NCM steps) -> stationary codes & zero blowup!
+        // Freeze RVQ-VAE once equal-weight S0/S1/S2/S3 codebook has converged (300 steps) -> strong coarse scales & zero drift!
         const ncm_age = ncm_start_step + (step - start_step);
-        const rvq_frozen = (ncm_age >= 120);
-        const eff_ncm_gw: f32 = if (ncm_age < 150)
+        const rvq_frozen = (ncm_age >= 300);
+        const eff_ncm_gw: f32 = if (ncm_age < 300)
             0.0
-        else if (ncm_age < 350)
-            cfg.ncm_grad_weight * (@as(f32, @floatFromInt(ncm_age - 150)) / 200.0)
+        else if (ncm_age < 500)
+            cfg.ncm_grad_weight * (@as(f32, @floatFromInt(ncm_age - 300)) / 200.0)
         else
             cfg.ncm_grad_weight;
 

@@ -317,10 +317,10 @@ def main() -> None:
                     cur = float(cfg.get("vicreg_cov_weight", "0.015"))
                     if cur < 0.05:
                         updates["vicreg_cov_weight"] = f"{min(0.05, cur * 1.5):.5f}"
-                if vars_ and (sum(vars_) / len(vars_)) < 0.25:
-                    cur = float(cfg.get("vicreg_var_weight", "0.10"))
-                    if cur < 0.30:
-                        updates["vicreg_var_weight"] = f"{min(0.30, cur * 1.5):.4f}"
+                if vars_ and (sum(vars_) / len(vars_)) > 0.35:
+                    cur = float(cfg.get("vicreg_var_weight", "2.00"))
+                    if cur < 4.0:
+                        updates["vicreg_var_weight"] = f"{min(4.0, cur * 1.5):.4f}"
                 if comps and ((sum(comps) / len(comps)) > 8.5 or (sum(comps) / len(comps)) < 4.5):
                     cur = float(cfg.get("ratio_loss_weight", "0.30"))
                     if cur < 1.0:

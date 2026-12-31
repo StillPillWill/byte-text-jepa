@@ -206,14 +206,20 @@ __global__ void k_causal_block_pool_f4(
     int klo = s_klo, khi = s_khi, last_v = s_last;
 
     if (klo >= 0) {
-        float inv_cnt = 1.0f / (float)(khi - klo);
+        // 50% causal boundary chunk (khi-1) + 50% block mean -> preserves exact sentence boundary for in-doc prediction!
+        float half_inv = 0.5f / (float)(khi - klo);
+        int k_last = khi - 1;
         for (int d4 = threadIdx.x; d4 < D4; d4 += blockDim.x) {
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (int k = klo; k < khi; ++k) {
                 float4 v = hb4[(size_t)k * D4 + d4];
                 acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
             }
-            acc.x *= inv_cnt; acc.y *= inv_cnt; acc.z *= inv_cnt; acc.w *= inv_cnt;
+            float4 vl = hb4[(size_t)k_last * D4 + d4];
+            acc.x = acc.x * half_inv + 0.5f * vl.x;
+            acc.y = acc.y * half_inv + 0.5f * vl.y;
+            acc.z = acc.z * half_inv + 0.5f * vl.z;
+            acc.w = acc.w * half_inv + 0.5f * vl.w;
             out4[d4] = acc;
         }
     } else {
@@ -385,10 +391,13 @@ __global__ void k_causal_block_pool_bwd(
     int klo = s_klo, khi = s_khi, last_v = s_last;
 
     if (klo >= 0) {
-        float inv_cnt = 1.0f / (float)(khi - klo);
+        float half_inv = 0.5f / (float)(khi - klo);
+        int k_last = khi - 1;
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float gv = g_in[d] * inv_cnt;
+            float gi = g_in[d];
+            float gv = gi * half_inv;
             for (int k = klo; k < khi; ++k) atomicAdd(&g_out[(size_t)k * D + d], gv);
+            atomicAdd(&g_out[(size_t)k_last * D + d], 0.5f * gi);
         }
     } else {
         for (int d = threadIdx.x; d < D; d += blockDim.x) {

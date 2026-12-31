@@ -754,6 +754,12 @@ pub const JepaFullModel = struct {
         const m_horizon_emb = hemb_a.alloc(f32, hemb_n);
         const v_horizon_emb = hemb_a.alloc(f32, hemb_n);
         cuda.memsetZero(hemb_a.base, hemb_a.offset, stream);
+        // Distinct deterministic non-zero horizon embeddings (std=0.35) so 1n/2n/4n/8n immediately separate!
+        const h_hemb = try allocator.alloc(f32, hemb_n);
+        defer allocator.free(h_hemb);
+        var h_prng = std.Random.Xoshiro256.init(9091);
+        fillGaussianLike(h_hemb, 0.35, h_prng.random());
+        cuda.memcpyH2D(horizon_emb, h_hemb.ptr, hemb_n * @sizeOf(f32), stream);
 
         const byte_inputs = try allocator.alloc([*]f32, cfg.byte_layers + 1);
         for (0..cfg.byte_layers + 1) |bl| byte_inputs[bl] = act_a.alloc(f32, max_byte_rows * cfg.d_byte);
@@ -1031,8 +1037,8 @@ pub const JepaFullModel = struct {
         self.horizon_up.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
         self.horizon_down.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
 
-        // Update learned 4-horizon embeddings with AdamW
-        cuda.jepa_adamw_step(s, self.horizon_emb, self.d_horizon_emb, self.m_horizon_emb, self.v_horizon_emb, @intCast(4 * self.cfg.d_model), lr_adamw * 5.0, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
+        // Update learned 4-horizon embeddings with AdamW (10x LR so 1n/2n/4n/8n specialize rapidly!)
+        cuda.jepa_adamw_step(s, self.horizon_emb, self.d_horizon_emb, self.m_horizon_emb, self.v_horizon_emb, @intCast(4 * self.cfg.d_model), lr_adamw * 10.0, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
 
         if (self.cfg.use_bf16) self.syncAllBf16(s);
         self.updateEma(s, ema_decay);

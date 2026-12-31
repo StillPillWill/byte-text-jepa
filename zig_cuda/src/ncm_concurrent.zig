@@ -657,9 +657,9 @@ pub const NcmConcurrent = struct {
             }
         }
 
-        // --- 3. RVQ-VAE Decoder & Backward (ONLY while RVQ is unfrozen; once frozen, stationary lossless codes!) ---
+        // --- 3. RVQ-VAE Decoder & Backward (ONLY while RVQ is unfrozen; equal scale weights so S0/S1/S2 carry strong coarse structure!) ---
         if (!rvq_frozen) {
-            const scale_w = [4]f32{ 0.15, 0.25, 0.35, 1.0 };
+            const scale_w = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
             cuda.memsetZero(self.d_dz_hat, rows_b * D_VAE * @sizeOf(f32), s);
             for (0..4) |si| {
                 self.decodeBytesFwd(cublas, s, self.d_z_hat_scales[si], B);
@@ -834,8 +834,8 @@ pub const NcmConcurrent = struct {
         cuda.jepa_grad_clip_scale(s, g_ptr, self.d_norm_sq, gf, 1.0);
 
         if (!rvq_frozen) {
-            const rvq_lr_a = lr_adamw * 4.0;
-            const rvq_lr_m = lr_muon * 1.5;
+            const rvq_lr_a = lr_adamw * 1.5;
+            const rvq_lr_m = lr_muon * 0.75;
             cuda.jepa_adamw_step(s, self.rvq_emb, self.drvq_emb, self.m_remb, self.v_remb, 256 * D_VAE, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
             cuda.jepa_adamw_step(s, self.rvq_conv_w, self.drvq_conv_w, self.m_rcw, self.v_rcw, D_VAE * 4, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
             cuda.jepa_adamw_step(s, self.rvq_conv_b, self.drvq_conv_b, self.m_rcb, self.v_rcb, D_VAE, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
