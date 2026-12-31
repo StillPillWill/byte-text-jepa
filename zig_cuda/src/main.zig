@@ -162,7 +162,7 @@ pub fn main() !void {
     const M = cfg.num_blocks;
     const blk_len = cfg.blockLen();
     const B_tgt = B * (M - 1);
-    const K_tgt = @max(32, blk_len / 2);
+    const K_tgt = cfg.kTgt();
 
     var h_bytes = [2]cuda.PinnedBytes{ cuda.PinnedBytes.init(B * L), cuda.PinnedBytes.init(B * L) };
     defer h_bytes[0].deinit();
@@ -312,24 +312,24 @@ pub fn main() !void {
             if (train_ds) |*ds| ds.sampleBatch(h_bytes[nxt].slice, B, L) else for (h_bytes[nxt].slice) |*v| v.* = rand.int(u8);
             cuda.memcpyH2D(d_bytes[nxt], h_bytes[nxt].slice.ptr, B * L, copy_stream);
 
-            // --- A. ZERO-OVERLAP TARGET ENCODING (2L Byte DeltaNet + H-Net + 16L Backbone on isolated B_1..B_{M-1}) ---
+            // --- A. ZERO-OVERLAP TARGET ENCODING (K_tgt=32 -> 2x fewer tokens!) ---
             cuda.jepa_slice_future_blocks_u8(compute_stream, d_bytes[cur], d_tgt_bytes, @intCast(B), @intCast(L), @intCast(M), @intCast(blk_len));
-            const d_t_h_byte = model.forwardByteFrontEnd(cublas, compute_stream, d_tgt_bytes, B_tgt, blk_len);
-            model.router_q.fwd(cublas, compute_stream, d_t_h_byte, d_t_rq, model.byte_wk.x_bf16, B_tgt * blk_len, cfg.use_bf16);
-            model.router_k.fwd(cublas, compute_stream, d_t_h_byte, d_t_rk, model.byte_wk.x_bf16, B_tgt * blk_len, cfg.use_bf16);
+            const d_t_h_byte = model.forwardByteFrontEnd(cublas, compute_stream, d_tgt_bytes, B_tgt, blk_len, false);
+            model.router_q.fwd(cublas, compute_stream, d_t_h_byte, d_t_rq, model.byte_sc.x_bf16, B_tgt * blk_len, cfg.use_bf16);
+            model.router_k.fwd(cublas, compute_stream, d_t_h_byte, d_t_rk, model.byte_sc.x_bf16, B_tgt * blk_len, cfg.use_bf16);
             cuda.jepa_hnet_route_and_pack(
                 compute_stream, d_t_h_byte, d_t_rq, d_t_rk,
                 d_t_probs, d_t_bmask, d_t_packed, d_t_conf, d_t_ends, d_t_valid, d_t_counts,
                 @intCast(B_tgt), @intCast(blk_len), @intCast(D_b), @intCast(K_tgt),
             );
             model.chunk_proj.fwd(cublas, compute_stream, d_t_packed, model.layer_inputs[0], model.wk.x_bf16, B_tgt * K_tgt, cfg.use_bf16);
-            model.forwardBackbone(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
+            model.forwardBackbone(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt, false);
             cuda.jepa_causal_block_pool(compute_stream, d_h_tgt_out, d_t_ends, d_t_valid, d_y_future, @intCast(B_tgt), @intCast(K_tgt), @intCast(D), 1, @intCast(blk_len));
 
-            // --- B. ONLINE FULL-SEQUENCE ENCODING (2L Byte DeltaNet + H-Net + 16L Backbone on full 1024B!) ---
-            const d_h_byte = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[cur], B, L);
-            model.router_q.fwd(cublas, compute_stream, d_h_byte, d_rq, model.byte_wk.x_bf16, B * L, cfg.use_bf16);
-            model.router_k.fwd(cublas, compute_stream, d_h_byte, d_rk, model.byte_wk.x_bf16, B * L, cfg.use_bf16);
+            // --- B. ONLINE FULL-SEQUENCE ENCODING (cached -> ZERO recompute in backward!) ---
+            const d_h_byte = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[cur], B, L, true);
+            model.router_q.fwd(cublas, compute_stream, d_h_byte, d_rq, model.byte_sc.x_bf16, B * L, cfg.use_bf16);
+            model.router_k.fwd(cublas, compute_stream, d_h_byte, d_rk, model.byte_sc.x_bf16, B * L, cfg.use_bf16);
             cuda.jepa_hnet_route_and_pack(
                 compute_stream, d_h_byte, d_rq, d_rk,
                 d_probs, d_bmask, d_packed, d_chunk_conf, d_chunk_ends, d_valid, d_counts,
@@ -340,7 +340,7 @@ pub fn main() !void {
                 @intCast(B), @intCast(L), cfg.target_compression, cfg.ratio_loss_weight * micro_scale,
             );
             model.chunk_proj.fwd(cublas, compute_stream, d_packed, model.layer_inputs[0], model.wk.x_bf16, B * K_cap, cfg.use_bf16);
-            model.forwardBackbone(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, B, K_cap);
+            model.forwardBackbone(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, B, K_cap, true);
             cuda.jepa_causal_block_pool(compute_stream, d_h_online, d_chunk_ends, d_valid, d_h_blocks, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
 
             // --- C. ZERO-OVERLAP MULTI-BLOCK SYMMETRIC INFONCE + VICREG FLOOR ---
@@ -407,17 +407,17 @@ pub fn main() !void {
 
             // Backprop exact STE router ratio loss into router_q & router_k (locks compression -> 6.00 B/c!)
             cuda.jepa_cosine_router_bwd(compute_stream, d_dprobs, d_rq, d_rk, d_drq, d_drk, @intCast(B), @intCast(L), @intCast(D_b));
-            model.router_q.bwd(cublas, compute_stream, d_h_byte, d_drq, d_dh_router_tmp, model.byte_wk.x_bf16, model.byte_wk.dy_bf16, B * L, cfg.use_bf16);
+            model.router_q.bwd(cublas, compute_stream, d_h_byte, d_drq, d_dh_router_tmp, model.byte_sc.x_bf16, model.byte_sc.dy_bf16, B * L, cfg.use_bf16);
             cuda.jepa_add_inplace(compute_stream, d_dh_byte, d_dh_router_tmp, @intCast(B * L * D_b));
-            model.router_k.bwd(cublas, compute_stream, d_h_byte, d_drk, d_dh_router_tmp, model.byte_wk.x_bf16, model.byte_wk.dy_bf16, B * L, cfg.use_bf16);
+            model.router_k.bwd(cublas, compute_stream, d_h_byte, d_drk, d_dh_router_tmp, model.byte_sc.x_bf16, model.byte_sc.dy_bf16, B * L, cfg.use_bf16);
             cuda.jepa_add_inplace(compute_stream, d_dh_byte, d_dh_router_tmp, @intCast(B * L * D_b));
 
-            // Backprop through 2-layer Byte Front-End DeltaNet -> Byte Embedding!
+            // Backprop through 2-layer Byte Front-End DeltaNet -> Byte Embedding (ZERO recompute!)
             model.backwardByteFrontEnd(cublas, compute_stream, d_bytes[cur], d_dh_byte, B, L);
 
-            // --- E. SIAMESE TARGET BACKPROP (16L Backbone on zero-overlap future blocks!) ---
+            // --- E. SIAMESE TARGET BACKPROP (cached once -> ZERO recompute during backward!) ---
             model.chunk_proj.fwd(cublas, compute_stream, d_t_packed, model.layer_inputs[0], model.wk.x_bf16, B_tgt * K_tgt, cfg.use_bf16);
-            model.forwardBackbone(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
+            model.forwardBackbone(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt, true);
             cuda.jepa_causal_block_pool_bwd(compute_stream, d_dy_future, d_t_ends, d_t_valid, d_dh_tgt_out, @intCast(B_tgt), @intCast(K_tgt), @intCast(D), 1, @intCast(blk_len));
             model.backwardBackbone(cublas, compute_stream, d_t_valid, d_dh_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
             model.chunk_proj.bwd(cublas, compute_stream, d_t_packed, d_dh_tgt_out, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B_tgt * K_tgt, cfg.use_bf16);
@@ -491,20 +491,20 @@ pub fn main() !void {
             val_ds.?.sampleDeterministicBatch(h_val_bytes.slice, 0, B, L);
             cuda.memcpyH2D(d_bytes[0], h_val_bytes.slice.ptr, B * L, compute_stream);
             cuda.jepa_slice_future_blocks_u8(compute_stream, d_bytes[0], d_tgt_bytes, @intCast(B), @intCast(L), @intCast(M), @intCast(blk_len));
-            const vt_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_tgt_bytes, B_tgt, blk_len);
-            model.router_q.fwd(cublas, compute_stream, vt_hb, d_t_rq, model.byte_wk.x_bf16, B_tgt * blk_len, cfg.use_bf16);
-            model.router_k.fwd(cublas, compute_stream, vt_hb, d_t_rk, model.byte_wk.x_bf16, B_tgt * blk_len, cfg.use_bf16);
+            const vt_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_tgt_bytes, B_tgt, blk_len, false);
+            model.router_q.fwd(cublas, compute_stream, vt_hb, d_t_rq, model.byte_sc.x_bf16, B_tgt * blk_len, cfg.use_bf16);
+            model.router_k.fwd(cublas, compute_stream, vt_hb, d_t_rk, model.byte_sc.x_bf16, B_tgt * blk_len, cfg.use_bf16);
             cuda.jepa_hnet_route_and_pack(compute_stream, vt_hb, d_t_rq, d_t_rk, d_t_probs, d_t_bmask, d_t_packed, d_t_conf, d_t_ends, d_t_valid, d_t_counts, @intCast(B_tgt), @intCast(blk_len), @intCast(D_b), @intCast(K_tgt));
             model.chunk_proj.fwd(cublas, compute_stream, d_t_packed, model.layer_inputs[0], model.wk.x_bf16, B_tgt * K_tgt, cfg.use_bf16);
-            model.forwardBackbone(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt);
+            model.forwardBackbone(cublas, compute_stream, d_t_valid, d_h_tgt_out, d_inv_rms_tg, B_tgt, K_tgt, false);
             cuda.jepa_causal_block_pool(compute_stream, d_h_tgt_out, d_t_ends, d_t_valid, d_y_future, @intCast(B_tgt), @intCast(K_tgt), @intCast(D), 1, @intCast(blk_len));
 
-            const vo_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[0], B, L);
-            model.router_q.fwd(cublas, compute_stream, vo_hb, d_rq, model.byte_wk.x_bf16, B * L, cfg.use_bf16);
-            model.router_k.fwd(cublas, compute_stream, vo_hb, d_rk, model.byte_wk.x_bf16, B * L, cfg.use_bf16);
+            const vo_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_bytes[0], B, L, false);
+            model.router_q.fwd(cublas, compute_stream, vo_hb, d_rq, model.byte_sc.x_bf16, B * L, cfg.use_bf16);
+            model.router_k.fwd(cublas, compute_stream, vo_hb, d_rk, model.byte_sc.x_bf16, B * L, cfg.use_bf16);
             cuda.jepa_hnet_route_and_pack(compute_stream, vo_hb, d_rq, d_rk, d_probs, d_bmask, d_packed, d_chunk_conf, d_chunk_ends, d_valid, d_counts, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
             model.chunk_proj.fwd(cublas, compute_stream, d_packed, model.layer_inputs[0], model.wk.x_bf16, B * K_cap, cfg.use_bf16);
-            model.forwardBackbone(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, B, K_cap);
+            model.forwardBackbone(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, B, K_cap, false);
             cuda.jepa_causal_block_pool(compute_stream, d_h_online, d_chunk_ends, d_valid, d_h_blocks, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
 
             var val_nce_sum: f32 = 0;

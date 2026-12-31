@@ -19,7 +19,8 @@
 
 static constexpr int HD = 32;
 static constexpr int WARPS_PER_BLK = 4;
-static constexpr int CKPT_STRIDE = 8;
+static constexpr int BWD_WARPS = 2;
+static constexpr int CKPT_STRIDE = 4;
 
 __global__ void k_deltanet_sram_fwd_4w(
     const float* __restrict__ q,
@@ -200,7 +201,7 @@ __global__ void k_deltanet_fused_layer_fwd(
     }
 }
 
-__global__ void k_deltanet_sram_bwd(
+__global__ void k_deltanet_sram_bwd_2w(
     const float* __restrict__ dout,
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -216,20 +217,22 @@ __global__ void k_deltanet_sram_bwd(
     float* __restrict__ dbeta,
     int B, int H, int L
 ) {
-    int bh = blockIdx.x;
+    int wid = threadIdx.x >> 5;   // 0..1
+    int j = threadIdx.x & 31;     // 0..31
+    int bh = blockIdx.x * BWD_WARPS + wid;
     if (bh >= B * H) return;
     int b = bh / H;
-    int j = threadIdx.x; // 0..31
 
     float dS_col[HD];
     #pragma unroll
     for (int i = 0; i < HD; ++i) dS_col[i] = 0.0f;
 
-    __shared__ float s_Sdec[CKPT_STRIDE][HD][HD];
-    __shared__ float s_u[CKPT_STRIDE][HD];
-    __shared__ float s_vold[CKPT_STRIDE][HD];
-    __shared__ float s_dq[HD];
-    __shared__ float s_dk[HD];
+    // 2 warps x 4 steps x 32x32 = 32 KB SRAM -> 6 warps/SM (2x occupancy on RTX 3090!)
+    __shared__ float s_Sdec[BWD_WARPS][CKPT_STRIDE][HD][HD];
+    __shared__ float s_u[BWD_WARPS][CKPT_STRIDE][HD];
+    __shared__ float s_vold[BWD_WARPS][CKPT_STRIDE][HD];
+    __shared__ float s_dq[BWD_WARPS][HD];
+    __shared__ float s_dk[BWD_WARPS][HD];
 
     size_t bh_base = (size_t)bh * L;
     int num_ckpts = (L + CKPT_STRIDE - 1) / CKPT_STRIDE;
@@ -243,13 +246,12 @@ __global__ void k_deltanet_sram_bwd(
         #pragma unroll
         for (int i = 0; i < HD; ++i) S_col[i] = src[i * HD + j];
 
-        // Forward recompute 8 steps into SRAM using warp-shuffle broadcasts
         for (int t = t_start; t < t_end; ++t) {
             int local = t - t_start;
             uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
             if (!is_valid) {
-                s_u[local][j] = 0.0f;
-                s_vold[local][j] = 0.0f;
+                s_u[wid][local][j] = 0.0f;
+                s_vold[wid][local][j] = 0.0f;
                 continue;
             }
             size_t vec_off = (bh_base + t) * HD;
@@ -263,12 +265,12 @@ __global__ void k_deltanet_sram_bwd(
             for (int i = 0; i < HD; ++i) {
                 float ki = __shfl_sync(0xffffffffu, kj, i);
                 S_col[i] *= alpha;
-                s_Sdec[local][i][j] = S_col[i];
+                s_Sdec[wid][local][i][j] = S_col[i];
                 v_old += S_col[i] * ki;
             }
             float u_eff = bt * (vj - v_old);
-            s_vold[local][j] = v_old;
-            s_u[local][j] = u_eff;
+            s_vold[wid][local][j] = v_old;
+            s_u[wid][local][j] = u_eff;
             #pragma unroll
             for (int i = 0; i < HD; ++i) {
                 float ki = __shfl_sync(0xffffffffu, kj, i);
@@ -276,7 +278,6 @@ __global__ void k_deltanet_sram_bwd(
             }
         }
 
-        // Exact reverse pass over the 8 steps (zero inv_alpha division!)
         for (int t = t_end - 1; t >= t_start; --t) {
             int local = t - t_start;
             uint8_t is_valid = (valid_mask == nullptr) ? 1 : valid_mask[(size_t)b * L + t];
@@ -299,21 +300,21 @@ __global__ void k_deltanet_sram_bwd(
             float vj = v[vec_off + j];
             float alpha = expf(g[bh_base + t]);
             float bt = beta[bh_base + t];
-            float u_eff = s_u[local][j];
-            float v_old = s_vold[local][j];
+            float u_eff = s_u[wid][local][j];
+            float v_old = s_vold[wid][local][j];
 
             #pragma unroll
             for (int i = 0; i < HD; ++i) {
                 float qi = __shfl_sync(0xffffffffu, qj, i);
                 float ki = __shfl_sync(0xffffffffu, kj, i);
-                float s_t_ij = s_Sdec[local][i][j] + ki * u_eff;
+                float s_t_ij = s_Sdec[wid][local][i][j] + ki * u_eff;
                 dS_col[i] += qi * doj;
                 float val = s_t_ij * doj;
                 for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
-                if (j == 0) s_dq[i] = val;
+                if (j == 0) s_dq[wid][i] = val;
             }
             __syncwarp();
-            dq[vec_off + j] = s_dq[j]; // single coalesced 128-byte warp store
+            dq[vec_off + j] = s_dq[wid][j];
 
             float du_eff = 0.0f;
             #pragma unroll
@@ -325,12 +326,12 @@ __global__ void k_deltanet_sram_bwd(
 
             #pragma unroll
             for (int i = 0; i < HD; ++i) {
-                float val = dS_col[i] * u_eff + s_Sdec[local][i][j] * dv_old;
+                float val = dS_col[i] * u_eff + s_Sdec[wid][local][i][j] * dv_old;
                 for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
-                if (j == 0) s_dk[i] = val;
+                if (j == 0) s_dk[wid][i] = val;
             }
             __syncwarp();
-            dk[vec_off + j] = s_dk[j]; // single coalesced 128-byte warp store
+            dk[vec_off + j] = s_dk[wid][j];
 
             dv[vec_off + j] = bt * du_eff;
 
@@ -343,7 +344,7 @@ __global__ void k_deltanet_sram_bwd(
             for (int i = 0; i < HD; ++i) {
                 float ki = __shfl_sync(0xffffffffu, kj, i);
                 dS_col[i] += ki * dv_old;
-                dg_part += dS_col[i] * s_Sdec[local][i][j];
+                dg_part += dS_col[i] * s_Sdec[wid][local][i][j];
                 dS_col[i] *= alpha;
             }
             for (int off = 16; off > 0; off >>= 1) dg_part += __shfl_down_sync(0xffffffffu, dg_part, off);
@@ -391,7 +392,9 @@ void jepa_deltanet_sram_bwd(
     float* dq, float* dk, float* dv, float* dg, float* dbeta,
     int B, int H, int L
 ) {
-    k_deltanet_sram_bwd<<<B * H, HD, 0, (cudaStream_t)stream>>>(
+    int total_bh = B * H;
+    int blocks = (total_bh + BWD_WARPS - 1) / BWD_WARPS;
+    k_deltanet_sram_bwd_2w<<<blocks, BWD_WARPS * HD, 0, (cudaStream_t)stream>>>(
         dout, q, k, v, g, beta, valid_mask, state_ckpts, dq, dk, dv, dg, dbeta, B, H, L
     );
 }

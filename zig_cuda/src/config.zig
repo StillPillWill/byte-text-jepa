@@ -83,8 +83,14 @@ pub const ModelConfig = struct {
     }
 
     pub fn kCap(self: ModelConfig) usize {
-        // Upper bound on chunks per sequence (~6 B/c -> ~170 chunks for 1024B; 256 gives 50% headroom)
+        // ~6 B/c -> ~171 chunks for 1024B; 208 gives +22% headroom while trimming 19% dead padding!
+        if (self.seq_len == 1024) return 208;
         return @max(64, self.seq_len / 4);
+    }
+
+    pub fn kTgt(self: ModelConfig) usize {
+        // Each 128B future block at ~6 B/c is ~21 chunks; 32 gives +50% headroom (cuts target FLOPs 2x!)
+        return @max(24, self.blockLen() / 4);
     }
 
     pub fn ncmTotalScaleTokens(self: ModelConfig) usize {
