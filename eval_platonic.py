@@ -91,6 +91,30 @@ def collect_eval_snippets(dataset: str, seq_len: int, num_samples: int, seed: in
 
 
 @torch.no_grad()
+def extract_baseline_lm_features_and_bpb(
+    model,
+    byte_batch: torch.Tensor,
+    device: torch.device,
+    batch_size: int = 16,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Extract mean-pooled hidden states (N, D) and exact next-byte bpb for BaselineByteLM."""
+    model.eval()
+    N = byte_batch.shape[0]
+    pooled_list = []
+    ce_sum = 0.0
+    n_toks = 0
+    for i in range(0, N, batch_size):
+        b_ids = byte_batch[i : i + batch_size].to(device)
+        logits, h = model(b_ids[:, :-1])
+        pooled_list.append(h.float().mean(dim=1).cpu())
+        ce_sum += float(
+            F.cross_entropy(logits.reshape(-1, 256), b_ids[:, 1:].reshape(-1), reduction="sum").item()
+        )
+        n_toks += int(b_ids[:, 1:].numel())
+    return torch.cat(pooled_list, dim=0), {"lm_bpb": (ce_sum / max(1, n_toks)) / math.log(2.0)}
+
+
+@torch.no_grad()
 def extract_jepa_features_and_bpb(
     model: ByteTextJEPA,
     byte_batch: torch.Tensor,
@@ -299,25 +323,35 @@ def main() -> None:
         except Exception as e:
             print(f"[WARN] Could not load reference model '{ref_name}': {e}")
 
-    # Evaluate random-init baseline + every checkpoint
-    eval_entries: List[Tuple[str, ByteTextJEPA]] = []
-    if ckpt_paths:
-        first_ckpt = torch.load(ckpt_paths[0], map_location="cpu")
-        base_cfg = ModelConfig(**first_ckpt["model_config"])
-    else:
-        base_cfg = ModelConfig()
+    # Evaluate random-init baseline + every checkpoint (auto-detects JEPA vs BaselineByteLM)
+    eval_entries = []
+    base_cfg = ModelConfig()
+    for path in ckpt_paths:
+        first_ckpt = torch.load(path, map_location="cpu")
+        if first_ckpt.get("arch") != "baseline_lm":
+            base_cfg = ModelConfig(**first_ckpt["model_config"])
+            break
 
     torch.manual_seed(0)
     rand_model = ByteTextJEPA(base_cfg, include_ncm=True).to(device)
-    eval_entries.append(("random_init", rand_model))
+    eval_entries.append(("random_init", "jepa", rand_model))
 
     for path in ckpt_paths:
         ckpt = torch.load(path, map_location="cpu")
         cfg = ModelConfig(**ckpt["model_config"])
-        m = ByteTextJEPA(cfg, include_ncm=("ncm_decoder.byte_head.weight" in ckpt["model_state_dict"]))
-        m.load_state_dict(ckpt["model_state_dict"])
-        label = f"step_{ckpt.get('step', Path(path).stem)}"
-        eval_entries.append((label, m.to(device)))
+        if ckpt.get("arch") == "baseline_lm":
+            from train_baseline_lm import BaselineByteLM
+
+            m = BaselineByteLM(cfg)
+            m.load_state_dict(ckpt["model_state_dict"])
+            label = f"lm_s{ckpt.get('step', Path(path).stem)}"
+            eval_entries.append((label, "baseline_lm", m.to(device)))
+        else:
+            has_ncm = "ncm_decoder.byte_head.weight" in ckpt["model_state_dict"]
+            m = ByteTextJEPA(cfg, include_ncm=has_ncm)
+            m.load_state_dict(ckpt["model_state_dict"], strict=False)
+            label = f"jepa_s{ckpt.get('step', Path(path).stem)}"
+            eval_entries.append((label, "jepa", m.to(device)))
 
     wandb_run = None
     if args.wandb_project:
@@ -329,8 +363,11 @@ def main() -> None:
     print(f"{'Checkpoint':<14} | {'Ref Model':<36} | {'Layer':<8} | {'CKA':>6} | {'mKNN@10':>7} | {'RidgeR2':>7}")
     print("=" * 96)
 
-    for label, model in eval_entries:
-        jepa_feats, bpb_metrics = extract_jepa_features_and_bpb(model, byte_batch, device)
+    for label, kind, model in eval_entries:
+        if kind == "baseline_lm":
+            jepa_feats, bpb_metrics = extract_baseline_lm_features_and_bpb(model, byte_batch, device)
+        else:
+            jepa_feats, bpb_metrics = extract_jepa_features_and_bpb(model, byte_batch, device)
         bpb_str = " ".join(f"{k}={v:.3f}" for k, v in bpb_metrics.items())
         if bpb_str:
             print(f"[{label}] {bpb_str}")
