@@ -274,10 +274,13 @@ class MultiscaleRVQVAE(nn.Module):
             z_hat = z_up if z_hat is None else (z_hat + z_up)
         return self.decode_from_latent(z_hat)
 
-    def forward(self, byte_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor], List[float]]:
-        indices_list, _, z_hat, commit_loss, utils = self.encode_multiscale(byte_ids)
-        byte_logits = self.decode_from_latent(z_hat)
-        return byte_logits, commit_loss, indices_list, utils
+    def forward(
+        self, byte_ids: torch.Tensor
+    ) -> Tuple[List[torch.Tensor], torch.Tensor, List[torch.Tensor], List[float]]:
+        """Decode at EVERY scale s=0..S-1 so coarse scales cannot collapse to unused codebooks."""
+        indices_list, cum_states, _, commit_loss, utils = self.encode_multiscale(byte_ids)
+        logits_per_scale = [self.decode_from_latent(z_s) for z_s in cum_states]
+        return logits_per_scale, commit_loss, indices_list, utils
 
 
 class _NextScaleBlock(nn.Module):
@@ -336,6 +339,8 @@ class NextScaleNCMGenerator(nn.Module):
 
         self.jepa_proj = nn.Linear(jepa_dim, gen_dim, bias=False)
         self.jepa_norm = RMSNorm(gen_dim)
+        self.jepa_byte_pos_emb = nn.Embedding(seq_len_bytes, gen_dim)
+        nn.init.normal_(self.jepa_byte_pos_emb.weight, mean=0.0, std=0.02)
         self.rvq_in_proj = nn.Linear(rvq_dim, gen_dim, bias=False)
 
         # Learnable scale-0 start queries + per-scale positional embeddings
@@ -387,6 +392,7 @@ class NextScaleNCMGenerator(nn.Module):
         jepa_concepts: torch.Tensor,
         jepa_valid_mask: Optional[torch.Tensor],
         rvq_cum_states: List[torch.Tensor],
+        chunk_end_indices: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         """Teacher-forced parallel next-scale forward pass across all S scales simultaneously.
 
@@ -395,12 +401,16 @@ class NextScaleNCMGenerator(nn.Module):
             jepa_valid_mask: (B, K) bool mask
             rvq_cum_states: list of S cumulative RVQ latents (each (B, L, D_rvq));
                 scale s (s >= 1) is conditioned on rvq_cum_states[s-1] pooled to length L_s.
+            chunk_end_indices: Optional (B, K) byte end-indices of variable-length H-Net chunks.
 
         Returns:
             List of S logit tensors, each (B, L_s, codebook_size) in FP32.
         """
         B, K, _ = jepa_concepts.shape
         prefix = self.jepa_norm(self.jepa_proj(jepa_concepts.detach()))  # (B, K, gen_dim)
+        if chunk_end_indices is not None:
+            pos_ids = chunk_end_indices.detach().clamp(min=0, max=self.seq_len_bytes - 1)
+            prefix = prefix + self.jepa_byte_pos_emb(pos_ids).to(prefix.dtype)
 
         scale_tokens: List[torch.Tensor] = []
         # Scale 0 input: learnable queries
@@ -442,6 +452,7 @@ class NextScaleNCMGenerator(nn.Module):
         jepa_valid_mask: Optional[torch.Tensor],
         rvq_vae: MultiscaleRVQVAE,
         temperature: float = 0.0,
+        chunk_end_indices: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """Generate an entire L-byte sequence in S parallel coarse-to-fine scale steps!
 
@@ -452,6 +463,9 @@ class NextScaleNCMGenerator(nn.Module):
         B, K, _ = jepa_concepts.shape
         device = jepa_concepts.device
         prefix = self.jepa_norm(self.jepa_proj(jepa_concepts.detach()))
+        if chunk_end_indices is not None:
+            pos_ids = chunk_end_indices.detach().clamp(min=0, max=self.seq_len_bytes - 1)
+            prefix = prefix + self.jepa_byte_pos_emb(pos_ids).to(prefix.dtype)
 
         sampled_indices: List[torch.Tensor] = []
         scale_tokens: List[torch.Tensor] = []

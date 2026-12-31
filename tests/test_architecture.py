@@ -230,14 +230,15 @@ def test_ncm_streaming_jbp_generation_runs():
     )
 
     byte_ids = torch.randint(0, 256, (B, L))
-    byte_logits, commit_loss, indices, utils = rvq(byte_ids)
-    assert byte_logits.shape == (B, L, 256)
+    logits_per_scale, commit_loss, indices, utils = rvq(byte_ids)
+    assert len(logits_per_scale) == 3 and all(l.shape == (B, L, 256) for l in logits_per_scale)
     assert [idx.shape for idx in indices] == [(B, 4), (B, 16), (B, 64)]
 
     jepa_h = torch.randn(B, 10, D_jepa, requires_grad=True)
     valid = torch.ones(B, 10, dtype=torch.bool)
+    chunk_ends = torch.linspace(5, L - 1, 10, dtype=torch.long).unsqueeze(0).expand(B, -1)
     _, cum_states, _, _, _ = rvq.encode_multiscale(byte_ids)
-    scale_logits = gen(jepa_h, valid, cum_states)
+    scale_logits = gen(jepa_h, valid, cum_states, chunk_end_indices=chunk_ends)
     assert [s.shape for s in scale_logits] == [(B, 4, 32), (B, 16, 32), (B, 64, 32)]
 
     # Verify hard stop-gradient into JEPA concepts
@@ -245,7 +246,9 @@ def test_ncm_streaming_jbp_generation_runs():
     assert jepa_h.grad is None, "Gradient leaked into JEPA concepts from NextScaleNCMGenerator!"
 
     # Verify 3-step parallel coarse-to-fine generation
-    gen_bytes, sampled = gen.generate_parallel(jepa_h.detach(), valid, rvq, temperature=0.0)
+    gen_bytes, sampled = gen.generate_parallel(
+        jepa_h.detach(), valid, rvq, temperature=0.0, chunk_end_indices=chunk_ends
+    )
     assert gen_bytes.shape == (B, L)
     assert [s.shape for s in sampled] == [(B, 4), (B, 16), (B, 64)]
 
