@@ -231,8 +231,6 @@ pub fn main() !void {
 
     const d_nce_loss = io_arena.alloc(f32, 1);
     const d_nce_acc = io_arena.alloc(f32, 1);
-    const d_nce_h1_loss = io_arena.alloc(f32, 1);
-    const d_nce_h1_acc = io_arena.alloc(f32, 1);
     const d_var_loss = io_arena.alloc(f32, 1);
     const d_cov_loss = io_arena.alloc(f32, 1);
     const d_ratio_loss = io_arena.alloc(f32, 1);
@@ -302,6 +300,9 @@ pub fn main() !void {
 
         model.zeroGrads(compute_stream);
         const micro_scale: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum));
+        var h1_loss_sum: f32 = 0.0;
+        var h1_acc_sum: f32 = 0.0;
+        var h1_count: usize = 0;
 
         for (0..cfg.grad_accum) |_| {
             const cur = buf_idx & 1;
@@ -342,12 +343,13 @@ pub fn main() !void {
             model.forwardBackbone(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, B, K_cap);
             cuda.jepa_causal_block_pool(compute_stream, d_h_online, d_chunk_ends, d_valid, d_h_blocks, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
 
-            // --- C. ZERO-OVERLAP MULTI-BLOCK SYMMETRIC INFONCE + VICREG FLOOR (ZERO inner-loop sync!) ---
+            // --- C. ZERO-OVERLAP MULTI-BLOCK SYMMETRIC INFONCE + VICREG FLOOR ---
             cuda.memsetZero(d_dh_blocks, B * M * D * @sizeOf(f32), compute_stream);
             cuda.memsetZero(d_dy_future, B_tgt * D * @sizeOf(f32), compute_stream);
 
             const n_pairs: usize = (M - 1) + (if (M >= 3) M - 2 else 0);
             const pair_scale: f32 = micro_scale / @as(f32, @floatFromInt(n_pairs));
+            const collect_metrics = ((step + 1) == 1 or (step + 1) % cfg.log_interval == 0 or (step + 1) == total_steps);
 
             for (0..M - 1) |i| {
                 const max_hop: usize = if (i + 2 < M) 2 else 1;
@@ -362,13 +364,21 @@ pub fn main() !void {
                     model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
                     cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
 
-                    const loss_dst = if (i == 0 and hop == 1) d_nce_h1_loss else d_nce_loss;
-                    const acc_dst = if (i == 0 and hop == 1) d_nce_h1_acc else d_nce_acc;
                     cuda.jepa_infonce_fwd_bwd(
                         cublas, compute_stream, d_pred_ij, d_tgt_j,
-                        d_dpred, d_dtgt, loss_dst, acc_dst, d_scratch,
+                        d_dpred, d_dtgt, d_nce_loss, d_nce_acc, d_scratch,
                         @intCast(B), @intCast(D), cfg.temp, cfg.cosine_weight,
                     );
+                    if (collect_metrics and hop == 1) {
+                        var l_tmp: f32 = 0;
+                        var a_tmp: f32 = 0;
+                        cuda.memcpyD2H(&l_tmp, d_nce_loss, @sizeOf(f32), compute_stream);
+                        cuda.memcpyD2H(&a_tmp, d_nce_acc, @sizeOf(f32), compute_stream);
+                        cuda.sync(compute_stream);
+                        h1_loss_sum += l_tmp;
+                        h1_acc_sum += a_tmp;
+                        h1_count += 1;
+                    }
 
                     // Backprop scaled by pair_scale into horizon head & block slices
                     model.horizon_down.bwdScaled(cublas, compute_stream, d_hz_act, d_dpred, d_dhz_act, model.wk.x_bf16, model.wk.dy_bf16, B, pair_scale, cfg.use_bf16);
@@ -437,15 +447,13 @@ pub fn main() !void {
         }
 
         if (step1 == 1 or step1 % cfg.log_interval == 0 or step1 == total_steps) {
-            var h_nce: f32 = 0;
-            var h_ret: f32 = 0;
+            const h_nce: f32 = if (h1_count > 0) h1_loss_sum / @as(f32, @floatFromInt(h1_count)) else 0.0;
+            const h_ret: f32 = if (h1_count > 0) h1_acc_sum / @as(f32, @floatFromInt(h1_count)) else 0.0;
             var h_var: f32 = 0;
             var h_cov: f32 = 0;
             var h_rat: f32 = 0;
             var gn2: f32 = 0;
             var nf: i32 = 0;
-            cuda.memcpyD2H(&h_nce, d_nce_h1_loss, @sizeOf(f32), compute_stream);
-            cuda.memcpyD2H(&h_ret, d_nce_h1_acc, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&h_var, d_var_loss, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&h_cov, d_cov_loss, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&h_rat, d_ratio_loss, @sizeOf(f32), compute_stream);
@@ -499,20 +507,27 @@ pub fn main() !void {
             model.forwardBackbone(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, B, K_cap);
             cuda.jepa_causal_block_pool(compute_stream, d_h_online, d_chunk_ends, d_valid, d_h_blocks, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
 
-            cuda.jepa_gather_block_slice(compute_stream, d_h_blocks, d_ctx_i, @intCast(B), @intCast(M), @intCast(D), 0);
-            cuda.jepa_gather_block_slice(compute_stream, d_y_future, d_tgt_j, @intCast(B), @intCast(M - 1), @intCast(D), 0);
-            model.horizon_gate.fwd(cublas, compute_stream, d_ctx_i, d_hz_gate, model.wk.x_bf16, B, cfg.use_bf16);
-            model.horizon_up.fwd(cublas, compute_stream, d_ctx_i, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
-            model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
-            cuda.jepa_infonce_fwd_bwd(cublas, compute_stream, d_pred_ij, d_tgt_j, d_dpred, null, d_nce_loss, d_nce_acc, d_scratch, @intCast(B), @intCast(D), cfg.temp, cfg.cosine_weight);
-
-            var val_nce: f32 = 0;
-            var val_acc: f32 = 0;
-            cuda.memcpyD2H(&val_nce, d_nce_loss, @sizeOf(f32), compute_stream);
-            cuda.memcpyD2H(&val_acc, d_nce_acc, @sizeOf(f32), compute_stream);
-            cuda.sync(compute_stream);
+            var val_nce_sum: f32 = 0;
+            var val_acc_sum: f32 = 0;
+            for (0..M - 1) |vi| {
+                cuda.jepa_gather_block_slice(compute_stream, d_h_blocks, d_ctx_i, @intCast(B), @intCast(M), @intCast(D), @intCast(vi));
+                cuda.jepa_gather_block_slice(compute_stream, d_y_future, d_tgt_j, @intCast(B), @intCast(M - 1), @intCast(D), @intCast(vi));
+                model.horizon_gate.fwd(cublas, compute_stream, d_ctx_i, d_hz_gate, model.wk.x_bf16, B, cfg.use_bf16);
+                model.horizon_up.fwd(cublas, compute_stream, d_ctx_i, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
+                cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
+                model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
+                cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
+                cuda.jepa_infonce_fwd_bwd(cublas, compute_stream, d_pred_ij, d_tgt_j, d_dpred, null, d_nce_loss, d_nce_acc, d_scratch, @intCast(B), @intCast(D), cfg.temp, cfg.cosine_weight);
+                var vn: f32 = 0;
+                var va: f32 = 0;
+                cuda.memcpyD2H(&vn, d_nce_loss, @sizeOf(f32), compute_stream);
+                cuda.memcpyD2H(&va, d_nce_acc, @sizeOf(f32), compute_stream);
+                cuda.sync(compute_stream);
+                val_nce_sum += vn;
+                val_acc_sum += va;
+            }
+            const val_nce = val_nce_sum / @as(f32, @floatFromInt(M - 1));
+            const val_acc = val_acc_sum / @as(f32, @floatFromInt(M - 1));
             last_val_acc = val_acc;
             std.debug.print("  [VAL held-out] step {d} | val_nce={d:.4} val_zo_ret_h1={d:.3}\n", .{ step1, val_nce, val_acc });
             const vline = std.fmt.bufPrint(&log_buf, "{{\"step\":{d},\"val/nce\":{d:.6},\"val/zo_ret_h1\":{d:.4}}}\n", .{ step1, val_nce, val_acc }) catch "";
