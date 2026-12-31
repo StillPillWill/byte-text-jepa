@@ -61,7 +61,7 @@ class TrainConfig:
     # Dataset
     dataset: str = "codeparrot"  # "codeparrot", "stack-smol-xs", or "stdlib"
     seq_len_bytes: int = 512
-    batch_size: int = 16
+    batch_size: int = 32
     grad_accum_steps: int = 2
 
     # Optimization

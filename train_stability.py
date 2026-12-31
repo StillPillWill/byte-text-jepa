@@ -94,8 +94,8 @@ def parse_args() -> argparse.Namespace:
         choices=["codeparrot", "stack-smol-xs", "stdlib", "stdlib-train", "stdlib-eval"],
     )
     p.add_argument("--seq-len", type=int, default=512)
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=(0 if os.name == "nt" else 2))
     # Training
     p.add_argument("--steps", type=int, default=3000)
