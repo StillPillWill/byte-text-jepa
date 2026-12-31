@@ -170,8 +170,22 @@ def main() -> None:
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = tcfg.use_amp_fp16 and device.type == "cuda"
-    print(f"Device: {device} | AMP FP16 (T4-safe): {use_amp}")
+    # Auto-select Ampere+ native bfloat16 + TF32 (e.g. RTX 3090 sm_86) vs T4 fp16 + GradScaler
+    use_bf16 = (
+        tcfg.use_amp_fp16
+        and device.type == "cuda"
+        and torch.cuda.is_bf16_supported()
+        and torch.cuda.get_device_capability(0)[0] >= 8
+    )
+    use_fp16 = tcfg.use_amp_fp16 and device.type == "cuda" and not use_bf16
+    use_amp = use_bf16 or use_fp16
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    if device.type == "cuda" and torch.cuda.get_device_capability(0)[0] >= 8:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    print(
+        f"Device: {device} | Precision: {'BF16+TF32 (Ampere+)' if use_bf16 else ('FP16+GradScaler' if use_fp16 else 'FP32')}"
+    )
     if device.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}")
 
@@ -216,8 +230,8 @@ def main() -> None:
             build_muon_adamw_optimizers(model.future_probe, muon_lr=args.muon_lr, adamw_lr=tcfg.ncm_probe_lr)
         )
 
-    scaler_core = torch.amp.GradScaler("cuda", enabled=use_amp)
-    scaler_probe = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler_core = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    scaler_probe = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
     wandb_run = None
     if tcfg.wandb_mode != "disabled":
@@ -285,7 +299,7 @@ def main() -> None:
             bytes_since_log += int(byte_ids.numel())
 
             # --- Phase 1 Pure Latent Zero-Overlap Multi-Block JEPA Core ---
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 out = model(byte_ids)
 
             loss_nce, nce_metrics = zero_overlap_multiblock_jepa_loss(
@@ -317,7 +331,7 @@ def main() -> None:
             probe_metrics: Dict[str, float] = {}
             if tcfg.enable_ncm_probe and model.ncm_decoder is not None and model.future_probe is not None:
                 # 1. Current-chunk reconstruction probe
-                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     byte_logits, jbp_logits = model.ncm_decoder(
                         out.h_online.detach(),
                         out.chunk_out.byte_to_chunk.detach(),
@@ -331,7 +345,7 @@ def main() -> None:
 
                 # 2. Unseen future-block predictive probe: pred(h^{(i)}, 1) -> unseen bytes of block i+1
                 pred_blocks, b2blk, fut_bytes = _future_block_probe_inputs(out, byte_ids)
-                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     fut_logits, _ = model.future_probe(pred_blocks, b2blk, fut_bytes)
                 loss_fut_p = F.cross_entropy(fut_logits.reshape(-1, 256), fut_bytes.reshape(-1))
                 probe_metrics["probe/future_block_bpb"] = float(loss_fut_p.item()) / math.log(2.0)
@@ -414,7 +428,7 @@ def main() -> None:
                     and last_bytes is not None
                 ):
                     with torch.no_grad():
-                        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                             z_recon, _ = model.ncm_decoder(
                                 torch.zeros_like(last_out.h_online),
                                 last_out.chunk_out.byte_to_chunk,
@@ -429,7 +443,7 @@ def main() -> None:
                             log_dict["probe/jepa_recon_gain_bpb"] = zero_recon_bpb - accum_metrics["probe/byte_bpb"]
 
                         pred_blocks, b2blk, fut_bytes = _future_block_probe_inputs(last_out, last_bytes)
-                        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                             z_fut, _ = model.future_probe(
                                 torch.zeros_like(pred_blocks), b2blk, fut_bytes
                             )

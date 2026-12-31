@@ -9,4 +9,8 @@ wandb/
 .venv/
 venv/
 .hf_cache/
+zig_cuda/build/
+zig_cuda/zig-out/
+zig_cuda/.zig-cache/
+*.bin
 .DS_Store
