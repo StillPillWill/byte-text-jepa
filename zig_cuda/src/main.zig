@@ -246,6 +246,8 @@ pub fn main() !void {
     const d_hz_act = io_arena.alloc(f32, B * d_ff);
     const d_pred_ij = io_arena.alloc(f32, B * D);
     const d_dpred = io_arena.alloc(f32, B * D);
+    const d_ncm_prefix = io_arena.alloc(f32, B * ncm_mod.NcmConcurrent.P_PREFIX * D);
+    const d_dncm_prefix = io_arena.alloc(f32, B * ncm_mod.NcmConcurrent.P_PREFIX * D);
     const d_dhz_act = io_arena.alloc(f32, B * d_ff);
     const d_dhz_gate = io_arena.alloc(f32, B * d_ff);
     const d_dhz_up = io_arena.alloc(f32, B * d_ff);
@@ -448,7 +450,7 @@ pub fn main() !void {
                 }
             }
 
-            // --- C2. CONCURRENT JOINT-GRAD 4-SCALE NCM (1 rotated block transition per doc -> 128 blocks/step!) ---
+            // --- C2. CONCURRENT JOINT-GRAD 4-SCALE NCM (P=8 JEPA Prefix: last 7 causal H-Net chunks + pred_1n!) ---
             const i_ncm = (step * cfg.grad_accum + micro) % (M - 1);
             const j_ncm = i_ncm + 1;
             for (0..B) |b| {
@@ -461,8 +463,12 @@ pub fn main() !void {
             cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
             model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
 
+            cuda.jepa_gather_ncm_prefix(
+                compute_stream, d_h_online, d_chunk_ends, d_valid, d_pred_ij, d_ncm_prefix,
+                @intCast(B), @intCast(K_cap), @intCast(D), @intCast(i_ncm), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX,
+            );
             const nmet = ncm.trainMicroBatch(
-                cublas, compute_stream, d_ncm_tgt_bytes, d_pred_ij, d_dpred,
+                cublas, compute_stream, d_ncm_tgt_bytes, d_ncm_prefix, d_dncm_prefix,
                 micro_scale, eff_ncm_gw, rvq_frozen, collect_metrics,
             );
             if (collect_metrics) {
@@ -472,8 +478,12 @@ pub fn main() !void {
                 ncm_cnt += 1;
             }
 
-            // Flow dense generative NCM gradients back through HorizonSwiGLU -> JEPA 16L Backbone + H-Net Router!
+            // Extract d_dpred from slot P-1 and flow through HorizonSwiGLU -> JEPA blocks!
             if (eff_ncm_gw > 0.0) {
+                cuda.jepa_scatter_ncm_prefix_bwd(
+                    compute_stream, d_dncm_prefix, d_chunk_ends, d_valid, null, d_dpred,
+                    @intCast(B), @intCast(K_cap), @intCast(D), @intCast(i_ncm), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX, 0.0,
+                );
                 model.horizon_down.bwdScaled(cublas, compute_stream, d_hz_act, d_dpred, d_dhz_act, model.wk.x_bf16, model.wk.dy_bf16, B, eff_ncm_gw, cfg.use_bf16);
                 cuda.jepa_swiglu_bwd(compute_stream, d_dhz_act, d_hz_gate, d_hz_up, d_dhz_gate, d_dhz_up, @intCast(B * d_ff));
                 model.horizon_gate.bwd(cublas, compute_stream, d_ctx_h, d_dhz_gate, d_dctx_i, model.wk.x_bf16, model.wk.dy_bf16, B, cfg.use_bf16);
@@ -491,6 +501,13 @@ pub fn main() !void {
 
             // --- D. ONLINE 16L BACKBONE + H-NET ROUTER + 2L BYTE FRONT-END BACKPROP ONLY (NO Target BWD!) ---
             cuda.jepa_causal_block_pool_bwd(compute_stream, d_dh_blocks, d_chunk_ends, d_valid, d_dh_online, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
+            if (eff_ncm_gw > 0.0) {
+                // Accumulate dense NCM prefix grads for slots 0..P-2 directly into the last 7 causal H-Net chunks!
+                cuda.jepa_scatter_ncm_prefix_bwd(
+                    compute_stream, d_dncm_prefix, d_chunk_ends, d_valid, d_dh_online, null,
+                    @intCast(B), @intCast(K_cap), @intCast(D), @intCast(i_ncm), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX, eff_ncm_gw,
+                );
+            }
             model.backwardBackboneOnline(cublas, compute_stream, d_valid, d_dh_online, d_inv_rms_on, B, K_cap);
             model.chunk_proj.bwd(cublas, compute_stream, d_packed, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
             cuda.jepa_hnet_pack_bwd(compute_stream, d_dpacked, d_chunk_ends, d_valid, d_dh_byte, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
@@ -644,8 +661,12 @@ pub fn main() !void {
             model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
             cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
             model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
+            cuda.jepa_gather_ncm_prefix(
+                compute_stream, d_h_online, d_chunk_ends, d_valid, d_pred_ij, d_ncm_prefix,
+                @intCast(B), @intCast(K_cap), @intCast(D), @intCast(sample_i), @intCast(blk_len), ncm_mod.NcmConcurrent.P_PREFIX,
+            );
             var gen_bytes: [ncm_mod.NcmConcurrent.BLK_LEN]u8 = undefined;
-            ncm.sample4StepParallel(cublas, compute_stream, d_pred_ij, &gen_bytes);
+            ncm.sample4StepParallel(cublas, compute_stream, d_ncm_prefix, &gen_bytes);
             std.debug.print("  [LIVE 4-STEP PARALLEL NCM SAMPLE (held-out FineWeb-Edu)]\n", .{});
             printSanitizedBytes("PROMPT   ", h_val_bytes.slice[sample_i * blk_len .. (sample_i + 1) * blk_len]);
             printSanitizedBytes("TRUE NEXT", h_val_bytes.slice[(sample_i + 1) * blk_len .. (sample_i + 2) * blk_len]);

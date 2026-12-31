@@ -275,10 +275,12 @@ pub extern "c" fn jepa_downsample_avg_1d(stream: Stream, in: [*]const f32, out: 
 pub extern "c" fn jepa_downsample_avg_bwd_1d(stream: Stream, dout: [*]const f32, din: [*]f32, B: c_int, L_in: c_int, D: c_int, stride: c_int) void;
 pub extern "c" fn jepa_upsample_add_1d(stream: Stream, coarse: [*]const f32, fine_acc: [*]f32, B: c_int, L_fine: c_int, D: c_int, stride: c_int) void;
 pub extern "c" fn jepa_upsample_add_bwd_1d(stream: Stream, dfine: [*]const f32, dcoarse: [*]f32, B: c_int, L_fine: c_int, D: c_int, stride: c_int) void;
-pub extern "c" fn jepa_ncm_pack_seq(stream: Stream, cond: [*]const f32, s_proj: [*]const f32, pos_emb: [*]const f32, seq_out: [*]f32, B: c_int, L_seq: c_int, s0_len: c_int, D: c_int) void;
-pub extern "c" fn jepa_ncm_unpack_grad(stream: Stream, dseq: [*]const f32, dcond: [*]f32, ds_proj: ?[*]f32, dpos_emb: ?[*]f32, B: c_int, L_seq: c_int, s0_len: c_int, D: c_int) void;
-pub extern "c" fn jepa_ncm_strip_prefix(stream: Stream, seq_in: [*]const f32, out_no_prefix: [*]f32, B: c_int, L_seq: c_int, D: c_int) void;
-pub extern "c" fn jepa_ncm_pad_prefix_grad(stream: Stream, dout_no_prefix: [*]const f32, dseq_out: [*]f32, B: c_int, L_seq: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_pack_seq(stream: Stream, cond: [*]const f32, s_proj: [*]const f32, pos_emb: [*]const f32, seq_out: [*]f32, B: c_int, L_seq: c_int, P_prefix: c_int, s0_len: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_unpack_grad(stream: Stream, dseq: [*]const f32, dcond: [*]f32, ds_proj: ?[*]f32, dpos_emb: ?[*]f32, B: c_int, L_seq: c_int, P_prefix: c_int, s0_len: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_strip_prefix(stream: Stream, seq_in: [*]const f32, out_no_prefix: [*]f32, B: c_int, L_seq: c_int, P_prefix: c_int, D: c_int) void;
+pub extern "c" fn jepa_ncm_pad_prefix_grad(stream: Stream, dout_no_prefix: [*]const f32, dseq_out: [*]f32, B: c_int, L_seq: c_int, P_prefix: c_int, D: c_int) void;
+pub extern "c" fn jepa_gather_ncm_prefix(stream: Stream, h_online: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8, pred_1n: [*]const f32, prefix_out: [*]f32, B: c_int, K_cap: c_int, D: c_int, block_i: c_int, blk_len: c_int, P_prefix: c_int) void;
+pub extern "c" fn jepa_scatter_ncm_prefix_bwd(stream: Stream, dprefix: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8, dh_online: ?[*]f32, dpred_out: ?[*]f32, B: c_int, K_cap: c_int, D: c_int, block_i: c_int, blk_len: c_int, P_prefix: c_int, chunk_scale: f32) void;
 
 // =========================================================================
 // Helpers: Streams, Memory Info, Pinned Host Buffers, Bump DeviceArena

@@ -708,13 +708,13 @@ void jepa_upsample_add_bwd_1d(jepa_stream_t stream, const float* dfine, float* d
     k_upsample_add_bwd_1d_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dfine, dcoarse, B, L_fine, D, stride);
 }
 
-/* Assemble NCM sequence (B, L_seq, D):
- *   pos 0            -> cond[b] + pos_emb[0]
- *   pos 1..s0_len    -> pos_emb[t]  (S0 queries)
- *   pos 1+s0_len..   -> s_proj[b, t-(1+s0_len)] + pos_emb[t]  (S1..S3 conditioned inputs) */
+/* Assemble NCM sequence (B, L_seq, D) with P_prefix JEPA tokens:
+ *   pos 0..P-1              -> cond[b, t] + pos_emb[t]  (last P-1 causal JEPA chunks + pred_1n)
+ *   pos P..P+s0_len-1       -> pos_emb[t]               (S0 queries)
+ *   pos P+s0_len..L_seq-1   -> s_proj[b, t-(P+s0_len)] + pos_emb[t]  (S1..S3 conditioned inputs) */
 __global__ void k_ncm_pack_seq_f4(
     const float4* __restrict__ cond, const float4* __restrict__ s_proj, const float4* __restrict__ pos_emb,
-    float4* __restrict__ seq_out, int B, int L_seq, int s0_len, int D4
+    float4* __restrict__ seq_out, int B, int L_seq, int P_prefix, int s0_len, int D4
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = B * L_seq * D4;
@@ -726,12 +726,12 @@ __global__ void k_ncm_pack_seq_f4(
 
     float4 pe = pos_emb[(size_t)t * D4 + d4];
     float4 v = pe;
-    if (t == 0) {
-        float4 c = cond[(size_t)b * D4 + d4];
+    if (t < P_prefix) {
+        float4 c = cond[((size_t)b * P_prefix + t) * D4 + d4];
         v.x += c.x; v.y += c.y; v.z += c.z; v.w += c.w;
-    } else if (t > s0_len) {
-        int s_len = L_seq - 1 - s0_len;
-        int st = t - 1 - s0_len;
+    } else if (t >= P_prefix + s0_len) {
+        int s_len = L_seq - P_prefix - s0_len;
+        int st = t - P_prefix - s0_len;
         float4 sp = s_proj[((size_t)b * s_len + st) * D4 + d4];
         v.x += sp.x; v.y += sp.y; v.z += sp.z; v.w += sp.w;
     }
@@ -740,7 +740,7 @@ __global__ void k_ncm_pack_seq_f4(
 
 __global__ void k_ncm_unpack_grad_f4(
     const float4* __restrict__ dseq, float4* __restrict__ dcond, float4* __restrict__ ds_proj,
-    int B, int L_seq, int s0_len, int D4
+    int B, int L_seq, int P_prefix, int s0_len, int D4
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = B * L_seq * D4;
@@ -749,75 +749,179 @@ __global__ void k_ncm_unpack_grad_f4(
     int rem = idx / D4;
     int t = rem % L_seq;
     int b = rem / L_seq;
-    if (t == 0) {
-        dcond[(size_t)b * D4 + d4] = dseq[idx];
-    } else if (t > s0_len && ds_proj != nullptr) {
-        int s_len = L_seq - 1 - s0_len;
-        int st = t - 1 - s0_len;
+    if (t < P_prefix) {
+        dcond[((size_t)b * P_prefix + t) * D4 + d4] = dseq[idx];
+    } else if (t >= P_prefix + s0_len && ds_proj != nullptr) {
+        int s_len = L_seq - P_prefix - s0_len;
+        int st = t - P_prefix - s0_len;
         ds_proj[((size_t)b * s_len + st) * D4 + d4] = dseq[idx];
     }
 }
 
-__global__ void k_ncm_strip_prefix_f4(const float4* __restrict__ seq_in, float4* __restrict__ out, int B, int L_seq, int D4) {
-    int Lm1 = L_seq - 1;
+__global__ void k_ncm_strip_prefix_f4(const float4* __restrict__ seq_in, float4* __restrict__ out, int B, int L_seq, int P_prefix, int D4) {
+    int L_out = L_seq - P_prefix;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * Lm1 * D4) return;
+    if (idx >= B * L_out * D4) return;
     int d4 = idx % D4;
     int rem = idx / D4;
-    int t = rem % Lm1;
-    int b = rem / Lm1;
-    out[idx] = seq_in[((size_t)b * L_seq + (t + 1)) * D4 + d4];
+    int t = rem % L_out;
+    int b = rem / L_out;
+    out[idx] = seq_in[((size_t)b * L_seq + (t + P_prefix)) * D4 + d4];
 }
 
-__global__ void k_ncm_pad_prefix_grad_f4(const float4* __restrict__ dout, float4* __restrict__ dseq, int B, int L_seq, int D4) {
-    int Lm1 = L_seq - 1;
+__global__ void k_ncm_pad_prefix_grad_f4(const float4* __restrict__ dout, float4* __restrict__ dseq, int B, int L_seq, int P_prefix, int D4) {
+    int L_out = L_seq - P_prefix;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * L_seq * D4) return;
     int d4 = idx % D4;
     int rem = idx / D4;
     int t = rem % L_seq;
     int b = rem / L_seq;
-    if (t == 0) {
+    if (t < P_prefix) {
         dseq[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
-        dseq[idx] = dout[((size_t)b * Lm1 + (t - 1)) * D4 + d4];
+        dseq[idx] = dout[((size_t)b * L_out + (t - P_prefix)) * D4 + d4];
     }
 }
 
-void jepa_ncm_pack_seq(jepa_stream_t stream, const float* cond, const float* s_proj, const float* pos_emb, float* seq_out, int B, int L_seq, int s0_len, int D) {
+/* Gather P_prefix JEPA tokens per doc: [P-1 latest causal H-Net chunks ending block_i, pred_1n] */
+__global__ void k_gather_ncm_prefix_f4(
+    const float* __restrict__ h_online, const int32_t* __restrict__ chunk_ends, const uint8_t* __restrict__ valid_mask,
+    const float* __restrict__ pred_1n, float* __restrict__ prefix_out,
+    int B, int K_cap, int D, int block_i, int blk_len, int P_prefix
+) {
+    int b = blockIdx.x;
+    if (b >= B) return;
+    int hi = (block_i + 1) * blk_len;
+    const int32_t* eb = chunk_ends + (size_t)b * K_cap;
+    const uint8_t* vb = valid_mask + (size_t)b * K_cap;
+
+    __shared__ int s_last;
+    if (threadIdx.x == 0) {
+        int last_v = 0;
+        for (int k = 0; k < K_cap; ++k) {
+            if (!vb[k]) break;
+            if (eb[k] < hi) last_v = k;
+        }
+        s_last = last_v;
+    }
+    __syncthreads();
+    int k_last = s_last;
+    int D4 = D >> 2;
+    const float4* h4 = reinterpret_cast<const float4*>(h_online + (size_t)b * K_cap * D);
+    const float4* p4 = reinterpret_cast<const float4*>(pred_1n + (size_t)b * D);
+    float4* out4 = reinterpret_cast<float4*>(prefix_out + (size_t)b * P_prefix * D);
+
+    for (int p = 0; p < P_prefix; ++p) {
+        if (p < P_prefix - 1) {
+            int k_src = k_last - (P_prefix - 2) + p;
+            if (k_src < 0) k_src = 0;
+            for (int d4 = threadIdx.x; d4 < D4; d4 += blockDim.x) {
+                out4[(size_t)p * D4 + d4] = h4[(size_t)k_src * D4 + d4];
+            }
+        } else {
+            for (int d4 = threadIdx.x; d4 < D4; d4 += blockDim.x) {
+                out4[(size_t)p * D4 + d4] = p4[d4];
+            }
+        }
+    }
+}
+
+__global__ void k_scatter_ncm_prefix_bwd(
+    const float* __restrict__ dprefix, const int32_t* __restrict__ chunk_ends, const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ dh_online, float* __restrict__ dpred_out,
+    int B, int K_cap, int D, int block_i, int blk_len, int P_prefix, float chunk_scale
+) {
+    int b = blockIdx.x;
+    if (b >= B) return;
+    int hi = (block_i + 1) * blk_len;
+    const int32_t* eb = chunk_ends + (size_t)b * K_cap;
+    const uint8_t* vb = valid_mask + (size_t)b * K_cap;
+
+    __shared__ int s_last;
+    if (threadIdx.x == 0) {
+        int last_v = 0;
+        for (int k = 0; k < K_cap; ++k) {
+            if (!vb[k]) break;
+            if (eb[k] < hi) last_v = k;
+        }
+        s_last = last_v;
+    }
+    __syncthreads();
+    int k_last = s_last;
+    const float* dp = dprefix + (size_t)b * P_prefix * D;
+    float* dh = (dh_online != nullptr) ? (dh_online + (size_t)b * K_cap * D) : nullptr;
+    float* dpr = (dpred_out != nullptr) ? (dpred_out + (size_t)b * D) : nullptr;
+
+    if (dh != nullptr && chunk_scale != 0.0f) {
+        for (int p = 0; p < P_prefix - 1; ++p) {
+            int k_src = k_last - (P_prefix - 2) + p;
+            if (k_src < 0) k_src = 0;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) {
+                atomicAdd(&dh[(size_t)k_src * D + d], chunk_scale * dp[(size_t)p * D + d]);
+            }
+        }
+    }
+    if (dpr != nullptr) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            dpr[d] = dp[(size_t)(P_prefix - 1) * D + d];
+        }
+    }
+}
+
+void jepa_ncm_pack_seq(jepa_stream_t stream, const float* cond, const float* s_proj, const float* pos_emb, float* seq_out, int B, int L_seq, int P_prefix, int s0_len, int D) {
     int D4 = D >> 2;
     int total = B * L_seq * D4;
     k_ncm_pack_seq_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         reinterpret_cast<const float4*>(cond), reinterpret_cast<const float4*>(s_proj),
         reinterpret_cast<const float4*>(pos_emb), reinterpret_cast<float4*>(seq_out),
-        B, L_seq, s0_len, D4
+        B, L_seq, P_prefix, s0_len, D4
     );
 }
 
-void jepa_ncm_unpack_grad(jepa_stream_t stream, const float* dseq, float* dcond, float* ds_proj, float* dpos_emb, int B, int L_seq, int s0_len, int D) {
+void jepa_ncm_unpack_grad(jepa_stream_t stream, const float* dseq, float* dcond, float* ds_proj, float* dpos_emb, int B, int L_seq, int P_prefix, int s0_len, int D) {
     int D4 = D >> 2;
     int total = B * L_seq * D4;
     k_ncm_unpack_grad_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         reinterpret_cast<const float4*>(dseq), reinterpret_cast<float4*>(dcond),
-        reinterpret_cast<float4*>(ds_proj), B, L_seq, s0_len, D4
+        reinterpret_cast<float4*>(ds_proj), B, L_seq, P_prefix, s0_len, D4
     );
     if (dpos_emb != nullptr) {
         jepa_add_pos_emb_bwd(stream, dseq, dpos_emb, B, L_seq, D);
     }
 }
 
-void jepa_ncm_strip_prefix(jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int D) {
+void jepa_ncm_strip_prefix(jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int P_prefix, int D) {
     int D4 = D >> 2;
-    int total = B * (L_seq - 1) * D4;
+    int total = B * (L_seq - P_prefix) * D4;
     k_ncm_strip_prefix_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        reinterpret_cast<const float4*>(seq_in), reinterpret_cast<float4*>(out_no_prefix), B, L_seq, D4
+        reinterpret_cast<const float4*>(seq_in), reinterpret_cast<float4*>(out_no_prefix), B, L_seq, P_prefix, D4
     );
 }
 
-void jepa_ncm_pad_prefix_grad(jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int D) {
+void jepa_ncm_pad_prefix_grad(jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int P_prefix, int D) {
     int D4 = D >> 2;
     int total = B * L_seq * D4;
     k_ncm_pad_prefix_grad_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        reinterpret_cast<const float4*>(dout_no_prefix), reinterpret_cast<float4*>(dseq_out), B, L_seq, D4
+        reinterpret_cast<const float4*>(dout_no_prefix), reinterpret_cast<float4*>(dseq_out), B, L_seq, P_prefix, D4
+    );
+}
+
+void jepa_gather_ncm_prefix(
+    jepa_stream_t stream, const float* h_online, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    const float* pred_1n, float* prefix_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix
+) {
+    int threads = (D <= 256) ? 64 : 128;
+    k_gather_ncm_prefix_f4<<<B, threads, 0, (cudaStream_t)stream>>>(
+        h_online, chunk_ends, valid_mask, pred_1n, prefix_out, B, K_cap, D, block_i, blk_len, P_prefix
+    );
+}
+
+void jepa_scatter_ncm_prefix_bwd(
+    jepa_stream_t stream, const float* dprefix, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    float* dh_online, float* dpred_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix, float chunk_scale
+) {
+    k_scatter_ncm_prefix_bwd<<<B, 128, 0, (cudaStream_t)stream>>>(
+        dprefix, chunk_ends, valid_mask, dh_online, dpred_out, B, K_cap, D, block_i, blk_len, P_prefix, chunk_scale
     );
 }

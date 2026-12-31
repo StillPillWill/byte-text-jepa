@@ -340,20 +340,30 @@ JEPA_API void jepa_upsample_add_bwd_1d(
 
 JEPA_API void jepa_ncm_pack_seq(
     jepa_stream_t stream, const float* cond, const float* s_proj, const float* pos_emb,
-    float* seq_out, int B, int L_seq, int s0_len, int D
+    float* seq_out, int B, int L_seq, int P_prefix, int s0_len, int D
 );
 
 JEPA_API void jepa_ncm_unpack_grad(
     jepa_stream_t stream, const float* dseq, float* dcond, float* ds_proj, float* dpos_emb,
-    int B, int L_seq, int s0_len, int D
+    int B, int L_seq, int P_prefix, int s0_len, int D
 );
 
 JEPA_API void jepa_ncm_strip_prefix(
-    jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int D
+    jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int P_prefix, int D
 );
 
 JEPA_API void jepa_ncm_pad_prefix_grad(
-    jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int D
+    jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int P_prefix, int D
+);
+
+JEPA_API void jepa_gather_ncm_prefix(
+    jepa_stream_t stream, const float* h_online, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    const float* pred_1n, float* prefix_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix
+);
+
+JEPA_API void jepa_scatter_ncm_prefix_bwd(
+    jepa_stream_t stream, const float* dprefix, const int32_t* chunk_ends, const uint8_t* valid_mask,
+    float* dh_online, float* dpred_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix, float chunk_scale
 );
 
 #ifdef __cplusplus

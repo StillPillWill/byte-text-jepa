@@ -226,7 +226,8 @@ pub const NcmConcurrent = struct {
     pub const LENS = [4]usize{ 8, 16, 32, 128 }; // sum = 184
     pub const TOTAL_CODES: usize = 184;
     pub const S_PREFIX_LEN: usize = 176; // 16 + 32 + 128
-    pub const L_SEQ: usize = 185; // 1 (JEPA cond) + 184
+    pub const P_PREFIX: usize = 8; // 7 causal JEPA H-Net chunks + 1 pred_1n!
+    pub const L_SEQ: usize = P_PREFIX + TOTAL_CODES; // 192 (exact mult of 32 for Tensor Cores!)
 
     pub const D_NCM: usize = 512;
     pub const H_NCM: usize = 16;
@@ -363,13 +364,13 @@ pub const NcmConcurrent = struct {
         for (0..NUM_LAYERS + 1) |l| layer_inputs[l] = act_a.alloc(f32, max_rows * D_NCM);
         const sc = tape.LayerScratch.init(&act_a, max_rows, D_NCM, FF_NCM, H_NCM);
 
-        // Monotonic scale_id table: [0] = JEPA cond, [1..8] = S0(1), [9..24] = S1(2), [25..56] = S2(3), [57..184] = S3(4)
+        // Monotonic scale_id table: [0..8) = JEPA prefix(0), [8..16) = S0(1), [16..32) = S1(2), [32..64) = S2(3), [64..192) = S3(4)
         var h_sids: [L_SEQ]i32 = undefined;
-        h_sids[0] = 0;
-        for (1..9) |i| h_sids[i] = 1;
-        for (9..25) |i| h_sids[i] = 2;
-        for (25..57) |i| h_sids[i] = 3;
-        for (57..185) |i| h_sids[i] = 4;
+        for (0..P_PREFIX) |i| h_sids[i] = 0;
+        for (P_PREFIX .. P_PREFIX + 8) |i| h_sids[i] = 1;
+        for (P_PREFIX + 8 .. P_PREFIX + 24) |i| h_sids[i] = 2;
+        for (P_PREFIX + 24 .. P_PREFIX + 56) |i| h_sids[i] = 3;
+        for (P_PREFIX + 56 .. L_SEQ) |i| h_sids[i] = 4;
         const d_scale_ids = act_a.alloc(i32, L_SEQ);
         cuda.memcpyH2D(d_scale_ids, &h_sids, L_SEQ * @sizeOf(i32), stream);
 
@@ -391,7 +392,7 @@ pub const NcmConcurrent = struct {
         const d_tgt_codes = act_a.alloc(i32, B * TOTAL_CODES);
         const d_prefix_vae = act_a.alloc(f32, B * S_PREFIX_LEN * D_VAE);
         const d_prefix_ncm = act_a.alloc(f32, B * S_PREFIX_LEN * D_NCM);
-        const d_cond_ncm = act_a.alloc(f32, B * D_NCM);
+        const d_cond_ncm = act_a.alloc(f32, B * P_PREFIX * D_NCM);
         const d_ncm_out = act_a.alloc(f32, B * L_SEQ * D_NCM);
         const d_inv_rms_f = act_a.alloc(f32, B * L_SEQ);
         const d_ncm_strip = act_a.alloc(f32, B * TOTAL_CODES * D_NCM);
@@ -399,7 +400,7 @@ pub const NcmConcurrent = struct {
         const d_dcode_logits = act_a.alloc(f32, B * TOTAL_CODES * V_CODE);
         const d_dncm_strip = act_a.alloc(f32, B * TOTAL_CODES * D_NCM);
         const d_dncm_seq = act_a.alloc(f32, B * L_SEQ * D_NCM);
-        const d_dcond_ncm = act_a.alloc(f32, B * D_NCM);
+        const d_dcond_ncm = act_a.alloc(f32, B * P_PREFIX * D_NCM);
 
         const d_rvq_dec_n = act_a.alloc(f32, b_bl * D_VAE);
         const d_rvq_dec_ir = act_a.alloc(f32, b_bl);
@@ -702,16 +703,16 @@ pub const NcmConcurrent = struct {
             met.rvq_bpb = r_loss / @log(@as(f32, 2.0));
         }
 
-        // --- 4. Concurrent 6-Layer Block-Causal Next-Scale NCM Forward & Backward ---
-        self.cond_proj.fwd(cublas, s, pred_1n, self.d_cond_ncm, self.sc.x_bf16, B, self.use_bf16);
+        // --- 4. Concurrent 6-Layer Block-Causal Next-Scale NCM Forward & Backward (P=8 JEPA prefix!) ---
+        self.cond_proj.fwd(cublas, s, pred_1n, self.d_cond_ncm, self.sc.x_bf16, B * P_PREFIX, self.use_bf16);
         self.vae_to_ncm.fwd(cublas, s, self.d_prefix_vae, self.d_prefix_ncm, self.sc.x_bf16, B * S_PREFIX_LEN, self.use_bf16);
-        cuda.jepa_ncm_pack_seq(s, self.d_cond_ncm, self.d_prefix_ncm, self.pos_emb, self.layer_inputs[0], @intCast(B), L_SEQ, LENS[0], D_NCM);
+        cuda.jepa_ncm_pack_seq(s, self.d_cond_ncm, self.d_prefix_ncm, self.pos_emb, self.layer_inputs[0], @intCast(B), L_SEQ, P_PREFIX, LENS[0], D_NCM);
 
         for (0..NUM_LAYERS) |l| {
             self.layers[l].forward(cublas, s, self.layer_inputs[l], self.layer_inputs[l + 1], self.d_scale_ids, self.layer_caches[l], self.sc, B, L_SEQ, D_NCM, FF_NCM, H_NCM, H_KV_NCM, self.use_bf16);
         }
         cuda.jepa_rmsnorm_fwd(s, self.layer_inputs[NUM_LAYERS], self.final_norm.w, self.d_ncm_out, self.d_inv_rms_f, @intCast(B * L_SEQ), D_NCM, 1e-6);
-        cuda.jepa_ncm_strip_prefix(s, self.d_ncm_out, self.d_ncm_strip, @intCast(B), L_SEQ, D_NCM);
+        cuda.jepa_ncm_strip_prefix(s, self.d_ncm_out, self.d_ncm_strip, @intCast(B), L_SEQ, P_PREFIX, D_NCM);
         self.code_head.fwd(cublas, s, self.d_ncm_strip, self.d_code_logits, self.sc.x_bf16, B * TOTAL_CODES, self.use_bf16);
 
         cuda.jepa_cross_entropy_fwd_bwd(
@@ -731,7 +732,7 @@ pub const NcmConcurrent = struct {
         }
 
         self.code_head.bwd(cublas, s, self.d_ncm_strip, self.d_dcode_logits, self.d_dncm_strip, self.sc.x_bf16, self.sc.dy_bf16, B * TOTAL_CODES, self.use_bf16);
-        cuda.jepa_ncm_pad_prefix_grad(s, self.d_dncm_strip, self.d_dncm_seq, @intCast(B), L_SEQ, D_NCM);
+        cuda.jepa_ncm_pad_prefix_grad(s, self.d_dncm_strip, self.d_dncm_seq, @intCast(B), L_SEQ, P_PREFIX, D_NCM);
         cuda.jepa_rmsnorm_bwd(s, self.d_dncm_seq, self.layer_inputs[NUM_LAYERS], self.final_norm.w, self.d_inv_rms_f, self.sc.d_sub, self.final_norm.dw, @intCast(B * L_SEQ), D_NCM);
         cuda.memcpyD2D(self.d_dncm_seq, self.sc.d_sub, B * L_SEQ * D_NCM * @sizeOf(f32), s);
 
@@ -741,10 +742,10 @@ pub const NcmConcurrent = struct {
             self.layers[l].backward(cublas, s, self.layer_inputs[l], self.d_dncm_seq, self.d_scale_ids, self.layer_caches[l], self.sc, B, L_SEQ, D_NCM, FF_NCM, H_NCM, H_KV_NCM, self.use_bf16);
         }
 
-        // Unpack grads -> pos_emb, vae_to_ncm, AND joint-grad bridge cond_proj -> d_pred_1n_out!
-        cuda.jepa_ncm_unpack_grad(s, self.d_dncm_seq, self.d_dcond_ncm, self.sc.d_qkv_raw, self.dpos_emb, @intCast(B), L_SEQ, LENS[0], D_NCM);
+        // Unpack grads -> pos_emb, vae_to_ncm, AND joint-grad bridge cond_proj -> d_prefix_out (B, P_PREFIX, d_jepa)!
+        cuda.jepa_ncm_unpack_grad(s, self.d_dncm_seq, self.d_dcond_ncm, self.sc.d_qkv_raw, self.dpos_emb, @intCast(B), L_SEQ, P_PREFIX, LENS[0], D_NCM);
         self.vae_to_ncm.bwd(cublas, s, self.d_prefix_vae, self.sc.d_qkv_raw, null, self.sc.x_bf16, self.sc.dy_bf16, B * S_PREFIX_LEN, self.use_bf16);
-        self.cond_proj.bwd(cublas, s, pred_1n, self.d_dcond_ncm, if (jepa_grad_scale > 0.0) d_pred_1n_out else null, self.sc.x_bf16, self.sc.dy_bf16, B, self.use_bf16);
+        self.cond_proj.bwd(cublas, s, pred_1n, self.d_dcond_ncm, if (jepa_grad_scale > 0.0) d_pred_1n_out else null, self.sc.x_bf16, self.sc.dy_bf16, B * P_PREFIX, self.use_bf16);
 
         return met;
     }
@@ -758,9 +759,9 @@ pub const NcmConcurrent = struct {
     ) void {
         const pref_offs = [3]usize{ 0, 16, 48 };
         const code_offs = [4]usize{ 0, 8, 24, 56 };
-        const active_lens = [4]usize{ 9, 25, 57, 185 };
+        const active_lens = [4]usize{ P_PREFIX + 8, P_PREFIX + 24, P_PREFIX + 56, L_SEQ };
 
-        self.cond_proj.fwd(cublas, s, pred_1n_one, self.d_cond_ncm, self.sc.x_bf16, 1, self.use_bf16);
+        self.cond_proj.fwd(cublas, s, pred_1n_one, self.d_cond_ncm, self.sc.x_bf16, P_PREFIX, self.use_bf16);
         cuda.memsetZero(self.d_z_hat, BLK_LEN * D_VAE * @sizeOf(f32), s);
         cuda.memsetZero(self.d_prefix_vae, S_PREFIX_LEN * D_VAE * @sizeOf(f32), s);
 
@@ -774,13 +775,13 @@ pub const NcmConcurrent = struct {
             } else {
                 cuda.memsetZero(self.d_prefix_ncm, S_PREFIX_LEN * D_NCM * @sizeOf(f32), s);
             }
-            cuda.jepa_ncm_pack_seq(s, self.d_cond_ncm, self.d_prefix_ncm, self.pos_emb, self.layer_inputs[0], 1, @intCast(L_cur), LENS[0], D_NCM);
+            cuda.jepa_ncm_pack_seq(s, self.d_cond_ncm, self.d_prefix_ncm, self.pos_emb, self.layer_inputs[0], 1, @intCast(L_cur), P_PREFIX, LENS[0], D_NCM);
             for (0..NUM_LAYERS) |l| {
                 self.layers[l].forward(cublas, s, self.layer_inputs[l], self.layer_inputs[l + 1], self.d_scale_ids, self.layer_caches[l], self.sc, 1, L_cur, D_NCM, FF_NCM, H_NCM, H_KV_NCM, self.use_bf16);
             }
             cuda.jepa_rmsnorm_fwd(s, self.layer_inputs[NUM_LAYERS], self.final_norm.w, self.d_ncm_out, self.d_inv_rms_f, @intCast(L_cur), D_NCM, 1e-6);
-            // Take only the `slen` positions for this scale: [1 + code_offs[si] .. 1 + code_offs[si] + slen)
-            const scale_h = self.d_ncm_out + (1 + code_offs[si]) * D_NCM;
+            // Take only the `slen` positions for this scale: [P_PREFIX + code_offs[si] .. P_PREFIX + code_offs[si] + slen)
+            const scale_h = self.d_ncm_out + (P_PREFIX + code_offs[si]) * D_NCM;
             self.code_head.fwd(cublas, s, scale_h, self.d_code_logits, self.sc.x_bf16, slen, self.use_bf16);
             cuda.jepa_argmax_rows(s, self.d_code_logits, ids_tmp, @intCast(slen), V_CODE);
             cuda.jepa_gather_i32_emb_fwd(s, ids_tmp, self.codebook, self.d_zq_buf, @intCast(slen), D_VAE);
