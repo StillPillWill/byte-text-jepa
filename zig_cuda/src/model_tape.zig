@@ -994,12 +994,24 @@ pub const JepaFullModel = struct {
         self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream,
         d_norm_sq: [*]f32, d_nonfinite: [*]i32, d_scratch: [*]f32,
         lr_muon: f32, lr_adamw: f32, mom: f32, step1: usize, ema_decay: f32,
-    ) void {
+    ) bool {
         const wf: c_int = @intCast(self.weightFloats());
         const g_ptr: [*]f32 = @ptrCast(@alignCast(self.g_arena.base));
         cuda.memsetZero(d_norm_sq, @sizeOf(f32), s);
         cuda.memsetZero(d_nonfinite, @sizeOf(i32), s);
         cuda.jepa_grad_norm_sq_accum(s, g_ptr, d_norm_sq, d_nonfinite, wf);
+
+        // Hard NaN/Inf guard: NEVER apply nonfinite gradients to master weights!
+        var h_nf: i32 = 0;
+        var h_gn2: f32 = 0.0;
+        cuda.memcpyD2H(&h_nf, d_nonfinite, @sizeOf(i32), s);
+        cuda.memcpyD2H(&h_gn2, d_norm_sq, @sizeOf(f32), s);
+        cuda.sync(s);
+        if (h_nf != 0 or !std.math.isFinite(h_gn2)) {
+            std.debug.print("[GUARD] JEPA step {d} skipped nonfinite grad (nf={d}, gn2={d}) — weights protected!\n", .{ step1, h_nf, h_gn2 });
+            return false;
+        }
+
         cuda.jepa_grad_clip_scale(s, g_ptr, d_norm_sq, wf, self.cfg.max_grad_norm);
 
         cuda.jepa_adamw_step(s, self.emb_table, self.demb_table, self.m_emb, self.v_emb, @intCast(self.cfg.vocab_size * self.cfg.d_byte), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
@@ -1020,9 +1032,10 @@ pub const JepaFullModel = struct {
         self.horizon_down.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
 
         // Update learned 4-horizon embeddings with AdamW
-        cuda.jepa_adamw_step(s, self.horizon_emb, self.d_horizon_emb, self.m_horizon_emb, self.v_horizon_emb, @intCast(4 * self.cfg.d_model), lr_adamw * 3.0, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
+        cuda.jepa_adamw_step(s, self.horizon_emb, self.d_horizon_emb, self.m_horizon_emb, self.v_horizon_emb, @intCast(4 * self.cfg.d_model), lr_adamw * 5.0, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
 
         if (self.cfg.use_bf16) self.syncAllBf16(s);
         self.updateEma(s, ema_decay);
+        return true;
     }
 };

@@ -568,6 +568,7 @@ pub const NcmConcurrent = struct {
         d_pred_1n_out: ?[*]f32,
         micro_scale: f32,
         jepa_grad_scale: f32,
+        rvq_frozen: bool,
         collect_metrics: bool,
     ) NcmMetrics {
         const B = self.B;
@@ -610,7 +611,7 @@ pub const NcmConcurrent = struct {
             cuda.jepa_rvq_quantize_ema_fwd(
                 cublas, s, self.d_ds_buf, self.codebook, self.ema_cluster, self.ema_embed_sum,
                 scale_idx_tmp, self.d_zq_buf, self.d_commit_scalar, self.d_rvq_scratch,
-                @intCast(B * slen), V_CODE, D_VAE, 1, 0.99,
+                @intCast(B * slen), V_CODE, D_VAE, if (rvq_frozen) 0 else 1, 0.99,
             );
             // Copy each sample's `slen` indices into d_tgt_codes[b * 184 + code_offs[si]]
             for (0..B) |b| {
@@ -656,45 +657,50 @@ pub const NcmConcurrent = struct {
             }
         }
 
-        // --- 3. Progressive Per-Scale RVQ-VAE Decoder & Backward (S0/S1/S2/S3 -> prevents codebook collapse!) ---
-        const scale_w = [4]f32{ 0.15, 0.25, 0.35, 1.0 };
-        cuda.memsetZero(self.d_dz_hat, rows_b * D_VAE * @sizeOf(f32), s);
-        for (0..4) |si| {
-            self.decodeBytesFwd(cublas, s, self.d_z_hat_scales[si], B);
-            cuda.jepa_cross_entropy_fwd_bwd(
-                s, self.d_byte_logits, self.d_byte_i32, self.d_dbyte_logits,
-                self.d_loss_scalar, null, @intCast(rows_b), 256, micro_scale * scale_w[si],
-            );
-            if (collect_metrics and si == 3) {
-                var r_loss: f32 = 0;
-                cuda.memcpyD2H(&r_loss, self.d_loss_scalar, @sizeOf(f32), s);
-                cuda.sync(s);
-                met.rvq_bpb = r_loss / @log(@as(f32, 2.0));
-                met.rvq_commit = commit_sum * 0.25;
+        // --- 3. RVQ-VAE Decoder & Backward (ONLY while RVQ is unfrozen; once frozen, stationary lossless codes!) ---
+        if (!rvq_frozen) {
+            const scale_w = [4]f32{ 0.15, 0.25, 0.35, 1.0 };
+            cuda.memsetZero(self.d_dz_hat, rows_b * D_VAE * @sizeOf(f32), s);
+            for (0..4) |si| {
+                self.decodeBytesFwd(cublas, s, self.d_z_hat_scales[si], B);
+                cuda.jepa_cross_entropy_fwd_bwd(
+                    s, self.d_byte_logits, self.d_byte_i32, self.d_dbyte_logits,
+                    self.d_loss_scalar, null, @intCast(rows_b), 256, micro_scale * scale_w[si],
+                );
+                if (collect_metrics and si == 3) {
+                    var r_loss: f32 = 0;
+                    cuda.memcpyD2H(&r_loss, self.d_loss_scalar, @sizeOf(f32), s);
+                    cuda.sync(s);
+                    met.rvq_bpb = r_loss / @log(@as(f32, 2.0));
+                    met.rvq_commit = commit_sum * 0.25;
+                }
+                self.rvq_byte_head.bwd(cublas, s, self.d_rvq_dec_o, self.d_dbyte_logits, self.sc.d_sub, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+                cuda.jepa_add_inplace(s, self.d_dz_hat, self.sc.d_sub, @intCast(rows_b * D_VAE));
+                self.rvq_dec_ff.w_down.bwd(cublas, s, self.d_rvq_dec_a, self.sc.d_sub, self.sc.d_act, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+                cuda.jepa_swiglu_bwd(s, self.sc.d_act, self.d_rvq_dec_g, self.d_rvq_dec_u, self.sc.d_gate, self.sc.d_up, @intCast(rows_b * D_VAE * 2));
+                self.rvq_dec_ff.w_gate.bwd(cublas, s, self.d_rvq_dec_n, self.sc.d_gate, self.sc.d_norm, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+                self.rvq_dec_ff.w_up.bwd(cublas, s, self.d_rvq_dec_n, self.sc.d_up, self.sc.d_o_gated, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+                cuda.jepa_add_inplace(s, self.sc.d_norm, self.sc.d_o_gated, @intCast(rows_b * D_VAE));
+                cuda.jepa_rmsnorm_bwd(s, self.sc.d_norm, self.d_z_hat_scales[si], self.rvq_dec_norm.w, self.d_rvq_dec_ir, self.sc.d_sub, self.rvq_dec_norm.dw, @intCast(rows_b), D_VAE);
+                cuda.jepa_add_inplace(s, self.d_dz_hat, self.sc.d_sub, @intCast(rows_b * D_VAE));
             }
-            // Backprop through shared byte decoder
-            self.rvq_byte_head.bwd(cublas, s, self.d_rvq_dec_o, self.d_dbyte_logits, self.sc.d_sub, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-            // Residual path to d_dz_hat
-            cuda.jepa_add_inplace(s, self.d_dz_hat, self.sc.d_sub, @intCast(rows_b * D_VAE));
-            self.rvq_dec_ff.w_down.bwd(cublas, s, self.d_rvq_dec_a, self.sc.d_sub, self.sc.d_act, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-            cuda.jepa_swiglu_bwd(s, self.sc.d_act, self.d_rvq_dec_g, self.d_rvq_dec_u, self.sc.d_gate, self.sc.d_up, @intCast(rows_b * D_VAE * 2));
-            self.rvq_dec_ff.w_gate.bwd(cublas, s, self.d_rvq_dec_n, self.sc.d_gate, self.sc.d_norm, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-            self.rvq_dec_ff.w_up.bwd(cublas, s, self.d_rvq_dec_n, self.sc.d_up, self.sc.d_o_gated, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-            cuda.jepa_add_inplace(s, self.sc.d_norm, self.sc.d_o_gated, @intCast(rows_b * D_VAE));
-            cuda.jepa_rmsnorm_bwd(s, self.sc.d_norm, self.d_z_hat_scales[si], self.rvq_dec_norm.w, self.d_rvq_dec_ir, self.sc.d_sub, self.rvq_dec_norm.dw, @intCast(rows_b), D_VAE);
-            cuda.jepa_add_inplace(s, self.d_dz_hat, self.sc.d_sub, @intCast(rows_b * D_VAE));
+            cuda.jepa_rvq_bwd(s, self.d_dz_hat, self.d_z, self.d_z_hat, self.d_dz, @intCast(rows_b), D_VAE, 0.25 * micro_scale);
+            self.rvq_enc_ff.w_down.bwd(cublas, s, self.d_enc_a, self.d_dz, self.sc.d_act, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+            cuda.jepa_swiglu_bwd(s, self.sc.d_act, self.d_enc_g, self.d_enc_u, self.sc.d_gate, self.sc.d_up, @intCast(rows_b * D_VAE * 2));
+            self.rvq_enc_ff.w_gate.bwd(cublas, s, self.d_enc_c, self.sc.d_gate, self.sc.d_norm, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+            self.rvq_enc_ff.w_up.bwd(cublas, s, self.d_enc_c, self.sc.d_up, self.sc.d_sub, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
+            cuda.jepa_add_inplace(s, self.sc.d_norm, self.sc.d_sub, @intCast(rows_b * D_VAE));
+            cuda.jepa_add_inplace(s, self.sc.d_norm, self.d_dz, @intCast(rows_b * D_VAE));
+            cuda.jepa_causal_conv1d_silu_bwd(s, self.sc.d_norm, self.d_enc_e, self.rvq_conv_w, self.rvq_conv_b, self.sc.d_sub, self.drvq_conv_w, self.drvq_conv_b, @intCast(B), BLK_LEN, D_VAE);
+            cuda.jepa_embedding_bwd(s, tgt_bytes, self.sc.d_sub, self.drvq_emb, @intCast(rows_b), D_VAE);
+        } else if (collect_metrics) {
+            self.decodeBytesFwd(cublas, s, self.d_z_hat_scales[3], B);
+            cuda.jepa_cross_entropy_fwd_bwd(s, self.d_byte_logits, self.d_byte_i32, null, self.d_loss_scalar, null, @intCast(rows_b), 256, 0.0);
+            var r_loss: f32 = 0;
+            cuda.memcpyD2H(&r_loss, self.d_loss_scalar, @sizeOf(f32), s);
+            cuda.sync(s);
+            met.rvq_bpb = r_loss / @log(@as(f32, 2.0));
         }
-
-        // STE + commitment backward into RVQ encoder
-        cuda.jepa_rvq_bwd(s, self.d_dz_hat, self.d_z, self.d_z_hat, self.d_dz, @intCast(rows_b), D_VAE, 0.25 * micro_scale);
-        self.rvq_enc_ff.w_down.bwd(cublas, s, self.d_enc_a, self.d_dz, self.sc.d_act, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-        cuda.jepa_swiglu_bwd(s, self.sc.d_act, self.d_enc_g, self.d_enc_u, self.sc.d_gate, self.sc.d_up, @intCast(rows_b * D_VAE * 2));
-        self.rvq_enc_ff.w_gate.bwd(cublas, s, self.d_enc_c, self.sc.d_gate, self.sc.d_norm, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-        self.rvq_enc_ff.w_up.bwd(cublas, s, self.d_enc_c, self.sc.d_up, self.sc.d_sub, self.sc.x_bf16, self.sc.dy_bf16, rows_b, self.use_bf16);
-        cuda.jepa_add_inplace(s, self.sc.d_norm, self.sc.d_sub, @intCast(rows_b * D_VAE));
-        cuda.jepa_add_inplace(s, self.sc.d_norm, self.d_dz, @intCast(rows_b * D_VAE));
-        cuda.jepa_causal_conv1d_silu_bwd(s, self.sc.d_norm, self.d_enc_e, self.rvq_conv_w, self.rvq_conv_b, self.sc.d_sub, self.drvq_conv_w, self.drvq_conv_b, @intCast(B), BLK_LEN, D_VAE);
-        cuda.jepa_embedding_bwd(s, tgt_bytes, self.sc.d_sub, self.drvq_emb, @intCast(rows_b), D_VAE);
 
         // --- 4. Concurrent 6-Layer Block-Causal Next-Scale NCM Forward & Backward ---
         self.cond_proj.fwd(cublas, s, pred_1n, self.d_cond_ncm, self.sc.x_bf16, B, self.use_bf16);
@@ -806,25 +812,38 @@ pub const NcmConcurrent = struct {
 
     pub fn clipAndStepAll(
         self: NcmConcurrent, cublas: cuda.CublasHandle, s: cuda.Stream,
-        d_scratch: [*]f32, lr_muon: f32, lr_adamw: f32, mom: f32, wd: f32, step1: usize,
-    ) void {
-        const wf: c_int = @intCast(self.weightFloats());
+        d_scratch: [*]f32, lr_muon: f32, lr_adamw: f32, mom: f32, wd: f32, step1: usize, rvq_frozen: bool,
+    ) bool {
+        const gf: c_int = @intCast(self.g_arena.offset / @sizeOf(f32));
         const g_ptr: [*]f32 = @ptrCast(@alignCast(self.g_arena.base));
         cuda.memsetZero(self.d_norm_sq, @sizeOf(f32), s);
         cuda.memsetZero(self.d_nonfinite, @sizeOf(i32), s);
-        cuda.jepa_grad_norm_sq_accum(s, g_ptr, self.d_norm_sq, self.d_nonfinite, wf);
-        cuda.jepa_grad_clip_scale(s, g_ptr, self.d_norm_sq, wf, 1.0);
+        cuda.jepa_grad_norm_sq_accum(s, g_ptr, self.d_norm_sq, self.d_nonfinite, gf);
 
-        // RVQ-VAE optim (higher LR for fast codebook/byte autoencoder lock-in!)
-        const rvq_lr_a = lr_adamw * 6.0;
-        const rvq_lr_m = lr_muon * 3.0;
-        cuda.jepa_adamw_step(s, self.rvq_emb, self.drvq_emb, self.m_remb, self.v_remb, 256 * D_VAE, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
-        cuda.jepa_adamw_step(s, self.rvq_conv_w, self.drvq_conv_w, self.m_rcw, self.v_rcw, D_VAE * 4, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
-        cuda.jepa_adamw_step(s, self.rvq_conv_b, self.drvq_conv_b, self.m_rcb, self.v_rcb, D_VAE, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
-        self.rvq_enc_ff.stepMuon(cublas, s, d_scratch, rvq_lr_m, mom, wd, self.use_bf16);
-        self.rvq_dec_norm.stepAdamW(s, rvq_lr_a, step1);
-        self.rvq_dec_ff.stepMuon(cublas, s, d_scratch, rvq_lr_m, mom, wd, self.use_bf16);
-        self.rvq_byte_head.stepMuon(cublas, s, d_scratch, rvq_lr_m, mom, wd, self.use_bf16);
+        // Hard NaN/Inf guard: NEVER corrupt NCM/RVQ weights!
+        var h_nf: i32 = 0;
+        var h_gn2: f32 = 0.0;
+        cuda.memcpyD2H(&h_nf, self.d_nonfinite, @sizeOf(i32), s);
+        cuda.memcpyD2H(&h_gn2, self.d_norm_sq, @sizeOf(f32), s);
+        cuda.sync(s);
+        if (h_nf != 0 or !std.math.isFinite(h_gn2)) {
+            std.debug.print("[GUARD] NCM step {d} skipped nonfinite grad (nf={d}, gn2={d}) — weights protected!\n", .{ step1, h_nf, h_gn2 });
+            return false;
+        }
+
+        cuda.jepa_grad_clip_scale(s, g_ptr, self.d_norm_sq, gf, 1.0);
+
+        if (!rvq_frozen) {
+            const rvq_lr_a = lr_adamw * 4.0;
+            const rvq_lr_m = lr_muon * 1.5;
+            cuda.jepa_adamw_step(s, self.rvq_emb, self.drvq_emb, self.m_remb, self.v_remb, 256 * D_VAE, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
+            cuda.jepa_adamw_step(s, self.rvq_conv_w, self.drvq_conv_w, self.m_rcw, self.v_rcw, D_VAE * 4, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
+            cuda.jepa_adamw_step(s, self.rvq_conv_b, self.drvq_conv_b, self.m_rcb, self.v_rcb, D_VAE, rvq_lr_a, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
+            self.rvq_enc_ff.stepMuon(cublas, s, d_scratch, rvq_lr_m, mom, wd, self.use_bf16);
+            self.rvq_dec_norm.stepAdamW(s, rvq_lr_a, step1);
+            self.rvq_dec_ff.stepMuon(cublas, s, d_scratch, rvq_lr_m, mom, wd, self.use_bf16);
+            self.rvq_byte_head.stepMuon(cublas, s, d_scratch, rvq_lr_m, mom, wd, self.use_bf16);
+        }
 
         // 6L NCM optim
         self.cond_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, self.use_bf16);
@@ -835,5 +854,6 @@ pub const NcmConcurrent = struct {
         self.code_head.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, self.use_bf16);
 
         if (self.use_bf16) self.syncAllBf16(s);
+        return true;
     }
 };

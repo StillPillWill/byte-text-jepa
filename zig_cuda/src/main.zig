@@ -340,8 +340,9 @@ pub fn main() !void {
         var ncm_acc_sum: f32 = 0.0;
         var ncm_cnt: usize = 0;
 
-        // Smooth joint-grad warmup: let RVQ codebook converge for 150 NCM steps before flowing NCM grads into JEPA!
+        // Freeze RVQ-VAE once codebook has locked lossless (<0.15 bpb after 120 NCM steps) -> stationary codes & zero blowup!
         const ncm_age = ncm_start_step + (step - start_step);
+        const rvq_frozen = (ncm_age >= 120);
         const eff_ncm_gw: f32 = if (ncm_age < 150)
             0.0
         else if (ncm_age < 350)
@@ -413,7 +414,7 @@ pub fn main() !void {
                     model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
                     cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
                     model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-                    cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
+                    // No forced +ctx_i copy-skip! Lets horizon_emb freely rotate forward away from current block i!
 
                     // All-blocks Hard-Negative InfoNCE (B=16 queries vs N_pool=240 EMA targets, incl. 14 in-doc hard negs!)
                     cuda.jepa_infonce_pool_fwd_bwd(
@@ -444,7 +445,6 @@ pub fn main() !void {
                     cuda.jepa_add_row_bias_bwd(compute_stream, d_dctx_i, dhemb_row, @intCast(B), @intCast(D), 1.0);
 
                     cuda.jepa_scatter_add_block_slice(compute_stream, d_dctx_i, d_dh_blocks, @intCast(B), @intCast(M), @intCast(D), @intCast(i), 1.0);
-                    cuda.jepa_scatter_add_block_slice(compute_stream, d_dpred, d_dh_blocks, @intCast(B), @intCast(M), @intCast(D), @intCast(i), pair_scale);
                 }
             }
 
@@ -460,11 +460,10 @@ pub fn main() !void {
             model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
             cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
             model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
 
             const nmet = ncm.trainMicroBatch(
                 cublas, compute_stream, d_ncm_tgt_bytes, d_pred_ij, d_dpred,
-                micro_scale, eff_ncm_gw, collect_metrics,
+                micro_scale, eff_ncm_gw, rvq_frozen, collect_metrics,
             );
             if (collect_metrics) {
                 rvq_bpb_sum += nmet.rvq_bpb;
@@ -482,7 +481,6 @@ pub fn main() !void {
                 cuda.jepa_add_inplace(compute_stream, d_dctx_i, d_dctx_tmp, @intCast(B * D));
                 cuda.jepa_add_row_bias_bwd(compute_stream, d_dctx_i, model.d_horizon_emb, @intCast(B), @intCast(D), 1.0);
                 cuda.jepa_scatter_add_block_slice(compute_stream, d_dctx_i, d_dh_blocks, @intCast(B), @intCast(M), @intCast(D), @intCast(i_ncm), 1.0);
-                cuda.jepa_scatter_add_block_slice(compute_stream, d_dpred, d_dh_blocks, @intCast(B), @intCast(M), @intCast(D), @intCast(i_ncm), eff_ncm_gw);
             }
 
             cuda.jepa_vicreg_var_cov_fwd_bwd(
@@ -507,16 +505,15 @@ pub fn main() !void {
             cuda.sync(copy_stream);
         }
 
-        // --- F. CLIP + MUON + ADAMW + EMA TARGET UPDATE + NCM OPTIM STEP ---
+        // --- F. NaN-GUARDED CLIP + MUON + ADAMW + EMA TARGET UPDATE + NCM OPTIM STEP ---
         const step1 = step + 1;
         const lr_muon = cfg.scheduledLr(step, cfg.muon_lr, total_steps) * lr_mult;
         const lr_adamw = cfg.scheduledLr(step, cfg.adamw_lr, total_steps) * lr_mult;
         const mom = cfg_mod.ModelConfig.muonMomentum(step);
-        model.clipAndStepAll(cublas, compute_stream, d_grad_norm_sq, d_nonfinite, d_scratch, lr_muon, lr_adamw, mom, step1, cfg.ema_decay);
-        // NCM uses slightly higher LR during early codebook/decoder catch-up
-        const ncm_lr_m = @max(lr_muon, 0.003);
+        const jepa_ok = model.clipAndStepAll(cublas, compute_stream, d_grad_norm_sq, d_nonfinite, d_scratch, lr_muon, lr_adamw, mom, step1, cfg.ema_decay);
+        const ncm_lr_m = @max(lr_muon, 0.0025);
         const ncm_lr_a = @max(lr_adamw, 3e-4);
-        ncm.clipAndStepAll(cublas, compute_stream, d_scratch, ncm_lr_m, ncm_lr_a, mom, cfg.weight_decay, ncm_age + 1);
+        const ncm_ok = ncm.clipAndStepAll(cublas, compute_stream, d_scratch, ncm_lr_m, ncm_lr_a, mom, cfg.weight_decay, ncm_age + 1, rvq_frozen);
 
         var force_save = false;
         if (step1 % cfg.log_interval == 0) {
@@ -613,7 +610,6 @@ pub fn main() !void {
                 model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
                 cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
                 model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-                cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
                 cuda.jepa_infonce_pool_fwd_bwd(
                     cublas, compute_stream, d_pred_ij, d_y_future, null,
                     d_nce_loss, d_nce_acc, d_indoc_acc, d_scratch,
@@ -648,7 +644,6 @@ pub fn main() !void {
             model.horizon_up.fwd(cublas, compute_stream, d_ctx_h, d_hz_up, model.wk.x_bf16, B, cfg.use_bf16);
             cuda.jepa_swiglu_fwd(compute_stream, d_hz_gate, d_hz_up, d_hz_act, @intCast(B * d_ff));
             model.horizon_down.fwd(cublas, compute_stream, d_hz_act, d_pred_ij, model.wk.x_bf16, B, cfg.use_bf16);
-            cuda.jepa_add_inplace(compute_stream, d_pred_ij, d_ctx_i, @intCast(B * D));
             var gen_bytes: [ncm_mod.NcmConcurrent.BLK_LEN]u8 = undefined;
             ncm.sample4StepParallel(cublas, compute_stream, d_pred_ij, &gen_bytes);
             std.debug.print("  [LIVE 4-STEP PARALLEL NCM SAMPLE (held-out FineWeb-Edu)]\n", .{});
@@ -658,7 +653,7 @@ pub fn main() !void {
         }
 
         const preempted = ckpt_mod.stop_requested.load(.seq_cst);
-        if (cli.stage != .bench and (preempted or force_save or step1 % cfg.ckpt_interval == 0 or step1 == total_steps)) {
+        if (cli.stage != .bench and jepa_ok and ncm_ok and (preempted or force_save or step1 % cfg.ckpt_interval == 0 or step1 == total_steps)) {
             const rng_s = if (train_ds) |ds| ds.getRngState() else .{ 0, 0, 0, 0 };
             if (preempted) std.debug.print("\n[signal] Preemption/Ctrl+C — saving JEPA + NCM checkpoints!\n", .{});
             try ckpt_mod.saveAtomicAndBackup(
