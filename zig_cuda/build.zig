@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const cuda_arch = b.option([]const u8, "cuda_arch", "CUDA SM architecture (default: sm_86 for RTX 3090)") orelse "sm_86";
     const cuda_path = b.option([]const u8, "cuda_path", "CUDA toolkit root") orelse "/usr/local/cuda";
+    const ccbin = b.option([]const u8, "ccbin", "Optional host C++ compiler for nvcc (e.g. g++-12)");
 
     const cu_files = [_][]const u8{
         "kernels/elementwise.cu",
@@ -36,6 +37,10 @@ pub fn build(b: *std.Build) void {
             "kernels",
             "-c",
         });
+        if (ccbin) |cc| {
+            nvcc_cmd.addArg("-ccbin");
+            nvcc_cmd.addArg(cc);
+        }
         nvcc_cmd.addArg(std.fmt.allocPrint(b.allocator, "-arch={s}", .{cuda_arch}) catch @panic("OOM"));
         nvcc_cmd.addFileArg(b.path(cu_src));
         nvcc_cmd.addArg("-o");
