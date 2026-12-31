@@ -131,30 +131,32 @@ class _EMACodebook(nn.Module):
             z_q = F.embedding(indices, e_f)  # (N, D)
 
             if self.training:
-                one_hot = F.one_hot(indices, self.codebook_size).float()  # (N, V)
-                counts = one_hot.sum(dim=0)  # (V,)
-                dw = one_hot.T @ z_f  # (V, D)
+                with torch.no_grad():
+                    z_det = z_f.detach()
+                    one_hot = F.one_hot(indices, self.codebook_size).float()  # (N, V)
+                    counts = one_hot.sum(dim=0)  # (V,)
+                    dw = one_hot.T @ z_det  # (V, D)
 
-                self.cluster_size.mul_(self.decay).add_(counts, alpha=1.0 - self.decay)
-                self.embed_avg.mul_(self.decay).add_(dw, alpha=1.0 - self.decay)
+                    self.cluster_size.mul_(self.decay).add_(counts, alpha=1.0 - self.decay)
+                    self.embed_avg.mul_(self.decay).add_(dw, alpha=1.0 - self.decay)
 
-                n_total = self.cluster_size.sum()
-                smoothed = (
-                    (self.cluster_size + self.eps)
-                    / (n_total + self.codebook_size * self.eps)
-                    * n_total
-                )
-                self.embed.copy_(self.embed_avg / smoothed.unsqueeze(-1).clamp(min=1e-6))
+                    n_total = self.cluster_size.sum()
+                    smoothed = (
+                        (self.cluster_size + self.eps)
+                        / (n_total + self.codebook_size * self.eps)
+                        * n_total
+                    )
+                    self.embed.copy_(self.embed_avg / smoothed.unsqueeze(-1).clamp(min=1e-6))
 
-                # Dead-code restart: replace unused codes with random encoder vectors from batch
-                dead = self.cluster_size < 0.5
-                if dead.any() and z_f.shape[0] >= 4:
-                    n_dead = int(dead.sum().item())
-                    rand_idx = torch.randint(0, z_f.shape[0], (n_dead,), device=z.device)
-                    repl = z_f[rand_idx].detach()
-                    self.embed[dead] = repl
-                    self.embed_avg[dead] = repl
-                    self.cluster_size[dead] = 1.0
+                    # Dead-code restart: replace unused codes with random encoder vectors from batch
+                    dead = self.cluster_size < 0.5
+                    if dead.any() and z_det.shape[0] >= 4:
+                        n_dead = int(dead.sum().item())
+                        rand_idx = torch.randint(0, z_det.shape[0], (n_dead,), device=z.device)
+                        repl = z_det[rand_idx]
+                        self.embed[dead] = repl
+                        self.embed_avg[dead] = repl
+                        self.cluster_size[dead] = 1.0
 
             commit_loss = F.mse_loss(z_f, z_q.detach())
             z_q_ste = z_f + (z_q - z_f).detach()
