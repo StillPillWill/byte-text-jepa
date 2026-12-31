@@ -437,3 +437,82 @@ void jepa_hnet_pack_bwd(
     cudaMemsetAsync(dh_byte, 0, (size_t)B * L * D * sizeof(float), s);
     k_hnet_pack_bwd<<<B * K_cap, 128, 0, s>>>(dpacked_h, chunk_ends, valid_mask, dh_byte, B, L, D, K_cap);
 }
+
+/* Exact backward of k_cosine_router_probs_w32: dprobs (B, L) -> d_rq (B, L, D), d_rk (B, L, D)
+ * p_t = 0.5 * (1 - q_hat_t . k_hat_{t-1})  =>  dp/dsim = -0.5
+ * dL/dq_t     = (-0.5 * dprobs[t]) * (k_hat_{t-1} - sim_t * q_hat_t) / ||q_t||
+ * dL/dk_{t-1} = (-0.5 * dprobs[t]) * (q_hat_t     - sim_t * k_hat_{t-1}) / ||k_{t-1}||
+ */
+__global__ void k_cosine_router_bwd_w32(
+    const float* __restrict__ dprobs,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    float* __restrict__ dq,
+    float* __restrict__ dk,
+    int B, int L, int D
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int bl = blockIdx.x * 4 + wid;
+    if (bl >= B * L) return;
+    int t = bl % L;
+    if (t == 0 || t == L - 1) return;
+
+    float dsim = -0.5f * dprobs[bl];
+    if (dsim == 0.0f) return;
+
+    int D4 = D >> 2;
+    const float4* qt = reinterpret_cast<const float4*>(q + (size_t)bl * D);
+    const float4* km1 = reinterpret_cast<const float4*>(k + (size_t)(bl - 1) * D);
+
+    float nq = 0.0f, nk = 0.0f, dot = 0.0f;
+    for (int i = lane; i < D4; i += 32) {
+        float4 qv = qt[i], kv = km1[i];
+        nq += qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w;
+        nk += kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w;
+        dot += qv.x*kv.x + qv.y*kv.y + qv.z*kv.z + qv.w*kv.w;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        nq += __shfl_xor_sync(0xffffffffu, nq, off);
+        nk += __shfl_xor_sync(0xffffffffu, nk, off);
+        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    }
+
+    float inv_q = rsqrtf(nq + 1e-12f);
+    float inv_k = rsqrtf(nk + 1e-12f);
+    float sim = dot * inv_q * inv_k;
+
+    float4* dqt = reinterpret_cast<float4*>(dq + (size_t)bl * D);
+    float4* dkm1 = reinterpret_cast<float4*>(dk + (size_t)(bl - 1) * D);
+    for (int i = lane; i < D4; i += 32) {
+        float4 qv = qt[i], kv = km1[i];
+        float4 qh = make_float4(qv.x*inv_q, qv.y*inv_q, qv.z*inv_q, qv.w*inv_q);
+        float4 kh = make_float4(kv.x*inv_k, kv.y*inv_k, kv.z*inv_k, kv.w*inv_k);
+        float4 gq = make_float4(
+            dsim * (kh.x - sim * qh.x) * inv_q,
+            dsim * (kh.y - sim * qh.y) * inv_q,
+            dsim * (kh.z - sim * qh.z) * inv_q,
+            dsim * (kh.w - sim * qh.w) * inv_q
+        );
+        float4 gk = make_float4(
+            dsim * (qh.x - sim * kh.x) * inv_k,
+            dsim * (qh.y - sim * kh.y) * inv_k,
+            dsim * (qh.z - sim * kh.z) * inv_k,
+            dsim * (qh.w - sim * kh.w) * inv_k
+        );
+        dqt[i] = gq;
+        dkm1[i] = gk;
+    }
+}
+
+void jepa_cosine_router_bwd(
+    jepa_stream_t stream,
+    const float* dprobs, const float* rq, const float* rk,
+    float* d_rq, float* d_rk, int B, int L, int D_byte
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaMemsetAsync(d_rq, 0, (size_t)B * L * D_byte * sizeof(float), s);
+    cudaMemsetAsync(d_rk, 0, (size_t)B * L * D_byte * sizeof(float), s);
+    k_cosine_router_bwd_w32<<<(B * L + 3) / 4, 128, 0, s>>>(dprobs, rq, rk, d_rq, d_rk, B, L, D_byte);
+}

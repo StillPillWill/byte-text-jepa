@@ -169,6 +169,11 @@ pub extern "c" fn jepa_hnet_pack_bwd(
     dh_byte: [*]f32, B: c_int, L: c_int, D: c_int, K_cap: c_int,
 ) void;
 
+pub extern "c" fn jepa_cosine_router_bwd(
+    stream: Stream, dprobs: [*]const f32, rq: [*]const f32, rk: [*]const f32,
+    d_rq: [*]f32, d_rk: [*]f32, B: c_int, L: c_int, D_byte: c_int,
+) void;
+
 pub extern "c" fn jepa_router_ratio_loss_bwd(
     stream: Stream, probs: [*]const f32, bmask: [*]const u8,
     dprobs: [*]f32, out_loss: [*]f32, scratch_2f: [*]f32,

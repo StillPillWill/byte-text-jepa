@@ -202,6 +202,12 @@ JEPA_API void jepa_hnet_pack_bwd(
     float* dh_byte, int B, int L, int D, int K_cap
 );
 
+JEPA_API void jepa_cosine_router_bwd(
+    jepa_stream_t stream,
+    const float* dprobs, const float* rq, const float* rk,
+    float* d_rq, float* d_rk, int B, int L, int D_byte
+);
+
 JEPA_API void jepa_router_ratio_loss_bwd(
     jepa_stream_t stream,
     const float* probs, const uint8_t* bmask,
