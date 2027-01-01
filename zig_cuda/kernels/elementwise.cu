@@ -1125,3 +1125,49 @@ void jepa_scatter_add_block_slice(jepa_stream_t stream, const float* grad, float
     int total = B * D;
     k_scatter_add_block_slice<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(grad, dh_blocks, B, M, D, blk_idx, scale);
 }
+
+/* Hard Dynamic Gradient-Norm Dominance Clamp (Zero CPU Sync!):
+ *   jepa_grad += min(req_scale, max_ratio * ||jepa_grad|| / ||dec_grad||) * dec_grad
+ *   Mathematically guarantees ||dec_contrib|| <= max_ratio * ||jepa_grad|| at every step! */
+__global__ void k_clamped_grad_add_f4(
+    float* __restrict__ jepa_grad,
+    const float* __restrict__ dec_grad,
+    const float* __restrict__ jepa_norm_sq,
+    const float* __restrict__ dec_norm_sq,
+    int n, float req_scale, float max_ratio
+) {
+    float n_j = sqrtf(fmaxf(*jepa_norm_sq, 0.0f));
+    float n_d = sqrtf(fmaxf(*dec_norm_sq, 0.0f));
+    float eff = 0.0f;
+    if (n_d > 1e-8f && n_j > 0.0f && req_scale > 0.0f) {
+        float cap = (max_ratio * n_j) / n_d;
+        eff = (req_scale < cap) ? req_scale : cap;
+    }
+    if (eff <= 0.0f) return;
+    int n4 = n >> 2;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4 jv = reinterpret_cast<float4*>(jepa_grad)[i];
+        float4 dv = reinterpret_cast<const float4*>(dec_grad)[i];
+        jv.x += eff * dv.x; jv.y += eff * dv.y; jv.z += eff * dv.z; jv.w += eff * dv.w;
+        reinterpret_cast<float4*>(jepa_grad)[i] = jv;
+    }
+    int tail = n4 << 2;
+    if (blockIdx.x == 0 && threadIdx.x < (n - tail)) {
+        int idx = tail + threadIdx.x;
+        jepa_grad[idx] += eff * dec_grad[idx];
+    }
+}
+
+void jepa_clamped_grad_add(
+    jepa_stream_t stream,
+    float* jepa_grad, const float* dec_grad,
+    const float* jepa_norm_sq, const float* dec_norm_sq,
+    int n, float req_scale, float max_ratio
+) {
+    int blocks = ((n >> 2) + 255) / 256;
+    if (blocks < 1) blocks = 1;
+    k_clamped_grad_add_f4<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        jepa_grad, dec_grad, jepa_norm_sq, dec_norm_sq, n, req_scale, max_ratio
+    );
+}

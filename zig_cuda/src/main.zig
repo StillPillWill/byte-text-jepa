@@ -494,10 +494,10 @@ pub fn main() !void {
 
             // --- D. ONLINE 16L BACKBONE + H-NET ROUTER + 2L BYTE FRONT-END BACKPROP ONLY (NO Target BWD!) ---
             cuda.jepa_causal_block_pool_bwd(compute_stream, d_dh_blocks, d_chunk_ends, d_valid, d_dh_online, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
-            // Update dechunk_proj.dw & skip_proj.dw (and accumulate into JEPA ONLY if eff_dec_gw > 0!)
+            // Update dechunk_proj.dw & skip_proj.dw (and accumulate into JEPA ONLY if eff_dec_gw > 0, hard-clamped <= 20% of JEPA grad!)
             hnet_dec.accumulateIntoJepa(
                 cublas, compute_stream, d_h_online, d_h_byte, d_chunk_ends, d_valid, d_probs,
-                d_dh_online, null, eff_dec_gw,
+                d_dh_online, null, model.wk.d_sub, eff_dec_gw,
             );
             model.backwardBackboneOnline(cublas, compute_stream, d_valid, d_dh_online, d_inv_rms_on, B, K_cap);
             model.chunk_proj.bwd(cublas, compute_stream, d_packed, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
@@ -505,7 +505,7 @@ pub fn main() !void {
             if (eff_dec_gw > 0.0) {
                 hnet_dec.accumulateIntoJepa(
                     cublas, compute_stream, d_h_online, d_h_byte, d_chunk_ends, d_valid, d_probs,
-                    null, d_dh_byte, eff_dec_gw,
+                    null, d_dh_byte, d_dh_router_tmp, eff_dec_gw,
                 );
             }
 

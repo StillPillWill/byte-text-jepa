@@ -387,6 +387,13 @@ JEPA_API void jepa_selective_byte_ce_fwd_bwd(
     int B, int L, float loss_scale, float aux_w, float abstain_tau
 );
 
+JEPA_API void jepa_clamped_grad_add(
+    jepa_stream_t stream,
+    float* jepa_grad, const float* dec_grad,
+    const float* jepa_norm_sq, const float* dec_norm_sq,
+    int n, float req_scale, float max_ratio
+);
+
 #ifdef __cplusplus
 }
 #endif
