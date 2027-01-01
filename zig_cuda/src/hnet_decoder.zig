@@ -233,13 +233,11 @@ pub const HNetRevDecoder = struct {
         const rows = B * L;
         var met = HNetDecMetrics{};
 
-        // 1. Causal Dechunk: project JEPA concepts (768 -> 384) & optional byte skip (50% skip-drop forces decoder to rely on JEPA!)
+        // 1. Causal Dechunk: PURE JEPA ONLY (ZERO h_byte bypass, ZERO leakage around JEPA!)
+        _ = h_byte;
+        _ = drop_skip;
         self.dechunk_proj.fwd(cublas, s, h_online, self.d_z_chunks, self.sc.x_bf16, B * K_cap, self.use_bf16);
-        if (drop_skip) {
-            cuda.memsetZero(self.d_h_skip, rows * D_DEC * @sizeOf(f32), s);
-        } else {
-            self.skip_proj.fwd(cublas, s, h_byte, self.d_h_skip, self.sc.x_bf16, rows, self.use_bf16);
-        }
+        cuda.memsetZero(self.d_h_skip, rows * D_DEC * @sizeOf(f32), s);
         cuda.jepa_hnet_dechunk_causal_fwd(
             s, self.d_z_chunks, chunk_ends, valid_mask, probs, self.d_h_skip, self.layer_inputs[0],
             @intCast(B), @intCast(L), @intCast(K_cap), D_DEC,
@@ -313,37 +311,15 @@ pub const HNetRevDecoder = struct {
         jepa_grad_scale: f32,
         drop_skip: bool,
     ) void {
-        const rows = self.B * self.L;
         const rows_k = self.B * self.K_cap;
         const max_ratio: f32 = 0.20; // Hard rule: decoder signal <= 20% of JEPA's own signal!
-        cuda.memsetZero(self.d_dh_skip, rows * D_DEC * @sizeOf(f32), s);
+        _ = h_byte;
+        _ = dh_byte_inout;
+        _ = drop_skip;
         cuda.jepa_hnet_dechunk_causal_bwd(
-            s, self.d_dh, chunk_ends, valid_mask, probs, self.d_dz_chunks, self.d_dh_skip,
-            @intCast(self.B), @intCast(self.L), @intCast(self.K_cap), D_DEC, 1.0,
+            s, self.d_dh, chunk_ends, valid_mask, probs, self.d_dz_chunks, null,
+            @intCast(self.B), @intCast(self.L), @intCast(self.K_cap), D_DEC, 0.0,
         );
-        // Always update skip_proj.dw ONCE (scale=1.0) when skip wasn't dropped; clamp dx <= 20% of JEPA's dh_byte!
-        if (!drop_skip) {
-            if (dh_byte_inout != null and jepa_grad_scale > 0.0) {
-                const tmp = tmp_grad_buf.?;
-                const n_b: c_int = @intCast(rows * D_BYTE_IN);
-                if (self.use_bf16) {
-                    cuda.jepa_cast_f32_to_bf16(s, h_byte, self.sc.x_bf16, n_b);
-                    cuda.jepa_cast_f32_to_bf16(s, self.d_dh_skip, self.sc.dy_bf16, @intCast(rows * D_DEC));
-                    _ = cuda.jepa_gemm_bf16_f32out(cublas, s, 1, 0, D_BYTE_IN, D_DEC, @intCast(rows), 1.0, self.sc.x_bf16, self.sc.dy_bf16, 1.0, self.skip_proj.dw);
-                    _ = cuda.jepa_gemm_bf16_f32out(cublas, s, 0, 1, @intCast(rows), D_BYTE_IN, D_DEC, 1.0, self.sc.dy_bf16, self.skip_proj.w_bf16, 0.0, tmp);
-                } else {
-                    _ = cuda.jepa_gemm_f32(cublas, s, 1, 0, D_BYTE_IN, D_DEC, @intCast(rows), 1.0, h_byte, self.d_dh_skip, 1.0, self.skip_proj.dw);
-                    _ = cuda.jepa_gemm_f32(cublas, s, 0, 1, @intCast(rows), D_BYTE_IN, D_DEC, 1.0, self.d_dh_skip, self.skip_proj.w, 0.0, tmp);
-                }
-                cuda.memsetZero(self.d_jepa_nsq, @sizeOf(f32), s);
-                cuda.memsetZero(self.d_norm_sq, @sizeOf(f32), s);
-                cuda.jepa_grad_norm_sq_accum(s, dh_byte_inout.?, self.d_jepa_nsq, null, n_b);
-                cuda.jepa_grad_norm_sq_accum(s, tmp, self.d_norm_sq, null, n_b);
-                cuda.jepa_clamped_grad_add(s, dh_byte_inout.?, tmp, self.d_jepa_nsq, self.d_norm_sq, n_b, jepa_grad_scale, max_ratio);
-            } else if (jepa_grad_scale == 0.0) {
-                self.skip_proj.bwd(cublas, s, h_byte, self.d_dh_skip, null, self.sc.x_bf16, self.sc.dy_bf16, rows, self.use_bf16);
-            }
-        }
 
         // Always update dechunk_proj.dw ONCE (scale=1.0); clamp dx <= 20% of JEPA's dh_online!
         if (dh_online_inout != null and jepa_grad_scale > 0.0) {
@@ -381,16 +357,15 @@ pub const HNetRevDecoder = struct {
         const L = self.L;
         const K_cap = self.K_cap;
         const rows = B * L;
+        // Pure JEPA decoding: ZERO h_byte bypass!
+        _ = h_byte;
+        _ = zero_skip;
         if (zero_jepa) {
             cuda.memsetZero(self.d_z_chunks, B * K_cap * D_DEC * @sizeOf(f32), s);
         } else {
             self.dechunk_proj.fwd(cublas, s, h_online, self.d_z_chunks, self.sc.x_bf16, B * K_cap, self.use_bf16);
         }
-        if (zero_skip) {
-            cuda.memsetZero(self.d_h_skip, rows * D_DEC * @sizeOf(f32), s);
-        } else {
-            self.skip_proj.fwd(cublas, s, h_byte, self.d_h_skip, self.sc.x_bf16, rows, self.use_bf16);
-        }
+        cuda.memsetZero(self.d_h_skip, rows * D_DEC * @sizeOf(f32), s);
         cuda.jepa_hnet_dechunk_causal_fwd(s, self.d_z_chunks, chunk_ends, valid_mask, probs, self.d_h_skip, self.layer_inputs[0], @intCast(B), @intCast(L), @intCast(K_cap), D_DEC);
         for (0..NUM_LAYERS) |l| {
             const kv_h = if (self.layers[l].is_qsa) H_KV_DEC else H_DEC;
@@ -427,8 +402,9 @@ pub const HNetRevDecoder = struct {
         probs: [*]const f32, h_byte: [*]const f32, L_cur: usize, K_cur: usize,
         temp: f32, rand: std.Random,
     ) struct { byte: u8, conf: f32 } {
+        _ = h_byte;
         self.dechunk_proj.fwd(cublas, s, h_online, self.d_z_chunks, self.sc.x_bf16, K_cur, self.use_bf16);
-        self.skip_proj.fwd(cublas, s, h_byte, self.d_h_skip, self.sc.x_bf16, L_cur, self.use_bf16);
+        cuda.memsetZero(self.d_h_skip, L_cur * D_DEC * @sizeOf(f32), s);
         cuda.jepa_hnet_dechunk_causal_fwd(s, self.d_z_chunks, chunk_ends, valid_mask, probs, self.d_h_skip, self.layer_inputs[0], 1, @intCast(L_cur), @intCast(K_cur), D_DEC);
         for (0..NUM_LAYERS) |l| {
             const kv_h = if (self.layers[l].is_qsa) H_KV_DEC else H_DEC;
