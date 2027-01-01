@@ -650,7 +650,7 @@ pub fn main() !void {
             const val_no_jepa = hnet_dec.evalBatchAblated(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0], true, false);
             const val_jepa_only = hnet_dec.evalBatchAblated(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0], false, true);
             const jepa_bpb_gain = val_no_jepa.dec_bpb - val_dec.dec_bpb;
-            std.debug.print("  [VAL held-out] step {d} | val_nce={d:.4} val_ret240_h1={d:.3} val_indoc_h1={d:.3} | val_dec_bpb={d:.3} (noJEPA={d:.3} gain={d:+.3} jepaOnly={d:.3}) sel={d:.3} cmt={d:.0}%\n", .{
+            std.debug.print("  [VAL held-out] step {d} | val_nce={d:.4} val_ret240_h1={d:.3} val_indoc_h1={d:.3} | val_dec_bpb={d:.3} (noJEPA={d:.3} gain={d:.3} jepaOnly={d:.3}) sel={d:.3} cmt={d:.0}%\n", .{
                 step1, val_nce, val_acc, val_indoc, val_dec.dec_bpb, val_no_jepa.dec_bpb, jepa_bpb_gain, val_jepa_only.dec_bpb, val_dec.sel_bpb, val_dec.commit_rate * 100.0,
             });
             const vline = std.fmt.bufPrint(&log_buf, "{{\"step\":{d},\"val/nce\":{d:.6},\"val/zo_ret_h1\":{d:.4},\"val/indoc_h1\":{d:.4},\"val/dec_bpb\":{d:.4},\"val/zero_jepa_bpb\":{d:.4},\"val/jepa_bpb_gain\":{d:.4},\"val/jepa_only_bpb\":{d:.4},\"val/sel_bpb\":{d:.4},\"val/commit_rate\":{d:.4}}}\n", .{
