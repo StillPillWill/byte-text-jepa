@@ -53,9 +53,9 @@ def main() -> None:
             "arch": "v5.1 EMA Multi-Horizon Byte-JEPA (124.4M) + Reversed H-Net 4L DeltaNet Adaptive Decoder (3.97M)",
             "dataset": "FineWeb-Edu (12.0 GB raw UTF-8 bytes)",
             "seq_len": 2048,
-            "blocks": "16 x 128B (1n/2n/4n/8n, 240-pool hard negs)",
+            "targets": "swept prefix-inclusive EMA targets, n log-uniform 128-1024 B, loss 1-cos(LN)",
             "qsa_scale": "sqrt(32) = 5.6569 (RMSNorm QK-Norm parity)",
-            "decoder": "Causal H-Net Dechunker + 4L DeltaNet (d=256) + Selective Commit Gate (tau=1.80, aux_w=0.25)",
+            "decoder": "state-only: y_hat(t+128) -> 16 slots x 8 bytes, 2+2 hybrid layers (d=384)",
             "start_step": args.min_step,
         },
     )
@@ -63,9 +63,9 @@ def main() -> None:
     # Clean dashboard metric definitions (auto-summary min/max in W&B UI)
     wandb.define_metric("global_step")
     wandb.define_metric("*", step_metric="global_step")
-    for k in ("dec/bpb", "dec/sel_bpb", "val/dec_bpb", "val/sel_bpb", "loss/nce", "val/nce"):
+    for k in ("val/bpb", "val/span_bpb", "dec/bpb_train", "loss/jepa", "val/jepa_loss"):
         wandb.define_metric(k, summary="min")
-    for k in ("diag/zo_ret_h1", "diag/indoc_h1", "val/zo_ret_h1", "val/indoc_h1", "dec/commit_rate", "val/commit_rate"):
+    for k in ("val/forecast_gain", "collapse/eff_rank", "sens/ratio"):
         wandb.define_metric(k, summary="max")
 
     path = Path(args.jsonl)

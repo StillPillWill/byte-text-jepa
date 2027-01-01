@@ -6,7 +6,7 @@ const cuda = @import("cuda.zig");
 pub const CheckpointHeader = extern struct {
     magic: [8]u8 = .{ 'J', 'E', 'P', 'A', 'Z', 'I', 'G', '4' },
     version: u32 = 4,
-    stage: u32 = 0, // 0=jepa, 1=ncm_rvq, 2=ncm_gen
+    stage: u32 = 0, // 0 = jepa (header field kept for format compatibility)
     step: u64 = 0,
     d_model: u32 = 0,
     num_layers: u32 = 0,
@@ -127,6 +127,67 @@ pub fn pullLatestFromGDrive(allocator: std.mem.Allocator, ckpt_dir: []const u8, 
     }
     allocator.free(local_path);
     return null;
+}
+
+/// EMA target weights sidecar (`jepa_ema_latest.bin`). The main checkpoint only holds online weights + optimizer.
+pub const EmaSidecarHeader = extern struct {
+    magic: [8]u8 = .{ 'J', 'E', 'P', 'A', 'E', 'M', 'A', '1' },
+    step: u64,
+    weight_floats: u64,
+};
+
+pub fn saveEmaSidecar(
+    allocator: std.mem.Allocator,
+    ckpt_dir: []const u8,
+    step: usize,
+    d_ema: [*]const f32,
+    weight_floats: usize,
+    stream: cuda.Stream,
+) !void {
+    try std.fs.cwd().makePath(ckpt_dir);
+    const h_ema = try allocator.alloc(f32, weight_floats);
+    defer allocator.free(h_ema);
+    cuda.memcpyD2H(h_ema.ptr, d_ema, weight_floats * @sizeOf(f32), stream);
+    cuda.sync(stream);
+
+    const dst = try std.fmt.allocPrint(allocator, "{s}/jepa_ema_latest.bin", .{ckpt_dir});
+    defer allocator.free(dst);
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{dst});
+    defer allocator.free(tmp);
+    {
+        const f = try std.fs.cwd().createFile(tmp, .{});
+        defer f.close();
+        const header = EmaSidecarHeader{ .step = @intCast(step), .weight_floats = @intCast(weight_floats) };
+        try f.writeAll(std.mem.asBytes(&header));
+        try f.writeAll(std.mem.sliceAsBytes(h_ema));
+    }
+    try std.fs.cwd().rename(tmp, dst);
+}
+
+/// Loads the EMA sidecar only if magic, size and step all match the online checkpoint being resumed.
+pub fn loadEmaSidecar(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    d_ema: [*]f32,
+    expected_w: usize,
+    expected_step: u64,
+    stream: cuda.Stream,
+) !void {
+    const f = try std.fs.cwd().openFile(path, .{});
+    defer f.close();
+
+    var header: EmaSidecarHeader = undefined;
+    if ((try f.readAll(std.mem.asBytes(&header))) != @sizeOf(EmaSidecarHeader)) return error.InvalidEmaHeader;
+    if (!std.mem.eql(u8, &header.magic, "JEPAEMA1")) return error.BadEmaMagic;
+    if (header.weight_floats != expected_w) return error.EmaSizeMismatch;
+    if ((try f.getEndPos()) != @sizeOf(EmaSidecarHeader) + expected_w * @sizeOf(f32)) return error.EmaSizeMismatch;
+    if (header.step != expected_step) return error.EmaStepMismatch;
+
+    const h_ema = try allocator.alloc(f32, expected_w);
+    defer allocator.free(h_ema);
+    if ((try f.readAll(std.mem.sliceAsBytes(h_ema))) != expected_w * @sizeOf(f32)) return error.TruncatedEmaSidecar;
+    cuda.memcpyH2D(d_ema, h_ema.ptr, expected_w * @sizeOf(f32), stream);
+    cuda.sync(stream);
 }
 
 pub fn loadIntoDevice(

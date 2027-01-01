@@ -2,9 +2,6 @@ const std = @import("std");
 
 pub const TrainStage = enum {
     jepa,
-    ncm_rvq,
-    ncm_gen,
-    all,
     bench,
     profile,
 };
@@ -30,39 +27,34 @@ pub const ModelConfig = struct {
     qsa_kv_heads: usize = 6, // 4:1 GQA
     ffn_hidden: usize = 2048, // multiple of 128 for Tensor Cores
 
-    // Zero-overlap multi-block Siamese InfoNCE + light VICReg floor
     seq_len: usize = 2048,
-    num_blocks: usize = 16, // 16 x 128B blocks -> 1n, 2n, 4n, 8n (128B..1024B) zero-overlap!
     batch_size: usize = 16, // 16 x 8 grad_accum = 128 docs/step (262 KB/step)
     grad_accum: usize = 8,
-    temp: f32 = 0.10,
-    cosine_weight: f32 = 0.15,
-    vicreg_var_weight: f32 = 0.10,
-    vicreg_cov_weight: f32 = 0.015,
     ratio_loss_weight: f32 = 0.30,
+    // D13 (revised 2027-01-01): VICReg on the online states s(t), all valid chunks of the micro-batch.
+    // The diag run showed the online encoder collapsing first (predictor -> average target); this rules it out.
+    // VICReg paper ratios (inv : var : cov = 25 : 25 : 1), with the ln-cos loss as the invariance term.
+    vicreg_var_weight: f32 = 1.0,
+    vicreg_cov_weight: f32 = 0.04,
+    // Predictor (horizon_gate/up/down) learning rate = base LR x this. BYOL/DirectPred-style JEPAs train the
+    // predictor faster than the encoder so it tracks the current encoder; hot-swappable, set from the live run.
+    pred_lr_mult: f32 = 1.0,
     ema_decay: f32 = 0.992,
-    ncm_grad_weight: f32 = 0.35, // joint-grad flow from concurrent NCM -> JEPA backbone (hot-swappable!)
+    // D11: scales the decoder's gradient into the JEPA (predictor + encoder). 0 = stop-gradient (default).
+    dec_grad_weight: f32 = 0.0,
 
-    // =========================================================================
-    // Phase 2: Scaled-Up Multiscale NCM Decoder (~70.5M params, ~12x v0.1!)
-    //   Combined system: 122.2M JEPA + 70.5M NCM = ~192.7M params
-    // =========================================================================
-    // Stage 2A: 4-Scale Residual VQ-VAE (strides = 16, 8, 4, 1)
-    d_vae: usize = 512,
-    rvq_codebook_size: usize = 2048,
-    rvq_num_scales: usize = 4,
-    rvq_strides: [4]usize = .{ 16, 8, 4, 1 },
-    rvq_ema_decay: f32 = 0.99,
-    rvq_commit_weight: f32 = 0.25,
-    rvq_steps: usize = 8000,
+    // D8/D9/P5 swept targets (phase 1: horizon capped inside the window).
+    ctx_lo: usize = 768, // contexts are router chunk ends in [ctx_lo, ctx_hi] (bytes)
+    ctx_hi: usize = 1024,
+    n_min: usize = 128, // horizon floor (bytes)
+    n_max: usize = 1024, // horizon cap (bytes)
+    ctx_per_row: usize = 16, // context positions sampled per window (was 4: <1% of chunks got a gradient; 16 costs ~1% step time)
+    tgt_per_ctx: usize = 8, // targets per context, log-uniform in n
+    horizon_amp: f32 = 1.0, // amplitude of the sinusoidal log-n horizon features
 
-    // Stage 2B: 10-Layer Block-Causal Next-Scale Parallel Transformer
-    d_ncm: usize = 768,
-    ncm_layers: usize = 10,
-    ncm_heads: usize = 24, // 24 * 32 = 768
-    ncm_kv_heads: usize = 8, // 3:1 GQA
-    ncm_ffn_hidden: usize = 2048,
-    ncm_steps: usize = 20000,
+    // D5/D12 state-only decoder.
+    dec_span: usize = 128, // bytes decoded from y_hat(t + dec_span)
+    emit_eps: f32 = 0.5, // P4: emit the longest run whose summed doubt sum(1 - p_i) stays <= emit_eps
 
     // =========================================================================
     // Full Training Run Schedule, Stability & Persistence
@@ -79,30 +71,12 @@ pub const ModelConfig = struct {
     log_interval: usize = 10,
     eval_interval: usize = 250,
     ckpt_interval: usize = 500, // frequent Google Drive checkpoints!
-    keep_ckpts: usize = 3,
-
-    pub fn blockLen(self: ModelConfig) usize {
-        return self.seq_len / self.num_blocks;
-    }
 
     pub fn kCap(self: ModelConfig) usize {
         // ~6 B/c -> ~171 chunks for 1024B (cap 208), ~341 for 2048B (cap 416); mult of 4!
         if (self.seq_len == 1024) return 208;
         if (self.seq_len == 2048) return 416;
         return @max(64, self.seq_len / 4);
-    }
-
-    pub fn kTgt(self: ModelConfig) usize {
-        // Each 128B future block at ~6 B/c is ~21 chunks; 32 gives +50% headroom (cuts target FLOPs 2x!)
-        return @max(24, self.blockLen() / 4);
-    }
-
-    pub fn ncmTotalScaleTokens(self: ModelConfig) usize {
-        var total: usize = 0;
-        for (0..self.rvq_num_scales) |s| {
-            total += self.seq_len / self.rvq_strides[s];
-        }
-        return total;
     }
 
     pub fn paramCountJepa(self: ModelConfig) usize {
@@ -118,23 +92,8 @@ pub const ModelConfig = struct {
         const qsa_mix = self.d_model * (2 * self.d_model + 2 * self.qsa_kv_heads * self.head_dim);
         const backbone = n_delta * (delta_mix + ffn) + n_qsa * (qsa_mix + ffn);
 
-        const horizon = 2 * self.d_model * self.ffn_hidden + self.num_blocks * self.d_model;
+        const horizon = 2 * self.d_model * self.ffn_hidden + 16 * self.d_model;
         return emb + byte_total + backbone + horizon;
-    }
-
-    pub fn paramCountNcm(self: ModelConfig) usize {
-        // Stage 2A RVQ-VAE: encoder + decoder conv stacks + 4 codebooks + byte head
-        const rvq_codebooks = self.rvq_num_scales * self.rvq_codebook_size * self.d_vae;
-        const rvq_convs = 16 * self.d_vae * self.d_vae * 3 + self.vocab_size * self.d_vae * 2;
-        const rvq_total = rvq_codebooks + rvq_convs;
-
-        // Stage 2B Next-Scale Parallel Transformer
-        const ncm_ffn = 3 * self.d_ncm * self.ncm_ffn_hidden;
-        const ncm_attn = self.d_ncm * (2 * self.d_ncm + 2 * self.ncm_kv_heads * self.head_dim);
-        const ncm_heads = 2 * self.rvq_codebook_size * self.d_ncm + self.d_model * self.d_ncm;
-        const gen_total = self.ncm_layers * (ncm_attn + ncm_ffn) + ncm_heads;
-
-        return rvq_total + gen_total;
     }
 
     /// Linear warmup + cosine decay schedule.
@@ -155,22 +114,20 @@ pub const ModelConfig = struct {
         return 0.85 + 0.10 * frac;
     }
 
-    /// Default 190M RTX 3090 full run (~122M JEPA + ~70M NCM = ~192M total)
+    /// Default 190M preset (124M JEPA + 7.4M state decoder)
     pub fn rtx3090Full190M() ModelConfig {
         return .{};
     }
 
-    /// Leaner 140M preset (12L d=768 JEPA ~94M + 8L d=768 NCM ~54M = ~148M total)
+    /// Leaner preset: 12-layer backbone
     pub fn rtx3090Medium140M() ModelConfig {
         var c = ModelConfig{};
         c.num_layers = 12;
-        c.ncm_layers = 8;
         c.steps = 20000;
-        c.ncm_steps = 15000;
         return c;
     }
 
-    /// Fast smoke-test preset (8L d=256 JEPA ~7M + 4L d=256 NCM ~6M)
+    /// Fast smoke-test preset (8L d=256 JEPA)
     pub fn smallSmoke() ModelConfig {
         return .{
             .d_byte = 128,
@@ -182,20 +139,13 @@ pub const ModelConfig = struct {
             .qsa_kv_heads = 2,
             .ffn_hidden = 688,
             .seq_len = 512,
-            .num_blocks = 4,
+            .ctx_lo = 128,
+            .ctx_hi = 256,
+            .n_max = 256,
             .batch_size = 32,
             .grad_accum = 2,
-            .d_vae = 256,
-            .rvq_codebook_size = 512,
-            .d_ncm = 256,
-            .ncm_layers = 4,
-            .ncm_heads = 8,
-            .ncm_kv_heads = 2,
-            .ncm_ffn_hidden = 688,
             .steps = 3000,
             .warmup_steps = 100,
-            .rvq_steps = 1000,
-            .ncm_steps = 2000,
             .muon_lr = 0.008,
         };
     }

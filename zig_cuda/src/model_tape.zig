@@ -211,10 +211,21 @@ pub const LayerFwdCache = struct {
     lse: [*]f32,
     ff_gate: [*]f32,
     ff_up: [*]f32,
+    // FFN recompute: gate/up are not stored; forward writes them to the scratch d_gate/d_up and backward recomputes
+    // them from x_norm2_bf16 (same BF16 input, same GEMM -> same values). Saves 2 x rows x d_ff floats per layer.
+    ffn_recompute: bool = false,
 
     pub fn init(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool) LayerFwdCache {
+        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, false);
+    }
+
+    pub fn initRecompute(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool) LayerFwdCache {
+        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, true);
+    }
+
+    fn initEx(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool, recompute: bool) LayerFwdCache {
         const rd = max_rows * d_model;
-        const rff = max_rows * d_ff;
+        const rff = if (recompute) 1 else max_rows * d_ff;
         const bh_l = max_rows * num_heads;
         const kv_rd = max_rows * kv_heads * 32;
         return .{
@@ -240,6 +251,7 @@ pub const LayerFwdCache = struct {
             .lse = a.alloc(f32, if (is_qsa) bh_l else 1),
             .ff_gate = a.alloc(f32, rff),
             .ff_up = a.alloc(f32, rff),
+            .ffn_recompute = recompute,
         };
     }
 };
@@ -271,6 +283,21 @@ pub const LayerScratch = struct {
     d_b_blh: [*]f32,
     d_qkv_conv: [*]f32,
     d_qkv_raw: [*]f32,
+    // Score-matrix scratch for the GEMM attention (attn_gemm.cu): attn_cap floats each. null = use the reference kernels.
+    attn_s: ?[*]f32 = null,
+    attn_ds: ?[*]f32 = null,
+    attn_cap: usize = 0,
+
+    /// Gives this scratch its own arena for the GEMM attention's score matrices (cap floats each).
+    /// With --attn-ref nothing is allocated (same memory footprint as before the GEMM path existed).
+    pub fn addAttn(self: *LayerScratch, cap: usize) cuda.DeviceArena {
+        if (attn_use_ref) return cuda.DeviceArena.init(4096);
+        var a = cuda.DeviceArena.init(2 * cap * @sizeOf(f32) + 4096);
+        self.attn_s = a.alloc(f32, cap);
+        self.attn_ds = a.alloc(f32, cap);
+        self.attn_cap = cap;
+        return a;
+    }
 
     pub fn init(a: *cuda.DeviceArena, max_rows: usize, d_model: usize, d_ff: usize, num_heads: usize) LayerScratch {
         const rd = max_rows * d_model;
@@ -308,6 +335,16 @@ pub const LayerScratch = struct {
         };
     }
 };
+
+/// --attn-ref: run attention on the reference kernels (qsa_attn.cu) instead of the GEMM path, for A/B timing.
+pub var attn_use_ref: bool = false;
+/// Diagnostics (--diag-dir): called with each layer's input/output activations. tag: 'b' online bytes, 'B' EMA bytes,
+/// 'o' online backbone, 'e' EMA backbone; l = 0 is the layer stack's input, l = i + 1 the output of layer i.
+pub var diag_hook: ?*const fn (tag: u8, l: usize, x: [*]const f32) void = null;
+
+fn useGemmAttn(sc: LayerScratch, B: usize, H: usize, L: usize) bool {
+    return !attn_use_ref and sc.attn_s != null and L <= 1024 and B * H * L * L <= sc.attn_cap;
+}
 
 pub const HybridLayer = struct {
     is_qsa: bool,
@@ -412,8 +449,12 @@ pub const HybridLayer = struct {
         B: usize, L: usize, D: usize, d_ff: usize, H: usize, H_kv: usize, use_bf16: bool, save_ckpts: bool,
     ) void {
         const rows = B * L;
-        cuda.jepa_rmsnorm_fwd(s, x_in, self.norm1.w, sc.norm_tmp, c.inv_rms1, @intCast(rows), @intCast(D), 1e-6);
-        cuda.jepa_cast_f32_to_bf16(s, sc.norm_tmp, c.x_norm1_bf16, @intCast(rows * D));
+        if (use_bf16) {
+            cuda.jepa_rmsnorm_fwd_bf16out(s, x_in, self.norm1.w, c.x_norm1_bf16, c.inv_rms1, @intCast(rows), @intCast(D), 1e-6);
+        } else {
+            cuda.jepa_rmsnorm_fwd(s, x_in, self.norm1.w, sc.norm_tmp, c.inv_rms1, @intCast(rows), @intCast(D), 1e-6);
+            cuda.jepa_cast_f32_to_bf16(s, sc.norm_tmp, c.x_norm1_bf16, @intCast(rows * D));
+        }
 
         if (!self.is_qsa) {
             if (use_bf16) {
@@ -438,11 +479,12 @@ pub const HybridLayer = struct {
                 s, c.q_norm, c.k_norm, c.v_bhl, c.g_bhl, c.beta_bhl, valid_mask,
                 c.o_bhl, null, if (save_ckpts) c.ckpts else null, @intCast(B), @intCast(H), @intCast(L),
             );
-            cuda.jepa_head_rmsnorm_silu_fwd(s, c.o_bhl, c.z_blh, self.head_nw.?.w, sc.o_gated_tmp, @intCast(B), @intCast(L), @intCast(H), 1e-6);
-            cuda.jepa_cast_f32_to_bf16(s, sc.o_gated_tmp, c.o_gated_bf16, @intCast(rows * D));
             if (use_bf16) {
+                cuda.jepa_head_rmsnorm_silu_fwd_bf16out(s, c.o_bhl, c.z_blh, self.head_nw.?.w, c.o_gated_bf16, @intCast(B), @intCast(L), @intCast(H), 1e-6);
                 self.o_proj.fwdPrecast(cublas, s, c.o_gated_bf16, sc.sub_out, rows);
             } else {
+                cuda.jepa_head_rmsnorm_silu_fwd(s, c.o_bhl, c.z_blh, self.head_nw.?.w, sc.o_gated_tmp, @intCast(B), @intCast(L), @intCast(H), 1e-6);
+                cuda.jepa_cast_f32_to_bf16(s, sc.o_gated_tmp, c.o_gated_bf16, @intCast(rows * D));
                 self.o_proj.fwd(cublas, s, sc.o_gated_tmp, sc.sub_out, sc.x_bf16, rows, false);
             }
         } else {
@@ -464,32 +506,47 @@ pub const HybridLayer = struct {
             cuda.jepa_l2norm_hd32_fwd(s, c.k_raw, c.k_norm, @intCast(B * H_kv * L), 1e-6);
             cuda.jepa_rope_fwd(s, c.q_norm, c.k_norm, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), 32, 10000.0);
 
-            cuda.jepa_qsa_gqa_fwd(s, c.q_norm, c.k_norm, c.v_bhl, valid_mask, c.o_bhl, c.lse, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L));
-            cuda.jepa_transpose_bhld_to_blhd(s, c.o_bhl, sc.o_gated_tmp, @intCast(B), @intCast(L), @intCast(H));
-            cuda.jepa_cast_f32_to_bf16(s, sc.o_gated_tmp, c.o_gated_bf16, @intCast(rows * D));
+            if (useGemmAttn(sc, B, H, L)) {
+                const rc = cuda.jepa_attn_gemm_fwd(cublas, s, c.q_norm, c.k_norm, c.v_bhl, valid_mask, c.o_bhl, c.lse, sc.attn_s.?, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L));
+                if (rc != 0) std.debug.panic("jepa_attn_gemm_fwd failed: {d}", .{rc});
+            } else {
+                cuda.jepa_qsa_gqa_fwd(s, c.q_norm, c.k_norm, c.v_bhl, valid_mask, c.o_bhl, c.lse, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L));
+            }
             if (use_bf16) {
+                cuda.jepa_transpose_bhld_to_blhd_bf16out(s, c.o_bhl, c.o_gated_bf16, @intCast(B), @intCast(L), @intCast(H));
                 self.o_proj.fwdPrecast(cublas, s, c.o_gated_bf16, sc.sub_out, rows);
             } else {
+                cuda.jepa_transpose_bhld_to_blhd(s, c.o_bhl, sc.o_gated_tmp, @intCast(B), @intCast(L), @intCast(H));
+                cuda.jepa_cast_f32_to_bf16(s, sc.o_gated_tmp, c.o_gated_bf16, @intCast(rows * D));
                 self.o_proj.fwd(cublas, s, sc.o_gated_tmp, sc.sub_out, sc.x_bf16, rows, false);
             }
         }
 
-        cuda.memcpyD2D(c.x_mid, x_in, rows * D * @sizeOf(f32), s);
-        cuda.jepa_residual_rmsnorm_fwd(s, c.x_mid, sc.sub_out, self.norm2.w, sc.norm_tmp, c.inv_rms2, @intCast(rows), @intCast(D), 1e-6);
-        cuda.jepa_cast_f32_to_bf16(s, sc.norm_tmp, c.x_norm2_bf16, @intCast(rows * D));
-
         if (use_bf16) {
-            self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, c.ff_gate, rows);
-            self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, c.ff_up, rows);
+            cuda.jepa_residual_rmsnorm_fwd_bf16out(s, x_in, sc.sub_out, c.x_mid, self.norm2.w, c.x_norm2_bf16, c.inv_rms2, @intCast(rows), @intCast(D), 1e-6);
         } else {
-            self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, c.ff_gate, sc.x_bf16, rows, false);
-            self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, c.ff_up, sc.x_bf16, rows, false);
+            cuda.memcpyD2D(c.x_mid, x_in, rows * D * @sizeOf(f32), s);
+            cuda.jepa_residual_rmsnorm_fwd(s, c.x_mid, sc.sub_out, self.norm2.w, sc.norm_tmp, c.inv_rms2, @intCast(rows), @intCast(D), 1e-6);
+            cuda.jepa_cast_f32_to_bf16(s, sc.norm_tmp, c.x_norm2_bf16, @intCast(rows * D));
         }
-        cuda.jepa_swiglu_fwd(s, c.ff_gate, c.ff_up, sc.ff_act, @intCast(rows * d_ff));
-        self.ffn.w_down.fwd(cublas, s, sc.ff_act, sc.sub_out, sc.x_bf16, rows, use_bf16);
 
-        cuda.memcpyD2D(x_out, c.x_mid, rows * D * @sizeOf(f32), s);
-        cuda.jepa_add_inplace(s, x_out, sc.sub_out, @intCast(rows * D));
+        const ff_gate = if (c.ffn_recompute) sc.d_gate else c.ff_gate;
+        const ff_up = if (c.ffn_recompute) sc.d_up else c.ff_up;
+        if (use_bf16) {
+            self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_gate, rows);
+            self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_up, rows);
+        } else {
+            self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, ff_gate, sc.x_bf16, rows, false);
+            self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, ff_up, sc.x_bf16, rows, false);
+        }
+        if (use_bf16) {
+            cuda.jepa_swiglu_fwd_bf16out(s, ff_gate, ff_up, sc.x_bf16, @intCast(rows * d_ff));
+            self.ffn.w_down.fwdPrecast(cublas, s, sc.x_bf16, sc.sub_out, rows);
+        } else {
+            cuda.jepa_swiglu_fwd(s, ff_gate, ff_up, sc.ff_act, @intCast(rows * d_ff));
+            self.ffn.w_down.fwd(cublas, s, sc.ff_act, sc.sub_out, sc.x_bf16, rows, false);
+        }
+        cuda.jepa_add_out(s, c.x_mid, sc.sub_out, x_out, @intCast(rows * D));
     }
 
     pub fn backward(
@@ -499,10 +556,30 @@ pub const HybridLayer = struct {
         B: usize, L: usize, D: usize, d_ff: usize, H: usize, H_kv: usize, use_bf16: bool,
     ) void {
         const rows = B * L;
-        cuda.jepa_swiglu_fwd(s, c.ff_gate, c.ff_up, sc.ff_act, @intCast(rows * d_ff));
-
-        self.ffn.w_down.bwd(cublas, s, sc.ff_act, dx_inout, sc.d_act, sc.x_bf16, sc.dy_bf16, rows, use_bf16);
-        cuda.jepa_swiglu_bwd(s, sc.d_act, c.ff_gate, c.ff_up, sc.d_gate, sc.d_up, @intCast(rows * d_ff));
+        var ff_gate = c.ff_gate;
+        var ff_up = c.ff_up;
+        if (c.ffn_recompute) {
+            // Recompute gate/up into d_gate/d_up from the stored BF16 input; swiglu_bwd below then overwrites them
+            // in place with their gradients (one thread per element reads all inputs before writing).
+            ff_gate = sc.d_gate;
+            ff_up = sc.d_up;
+            if (use_bf16) {
+                self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_gate, rows);
+                self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_up, rows);
+            } else {
+                cuda.jepa_cast_bf16_to_f32(s, c.x_norm2_bf16, sc.norm_tmp, @intCast(rows * D));
+                self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, ff_gate, sc.x_bf16, rows, false);
+                self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, ff_up, sc.x_bf16, rows, false);
+            }
+        }
+        if (use_bf16) {
+            cuda.jepa_swiglu_fwd_bf16out(s, ff_gate, ff_up, sc.x_bf16, @intCast(rows * d_ff));
+            self.ffn.w_down.bwdPrecast(cublas, s, sc.x_bf16, dx_inout, sc.d_act, sc.dy_bf16, rows, 1.0, false);
+        } else {
+            cuda.jepa_swiglu_fwd(s, ff_gate, ff_up, sc.ff_act, @intCast(rows * d_ff));
+            self.ffn.w_down.bwd(cublas, s, sc.ff_act, dx_inout, sc.d_act, sc.x_bf16, sc.dy_bf16, rows, false);
+        }
+        cuda.jepa_swiglu_bwd(s, sc.d_act, ff_gate, ff_up, sc.d_gate, sc.d_up, @intCast(rows * d_ff));
         if (use_bf16) {
             self.ffn.w_gate.bwdPrecast(cublas, s, c.x_norm2_bf16, sc.d_gate, sc.d_norm, sc.dy_bf16, rows, 1.0, false);
             self.ffn.w_up.bwdPrecast(cublas, s, c.x_norm2_bf16, sc.d_up, sc.d_norm, sc.dy_bf16, rows, 1.0, true);
@@ -555,10 +632,18 @@ pub const HybridLayer = struct {
             }
         } else {
             cuda.jepa_transpose_blhd_to_bhld(s, sc.d_o_gated, sc.d_o_bhl, @intCast(B), @intCast(L), @intCast(H));
-            cuda.jepa_qsa_gqa_bwd(
-                s, sc.d_o_bhl, c.o_bhl, c.lse, c.q_norm, c.k_norm, c.v_bhl, valid_mask,
-                sc.d_q_norm, sc.d_k_norm, sc.d_v_bhl, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L),
-            );
+            if (useGemmAttn(sc, B, H, L)) {
+                const rc = cuda.jepa_attn_gemm_bwd(
+                    cublas, s, sc.d_o_bhl, c.o_bhl, c.lse, c.q_norm, c.k_norm, c.v_bhl, valid_mask,
+                    sc.d_q_norm, sc.d_k_norm, sc.d_v_bhl, sc.attn_s.?, sc.attn_ds.?, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L),
+                );
+                if (rc != 0) std.debug.panic("jepa_attn_gemm_bwd failed: {d}", .{rc});
+            } else {
+                cuda.jepa_qsa_gqa_bwd(
+                    s, sc.d_o_bhl, c.o_bhl, c.lse, c.q_norm, c.k_norm, c.v_bhl, valid_mask,
+                    sc.d_q_norm, sc.d_k_norm, sc.d_v_bhl, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L),
+                );
+            }
             cuda.jepa_rope_bwd(s, sc.d_q_norm, sc.d_k_norm, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), 32, 10000.0);
             cuda.jepa_l2norm_hd32_bwd(s, sc.d_q_norm, c.q_raw, sc.d_q_raw, @intCast(B * H * L), 1e-6);
             cuda.jepa_l2norm_hd32_bwd(s, sc.d_k_norm, c.k_raw, sc.d_k_raw, @intCast(B * H_kv * L), 1e-6);
@@ -626,7 +711,7 @@ pub const JepaFullModel = struct {
     ema_w_arena: cuda.DeviceArena,
     ema_bf16_arena: cuda.DeviceArena,
     // Separate tiny arena for 4xD horizon embeddings (preserves 100% w_arena ckpt compatibility!)
-    hemb_arena: cuda.DeviceArena,
+    attn_arena: cuda.DeviceArena,
     act_arena: cuda.DeviceArena,
 
     emb_table: [*]f32,
@@ -658,10 +743,6 @@ pub const JepaFullModel = struct {
     horizon_down: Linear,
 
     // Learned 4-horizon embeddings: e_1n, e_2n, e_4n, e_8n (4 x D)
-    horizon_emb: [*]f32,
-    d_horizon_emb: [*]f32,
-    m_horizon_emb: [*]f32,
-    v_horizon_emb: [*]f32,
 
     // Online zero-recompute cache + single shared forward-only EMA Target scratch!
     online_inputs: [][*]f32,
@@ -680,20 +761,19 @@ pub const JepaFullModel = struct {
         const B = cfg.batch_size;
         const L = cfg.seq_len;
         const K_cap = cfg.kCap();
-        const max_b_tgt = B * (cfg.num_blocks - 1);
-        const k_tgt = cfg.kTgt();
 
         const on_rows = B * K_cap;
         const on_ck = B * ((K_cap + 3) / 4);
-        const tg_rows = max_b_tgt * k_tgt;
+        // D1/D8: the EMA target now runs one causal pass over the full window (B x K_cap rows).
+        const tg_rows = on_rows;
         const max_rows = @max(on_rows, tg_rows);
 
         const byte_ff = cfg.d_byte * 3;
-        const max_byte_rows = @max(B * L, max_b_tgt * cfg.blockLen());
-        const max_byte_ck = @max(B * ((L + 3) / 4), max_b_tgt * ((cfg.blockLen() + 3) / 4));
+        const max_byte_rows = B * L;
+        const max_byte_ck = B * ((L + 3) / 4);
 
         // 10.6 GB activation arena: Online (6.8 GB) + Byte (1.4 GB) + 1x EMA Target fwd (0.5 GB) + Scratch (0.7 GB)!
-        var act_a = cuda.DeviceArena.init(10800 * 1024 * 1024);
+        var act_a = cuda.DeviceArena.initGrowable(); // exact size: holds what is allocated below and no more
 
         const emb_n = cfg.vocab_size * cfg.d_byte;
         const emb_table = w_a.alloc(f32, emb_n);
@@ -705,7 +785,7 @@ pub const JepaFullModel = struct {
         const byte_caches = try allocator.alloc(LayerFwdCache, cfg.byte_layers);
         for (0..cfg.byte_layers) |bl| {
             byte_layers[bl] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false);
-            byte_caches[bl] = LayerFwdCache.init(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true);
+            byte_caches[bl] = LayerFwdCache.initRecompute(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true);
         }
 
         const router_q = Linear.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, cfg.d_byte);
@@ -717,7 +797,7 @@ pub const JepaFullModel = struct {
         for (0..cfg.num_layers) |l| {
             const is_qsa = ((l + 1) % 4 == 0);
             layers[l] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa);
-            online_caches[l] = LayerFwdCache.init(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true);
+            online_caches[l] = LayerFwdCache.initRecompute(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true);
         }
 
         const final_norm = RmsNormParam.init(&w_a, &g_a, &o_a, cfg.d_model);
@@ -746,20 +826,6 @@ pub const JepaFullModel = struct {
         for (0..cfg.num_layers) |l| ema_layers[l] = layers[l].remapEma(wb, eb, bb, ebb);
         const ema_final_norm = remapNorm(final_norm, wb, eb);
 
-        // Separate 4xD horizon embedding arena (zero-init -> seamless warm-start!)
-        var hemb_a = cuda.DeviceArena.init(256 * 1024);
-        const hemb_n = 4 * cfg.d_model;
-        const horizon_emb = hemb_a.alloc(f32, hemb_n);
-        const d_horizon_emb = hemb_a.alloc(f32, hemb_n);
-        const m_horizon_emb = hemb_a.alloc(f32, hemb_n);
-        const v_horizon_emb = hemb_a.alloc(f32, hemb_n);
-        cuda.memsetZero(hemb_a.base, hemb_a.offset, stream);
-        // Distinct deterministic non-zero horizon embeddings (std=0.35) so 1n/2n/4n/8n immediately separate!
-        const h_hemb = try allocator.alloc(f32, hemb_n);
-        defer allocator.free(h_hemb);
-        var h_prng = std.Random.Xoshiro256.init(9091);
-        fillGaussianLike(h_hemb, 0.35, h_prng.random());
-        cuda.memcpyH2D(horizon_emb, h_hemb.ptr, hemb_n * @sizeOf(f32), stream);
 
         const byte_inputs = try allocator.alloc([*]f32, cfg.byte_layers + 1);
         for (0..cfg.byte_layers + 1) |bl| byte_inputs[bl] = act_a.alloc(f32, max_byte_rows * cfg.d_byte);
@@ -772,11 +838,13 @@ pub const JepaFullModel = struct {
             act_a.alloc(f32, tg_rows * cfg.d_model),
         };
         // Single reusable forward-only cache for EMA Target (allocated with is_qsa=false so it holds both DeltaNet & QSA!)
-        var tgt_fwd_cache = LayerFwdCache.init(&act_a, tg_rows, 1, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, false, false);
+        var tgt_fwd_cache = LayerFwdCache.initRecompute(&act_a, tg_rows, 1, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, false, false);
         tgt_fwd_cache.lse = act_a.alloc(f32, tg_rows * cfg.num_heads);
-        const wk = LayerScratch.init(&act_a, max_rows, cfg.d_model, cfg.ffn_hidden, cfg.num_heads);
+        var wk = LayerScratch.init(&act_a, max_rows, cfg.d_model, cfg.ffn_hidden, cfg.num_heads);
+        // Backbone attention runs at L = K_cap on max_rows = B_max * K_cap rows: B*H*L*L = max_rows * H * K_cap floats.
+        const attn_a = wk.addAttn(max_rows * cfg.num_heads * K_cap);
 
-        std.debug.print("[mem] JEPA activation cache (EMA Target mode): {d:.2} GB / 10.55 GB (saved ~6.5 GB for Concurrent NCM!)\n", .{act_a.usedMB() / 1024.0});
+        std.debug.print("[mem] JEPA activation cache (EMA Target mode): {d:.2} GB (exact, growable arena)\n", .{act_a.usedMB() / 1024.0});
 
         const w_floats = w_a.offset / @sizeOf(f32);
         const h_init = try allocator.alloc(f32, w_floats);
@@ -834,7 +902,7 @@ pub const JepaFullModel = struct {
         const m = JepaFullModel{
             .cfg = cfg,
             .w_arena = w_a, .g_arena = g_a, .o_arena = o_a, .bf16_arena = b_a,
-            .ema_w_arena = ema_w_a, .ema_bf16_arena = ema_b_a, .hemb_arena = hemb_a, .act_arena = act_a,
+            .ema_w_arena = ema_w_a, .ema_bf16_arena = ema_b_a, .attn_arena = attn_a, .act_arena = act_a,
             .emb_table = emb_table, .demb_table = demb_table, .m_emb = m_emb, .v_emb = v_emb,
             .ema_emb_table = ema_emb_table,
             .byte_layers = byte_layers, .ema_byte_layers = ema_byte_layers,
@@ -844,7 +912,6 @@ pub const JepaFullModel = struct {
             .layers = layers, .ema_layers = ema_layers,
             .final_norm = final_norm, .ema_final_norm = ema_final_norm,
             .horizon_gate = horizon_gate, .horizon_up = horizon_up, .horizon_down = horizon_down,
-            .horizon_emb = horizon_emb, .d_horizon_emb = d_horizon_emb, .m_horizon_emb = m_horizon_emb, .v_horizon_emb = v_horizon_emb,
             .online_inputs = online_inputs, .online_caches = online_caches,
             .tgt_ping = tgt_ping, .tgt_fwd_cache = tgt_fwd_cache,
             .wk = wk,
@@ -865,7 +932,7 @@ pub const JepaFullModel = struct {
         allocator.free(self.online_inputs);
         allocator.free(self.online_caches);
         self.act_arena.deinit();
-        self.hemb_arena.deinit();
+        self.attn_arena.deinit();
         self.ema_bf16_arena.deinit();
         self.ema_w_arena.deinit();
         self.bf16_arena.deinit();
@@ -884,7 +951,6 @@ pub const JepaFullModel = struct {
 
     pub fn zeroGrads(self: JepaFullModel, s: cuda.Stream) void {
         cuda.memsetZero(self.g_arena.base, self.g_arena.offset, s);
-        cuda.memsetZero(self.d_horizon_emb, 4 * self.cfg.d_model * @sizeOf(f32), s);
     }
 
     pub fn syncAllBf16(self: JepaFullModel, s: cuda.Stream) void {
@@ -920,24 +986,28 @@ pub const JepaFullModel = struct {
 
     pub fn forwardByteFrontEnd(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, byte_ids: [*]const u8, B: usize, L: usize, save_ckpts: bool) [*]f32 {
         cuda.jepa_embedding_fwd(s, byte_ids, self.emb_table, self.byte_inputs[0], @intCast(B * L), @intCast(self.cfg.d_byte));
+        if (diag_hook) |h| h('b', 0, self.byte_inputs[0]);
         for (0..self.cfg.byte_layers) |bl| {
             self.byte_layers[bl].forward(
                 cublas, s, self.byte_inputs[bl], self.byte_inputs[bl + 1], null,
                 self.byte_caches[bl], self.byte_sc, B, L, self.cfg.d_byte, self.byte_ff,
                 self.cfg.byte_heads, self.cfg.byte_heads, self.cfg.use_bf16, save_ckpts,
             );
+            if (diag_hook) |h| h('b', bl + 1, self.byte_inputs[bl + 1]);
         }
         return self.byte_inputs[self.cfg.byte_layers];
     }
 
     pub fn forwardByteFrontEndEma(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, byte_ids: [*]const u8, B: usize, L: usize) [*]f32 {
         cuda.jepa_embedding_fwd(s, byte_ids, self.ema_emb_table, self.byte_inputs[0], @intCast(B * L), @intCast(self.cfg.d_byte));
+        if (diag_hook) |h| h('B', 0, self.byte_inputs[0]);
         for (0..self.cfg.byte_layers) |bl| {
             self.ema_byte_layers[bl].forward(
                 cublas, s, self.byte_inputs[bl], self.byte_inputs[bl + 1], null,
                 self.byte_caches[bl], self.byte_sc, B, L, self.cfg.d_byte, self.byte_ff,
                 self.cfg.byte_heads, self.cfg.byte_heads, self.cfg.use_bf16, false,
             );
+            if (diag_hook) |h| h('B', bl + 1, self.byte_inputs[bl + 1]);
         }
         return self.byte_inputs[self.cfg.byte_layers];
     }
@@ -956,18 +1026,21 @@ pub const JepaFullModel = struct {
     }
 
     pub fn forwardBackboneOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, h_out: [*]f32, inv_rms_final: [*]f32, B: usize, K: usize, save_ckpts: bool) void {
+        if (diag_hook) |h| h('o', 0, self.online_inputs[0]);
         for (0..self.cfg.num_layers) |l| {
             self.layers[l].forward(
                 cublas, s, self.online_inputs[l], self.online_inputs[l + 1],
                 valid_mask, self.online_caches[l], self.wk, B, K, self.cfg.d_model, self.cfg.ffn_hidden,
                 self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16, save_ckpts,
             );
+            if (diag_hook) |h| h('o', l + 1, self.online_inputs[l + 1]);
         }
         cuda.jepa_rmsnorm_fwd(s, self.online_inputs[self.cfg.num_layers], self.final_norm.w, h_out, inv_rms_final, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
     }
 
     /// Forward-only EMA Target Backbone using 1 shared ping-pong scratch cache (saves 7 GB VRAM!)
     pub fn forwardBackboneEma(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, h_out: [*]f32, inv_rms_final: [*]f32, B: usize, K: usize) void {
+        if (diag_hook) |h| h('e', 0, self.tgt_ping[0]);
         for (0..self.cfg.num_layers) |l| {
             const x_in = self.tgt_ping[l & 1];
             const x_out = self.tgt_ping[(l + 1) & 1];
@@ -976,14 +1049,29 @@ pub const JepaFullModel = struct {
                 valid_mask, self.tgt_fwd_cache, self.wk, B, K, self.cfg.d_model, self.cfg.ffn_hidden,
                 self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16, false,
             );
+            if (diag_hook) |h| h('e', l + 1, x_out);
         }
         const final_in = self.tgt_ping[self.cfg.num_layers & 1];
         cuda.jepa_rmsnorm_fwd(s, final_in, self.ema_final_norm.w, h_out, inv_rms_final, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
     }
 
-    pub fn backwardBackboneOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, dh_inout: [*]f32, inv_rms_final: [*]const f32, B: usize, K: usize) void {
-        cuda.jepa_rmsnorm_bwd(s, dh_inout, self.online_inputs[self.cfg.num_layers], self.final_norm.w, inv_rms_final, self.wk.d_sub, self.final_norm.dw, @intCast(B * K), @intCast(self.cfg.d_model));
-        cuda.memcpyD2D(dh_inout, self.wk.d_sub, B * K * self.cfg.d_model * @sizeOf(f32), s);
+    /// Gain-free normalized final state x_hat = x * inv_rms (the final RMSNorm without its weight), for VICReg.
+    pub fn finalXhat(self: JepaFullModel, s: cuda.Stream, ones: [*]const f32, xhat: [*]f32, inv_rms_tmp: [*]f32, B: usize, K: usize) void {
+        cuda.jepa_rmsnorm_fwd(s, self.online_inputs[self.cfg.num_layers], ones, xhat, inv_rms_tmp, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
+    }
+
+    /// dh_inout: gradient wrt h_out (after the final norm's weight). xhat_grad (optional): gradient wrt the gain-free
+    /// x_hat; it reaches the backbone through the norm's Jacobian with unit weight and never reaches final_norm.w.
+    /// xhat_grad_tmp is overwritten.
+    pub fn backwardBackboneOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, dh_inout: [*]f32, inv_rms_final: [*]const f32, B: usize, K: usize, xhat_grad: ?[*]const f32, ones: [*]const f32, dummy_dw: [*]f32, xhat_grad_tmp: [*]f32) void {
+        const rows = B * K;
+        const x = self.online_inputs[self.cfg.num_layers];
+        cuda.jepa_rmsnorm_bwd(s, dh_inout, x, self.final_norm.w, inv_rms_final, self.wk.d_sub, self.final_norm.dw, @intCast(rows), @intCast(self.cfg.d_model));
+        cuda.memcpyD2D(dh_inout, self.wk.d_sub, rows * self.cfg.d_model * @sizeOf(f32), s);
+        if (xhat_grad) |dg| {
+            cuda.jepa_rmsnorm_bwd(s, dg, x, ones, inv_rms_final, xhat_grad_tmp, dummy_dw, @intCast(rows), @intCast(self.cfg.d_model));
+            cuda.jepa_add_inplace(s, dh_inout, xhat_grad_tmp, @intCast(rows * self.cfg.d_model));
+        }
 
         var l: usize = self.cfg.num_layers;
         while (l > 0) {
@@ -999,15 +1087,13 @@ pub const JepaFullModel = struct {
     pub fn clipAndStepAll(
         self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream,
         d_norm_sq: [*]f32, d_nonfinite: [*]i32, d_scratch: [*]f32,
-        lr_muon: f32, lr_adamw: f32, mom: f32, step1: usize, ema_decay: f32,
+        lr_muon: f32, lr_adamw: f32, mom: f32, step1: usize, ema_decay: f32, pred_lr_mult: f32,
     ) bool {
         const wf: c_int = @intCast(self.weightFloats());
-        const hemb_n: c_int = @intCast(4 * self.cfg.d_model);
         const g_ptr: [*]f32 = @ptrCast(@alignCast(self.g_arena.base));
         cuda.memsetZero(d_norm_sq, @sizeOf(f32), s);
         cuda.memsetZero(d_nonfinite, @sizeOf(i32), s);
         cuda.jepa_grad_norm_sq_accum(s, g_ptr, d_norm_sq, d_nonfinite, wf);
-        cuda.jepa_grad_norm_sq_accum(s, self.d_horizon_emb, d_norm_sq, d_nonfinite, hemb_n);
 
         // Hard NaN/Inf guard: NEVER apply nonfinite gradients to master weights!
         var h_nf: i32 = 0;
@@ -1021,7 +1107,6 @@ pub const JepaFullModel = struct {
         }
 
         cuda.jepa_grad_clip_scale(s, g_ptr, d_norm_sq, wf, self.cfg.max_grad_norm);
-        cuda.jepa_grad_clip_scale(s, self.d_horizon_emb, d_norm_sq, hemb_n, self.cfg.max_grad_norm);
 
         cuda.jepa_adamw_step(s, self.emb_table, self.demb_table, self.m_emb, self.v_emb, @intCast(self.cfg.vocab_size * self.cfg.d_byte), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
         for (self.byte_layers) |ly| {
@@ -1036,12 +1121,11 @@ pub const JepaFullModel = struct {
         }
 
         self.final_norm.stepAdamW(s, lr_adamw, step1);
-        self.horizon_gate.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
-        self.horizon_up.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
-        self.horizon_down.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
+        const lr_pred = lr_muon * pred_lr_mult;
+        self.horizon_gate.stepMuon(cublas, s, d_scratch, lr_pred, mom, self.cfg.weight_decay, self.cfg.use_bf16);
+        self.horizon_up.stepMuon(cublas, s, d_scratch, lr_pred, mom, self.cfg.weight_decay, self.cfg.use_bf16);
+        self.horizon_down.stepMuon(cublas, s, d_scratch, lr_pred, mom, self.cfg.weight_decay, self.cfg.use_bf16);
 
-        // Update learned 4-horizon embeddings with AdamW (10x LR so 1n/2n/4n/8n specialize rapidly!)
-        cuda.jepa_adamw_step(s, self.horizon_emb, self.d_horizon_emb, self.m_horizon_emb, self.v_horizon_emb, @intCast(4 * self.cfg.d_model), lr_adamw * 10.0, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
 
         if (self.cfg.use_bf16) self.syncAllBf16(s);
         self.updateEma(s, ema_decay);

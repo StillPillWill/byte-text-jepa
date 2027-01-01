@@ -22,6 +22,10 @@ import sys
 import time
 from pathlib import Path
 
+# D10: documents end with 0xFF, a byte that never occurs in valid UTF-8, so the trainer can find document
+# boundaries exactly and mask out context/target pairs that cross one. (Previously documents were joined with "\n".)
+DOC_SEP = b"\xff"
+
 from datasets import load_dataset
 
 PRESETS = {
@@ -78,7 +82,7 @@ def write_validation_split(
             text = (row.get(text_field) or "").strip()
             if not text:
                 continue
-            raw = (text + "\n").encode("utf-8", errors="ignore")
+            raw = text.encode("utf-8", errors="ignore") + DOC_SEP
             f.write(raw)
             written += len(raw)
             if max_val_bytes > 0 and written >= max_val_bytes:
@@ -158,7 +162,7 @@ def main() -> None:
                 text = row.get(text_field) or ""
                 if not text or text.isspace():
                     continue
-                raw = (text if text.endswith("\n") else text + "\n").encode("utf-8", errors="ignore")
+                raw = text.encode("utf-8", errors="ignore") + DOC_SEP
                 docs += 1
 
                 if val_fh is not None and val_written < max_val_bytes:

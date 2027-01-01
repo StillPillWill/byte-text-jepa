@@ -13,7 +13,8 @@ pub fn build(b: *std.Build) void {
         "kernels/qsa_attn.cu",
         "kernels/hnet_router.cu",
         "kernels/jepa_ops.cu",
-        "kernels/ncm_ops.cu",
+        "kernels/sweep_ops.cu",
+        "kernels/attn_gemm.cu",
     };
 
     const exe = b.addExecutable(.{

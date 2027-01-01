@@ -28,13 +28,12 @@ pub const LiveConfigWatcher = struct {
                     \\muon_lr={d:.6}
                     \\adamw_lr={d:.6}
                     \\lr_mult=1.0
-                    \\temp={d:.4}
-                    \\cosine_weight={d:.4}
                     \\vicreg_var_weight={d:.4}
-                    \\vicreg_cov_weight={d:.5}
+                    \\vicreg_cov_weight={d:.4}
+                    \\pred_lr_mult={d:.3}
                     \\ratio_loss_weight={d:.4}
                     \\ema_decay={d:.5}
-                    \\ncm_grad_weight={d:.4}
+                    \\dec_grad_weight={d:.4}
                     \\target_compression={d:.2}
                     \\max_grad_norm={d:.2}
                     \\ckpt_interval={d}
@@ -48,13 +47,12 @@ pub const LiveConfigWatcher = struct {
                 , .{
                     cfg.muon_lr,
                     cfg.adamw_lr,
-                    cfg.temp,
-                    cfg.cosine_weight,
                     cfg.vicreg_var_weight,
                     cfg.vicreg_cov_weight,
+                    cfg.pred_lr_mult,
                     cfg.ratio_loss_weight,
                     cfg.ema_decay,
-                    cfg.ncm_grad_weight,
+                    cfg.dec_grad_weight,
                     cfg.target_compression,
                     cfg.max_grad_norm,
                     cfg.ckpt_interval,
@@ -102,14 +100,11 @@ pub const LiveConfigWatcher = struct {
             } else if (std.mem.eql(u8, key, "lr_mult")) {
                 lr_mult.* = std.fmt.parseFloat(f32, val) catch lr_mult.*;
                 res.changed = true;
-            } else if (std.mem.eql(u8, key, "temp")) {
-                cfg.temp = std.fmt.parseFloat(f32, val) catch cfg.temp;
-                res.changed = true;
-            } else if (std.mem.eql(u8, key, "cosine_weight")) {
-                cfg.cosine_weight = std.fmt.parseFloat(f32, val) catch cfg.cosine_weight;
-                res.changed = true;
             } else if (std.mem.eql(u8, key, "vicreg_var_weight")) {
                 cfg.vicreg_var_weight = std.fmt.parseFloat(f32, val) catch cfg.vicreg_var_weight;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "pred_lr_mult")) {
+                cfg.pred_lr_mult = std.fmt.parseFloat(f32, val) catch cfg.pred_lr_mult;
                 res.changed = true;
             } else if (std.mem.eql(u8, key, "vicreg_cov_weight")) {
                 cfg.vicreg_cov_weight = std.fmt.parseFloat(f32, val) catch cfg.vicreg_cov_weight;
@@ -120,8 +115,8 @@ pub const LiveConfigWatcher = struct {
             } else if (std.mem.eql(u8, key, "ema_decay")) {
                 cfg.ema_decay = std.fmt.parseFloat(f32, val) catch cfg.ema_decay;
                 res.changed = true;
-            } else if (std.mem.eql(u8, key, "ncm_grad_weight")) {
-                cfg.ncm_grad_weight = std.fmt.parseFloat(f32, val) catch cfg.ncm_grad_weight;
+            } else if (std.mem.eql(u8, key, "dec_grad_weight")) {
+                cfg.dec_grad_weight = std.fmt.parseFloat(f32, val) catch cfg.dec_grad_weight;
                 res.changed = true;
             } else if (std.mem.eql(u8, key, "target_compression")) {
                 cfg.target_compression = std.fmt.parseFloat(f32, val) catch cfg.target_compression;
@@ -149,8 +144,8 @@ pub const LiveConfigWatcher = struct {
 
         if (res.changed or res.save_now) {
             std.debug.print(
-                "[hot-swap] Reloaded {s}: muon_lr={d:.5} lr_mult={d:.2} temp={d:.3} ckpt_every={d} save_now={}\n",
-                .{ self.path, cfg.muon_lr, lr_mult.*, cfg.temp, cfg.ckpt_interval, res.save_now },
+                "[hot-swap] Reloaded {s}: muon_lr={d:.5} lr_mult={d:.2} ema_decay={d:.4} ckpt_every={d} save_now={}\n",
+                .{ self.path, cfg.muon_lr, lr_mult.*, cfg.ema_decay, cfg.ckpt_interval, res.save_now },
             );
         }
         return res;

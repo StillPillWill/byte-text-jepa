@@ -30,13 +30,13 @@ JEPA_API int jepa_gemm_f32(
     float beta, float* C
 );
 
+
 JEPA_API int jepa_gemm_bf16(
     jepa_cublas_t handle, jepa_stream_t stream,
     int trans_a, int trans_b, int M, int N, int K,
     float alpha, const uint16_t* A, const uint16_t* B,
     float beta, uint16_t* C
 );
-
 JEPA_API int jepa_gemm_bf16_f32out(
     jepa_cublas_t handle, jepa_stream_t stream,
     int trans_a, int trans_b, int M, int N, int K,
@@ -103,15 +103,12 @@ JEPA_API void jepa_embedding_bwd(
 );
 
 JEPA_API void jepa_add_inplace(jepa_stream_t stream, float* a, const float* b, int n);
-JEPA_API void jepa_sub_inplace(jepa_stream_t stream, float* a, const float* b, int n);
-JEPA_API void jepa_add_row_bias_fwd(jepa_stream_t stream, const float* x, const float* bias_row, float* out, int B, int D);
-JEPA_API void jepa_add_row_bias_bwd(jepa_stream_t stream, const float* dx, float* dbias_row, int B, int D, float scale);
-JEPA_API void jepa_add_pos_emb_fwd(jepa_stream_t stream, float* x, const float* pos_emb, int B, int L, int D);
-JEPA_API void jepa_add_pos_emb_bwd(jepa_stream_t stream, const float* dx, float* dpos_emb, int B, int L, int D);
-JEPA_API void jepa_gather_i32_emb_fwd(jepa_stream_t stream, const int32_t* ids, const float* table, float* out, int N, int D);
-JEPA_API void jepa_gather_i32_emb_bwd(jepa_stream_t stream, const int32_t* ids, const float* dout, float* dtable, int N, int D);
-JEPA_API void jepa_u8_to_i32(jepa_stream_t stream, const uint8_t* src, int32_t* dst, int n);
-JEPA_API void jepa_argmax_rows(jepa_stream_t stream, const float* logits, int32_t* out_ids, int N, int V);
+JEPA_API void jepa_transpose_bhld_to_blhd_bf16out(jepa_stream_t stream, const float* src, uint16_t* dst, int B, int L, int H);
+JEPA_API void jepa_add_out(jepa_stream_t stream, const float* a, const float* b, float* out, int n);
+JEPA_API void jepa_rmsnorm_fwd_bf16out(jepa_stream_t stream, const float* x, const float* weight, uint16_t* out, float* inv_rms, int rows, int dim, float eps);
+JEPA_API void jepa_residual_rmsnorm_fwd_bf16out(jepa_stream_t stream, const float* x, const float* sub, float* x_mid, const float* weight, uint16_t* out, float* inv_rms, int rows, int dim, float eps);
+JEPA_API void jepa_swiglu_fwd_bf16out(jepa_stream_t stream, const float* gate, const float* up, uint16_t* out, int n);
+JEPA_API void jepa_head_rmsnorm_silu_fwd_bf16out(jepa_stream_t stream, const float* o_bhl, const float* z_blh, const float* nw, uint16_t* out_blh, int B, int L, int H, float eps);
 JEPA_API void jepa_ema_update(jepa_stream_t stream, float* ema, const float* src, int n, float decay);
 JEPA_API void jepa_qkv_split_bhl(jepa_stream_t stream, const float* qkv, float* q, float* k, float* v, int B, int L, int H);
 JEPA_API void jepa_qkv_merge_bhl(jepa_stream_t stream, const float* dq, const float* dk, const float* dv, float* dqkv, int B, int L, int H);
@@ -136,9 +133,6 @@ JEPA_API void jepa_head_rmsnorm_silu_bwd(
 );
 JEPA_API void jepa_transpose_blhd_to_bhld(jepa_stream_t stream, const float* src, float* dst, int B, int L, int H);
 JEPA_API void jepa_transpose_bhld_to_blhd(jepa_stream_t stream, const float* src, float* dst, int B, int L, int H);
-JEPA_API void jepa_slice_future_blocks_u8(jepa_stream_t stream, const uint8_t* src, uint8_t* dst, int B, int L, int M, int blk_len);
-JEPA_API void jepa_gather_block_slice(jepa_stream_t stream, const float* h_blocks, float* out, int B, int M, int D, int blk_idx);
-JEPA_API void jepa_scatter_add_block_slice(jepa_stream_t stream, const float* grad, float* dh_blocks, int B, int M, int D, int blk_idx, float scale);
 
 /* =========================================================================
  * 3. Phase 1 JEPA Core Sequence Mixers (Register-Resident DeltaNet & Flash QSA)
@@ -150,18 +144,24 @@ JEPA_API void jepa_deltanet_sram_fwd(
     float* out, float* final_state, uint16_t* state_ckpts,
     int B, int H, int L
 );
-
-JEPA_API void jepa_deltanet_fused_fwd(
+JEPA_API void jepa_deltanet_sram_fwd_ref(
     jepa_stream_t stream,
-    const float* q_raw, const float* k_raw, const float* v, const float* z,
-    const float* a_in, const float* b_in,
-    const float* A_log, const float* dt_bias, const float* norm_w,
-    const uint8_t* valid_mask,
-    float* out_gated, uint16_t* state_ckpts,
-    int B, int H, int L, float rms_eps
+    const float* q, const float* k, const float* v,
+    const float* g, const float* beta, const uint8_t* valid_mask,
+    float* out, float* final_state, uint16_t* state_ckpts,
+    int B, int H, int L
 );
 
+
 JEPA_API void jepa_deltanet_sram_bwd(
+    jepa_stream_t stream,
+    const float* dout, const float* q, const float* k, const float* v,
+    const float* g, const float* beta, const uint8_t* valid_mask,
+    const uint16_t* state_ckpts,
+    float* dq, float* dk, float* dv, float* dg, float* dbeta,
+    int B, int H, int L
+);
+JEPA_API void jepa_deltanet_sram_bwd_ref(
     jepa_stream_t stream,
     const float* dout, const float* q, const float* k, const float* v,
     const float* g, const float* beta, const uint8_t* valid_mask,
@@ -191,20 +191,11 @@ JEPA_API void jepa_hnet_route_and_pack(
     const float* h_byte, const float* router_q, const float* router_k,
     float* probs, uint8_t* bmask, float* packed_h, float* chunk_conf,
     int32_t* chunk_ends, uint8_t* valid_mask, int32_t* chunk_counts,
-    int B, int L, int D_byte, int K_cap
+    int B, int L, int D_byte, int K_cap,
+    int32_t* raw_counts /* optional, may be nullptr */
 );
 
-JEPA_API void jepa_causal_block_pool(
-    jepa_stream_t stream,
-    const float* h_online, const int32_t* chunk_ends, const uint8_t* valid_mask,
-    float* h_blocks, int B, int K_cap, int D, int M, int block_len
-);
 
-JEPA_API void jepa_causal_block_pool_bwd(
-    jepa_stream_t stream,
-    const float* dh_blocks, const int32_t* chunk_ends, const uint8_t* valid_mask,
-    float* dh_online, int B, int K_cap, int D, int M, int block_len
-);
 
 JEPA_API void jepa_hnet_pack_bwd(
     jepa_stream_t stream,
@@ -226,37 +217,13 @@ JEPA_API void jepa_router_ratio_loss_bwd(
 );
 
 /* Zero-malloc cuBLAS Tensor-Core InfoNCE. Scratch >= (2*B*D + 3*B*B + 2*B) floats */
-JEPA_API void jepa_infonce_fwd_bwd(
-    jepa_cublas_t cublas, jepa_stream_t stream,
-    const float* pred, const float* tgt,
-    float* dpred, float* dtgt,
-    float* out_loss, float* out_acc,
-    float* scratch,
-    int B, int D, float temp, float cosine_weight
-);
 
 /* All-blocks Hard-Negative InfoNCE (EMA Target, 1-sided query->pool):
  *   pred: (B, D), pool: (N_pool, D) where N_pool = B * M_blocks, positive for b is b*M_blocks + block_j.
  *   Computes BOTH full-pool top-1 acc AND strict in-document top-1 acc (kills topic cheating!).
  *   Scratch >= ((B + N_pool)*D + 2*B*N_pool + B + N_pool) floats */
-JEPA_API void jepa_infonce_pool_fwd_bwd(
-    jepa_cublas_t cublas, jepa_stream_t stream,
-    const float* pred, const float* pool,
-    float* dpred,
-    float* out_loss, float* out_acc, float* out_indoc_acc,
-    float* scratch,
-    int B, int N_pool, int M_blocks, int block_j, int D,
-    float temp, float cosine_weight
-);
 
 /* Exact FP32 VICReg Var+Cov. Scratch >= (N*D + D*D + 2*D) floats */
-JEPA_API void jepa_vicreg_var_cov_fwd_bwd(
-    jepa_cublas_t cublas, jepa_stream_t stream,
-    const float* h, float* dh,
-    float* out_var_loss, float* out_cov_loss,
-    float* scratch,
-    int N, int D, float var_weight, float cov_weight
-);
 
 JEPA_API void jepa_grad_norm_sq_accum(
     jepa_stream_t stream, const float* grad, float* norm_sq, int32_t* nonfinite_flag, int n
@@ -287,112 +254,68 @@ JEPA_API void jepa_muon_step_bf16(
 /* =========================================================================
  * 5. Phase 2 Next-Concept Modeling (NCM): Multiscale RVQ + Block-Causal Attn
  * ========================================================================= */
-JEPA_API void jepa_rvq_quantize_ema_fwd(
-    jepa_cublas_t cublas, jepa_stream_t stream,
-    const float* z, float* codebook, float* ema_cluster, float* ema_embed_sum,
-    int32_t* out_indices, float* out_z_q, float* out_commit_loss,
-    float* scratch, int N, int V, int D, int update_ema, float ema_decay
-);
 
-JEPA_API void jepa_rvq_bwd(
-    jepa_stream_t stream,
-    const float* dz_q, const float* z, const float* z_q, float* dz,
-    int N, int D, float commit_weight
-);
 
-JEPA_API void jepa_ncm_block_causal_fwd(
-    jepa_stream_t stream,
-    const float* q, const float* k, const float* v,
-    const int32_t* scale_id, const uint8_t* valid_mask,
-    float* out, float* lse, int B, int H_q, int H_kv, int L
-);
 
-JEPA_API void jepa_ncm_block_causal_bwd(
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* =========================================================================
+ * Swept targets, D14 loss and state-only decoder helpers (sweep_ops.cu)
+ * ========================================================================= */
+JEPA_API void jepa_sep_prefix_count(jepa_stream_t stream, const uint8_t* bytes, int32_t* cnt, int B, int L, uint8_t sep);
+JEPA_API void jepa_sweep_sample_pairs(
     jepa_stream_t stream,
+    const uint8_t* bytes, const int32_t* sepcnt,
+    const int32_t* on_ends, const int32_t* on_counts,
+    const int32_t* ema_ends, const int32_t* ema_counts,
+    int B, int K, int L, int S, int T,
+    int ctx_lo, int ctx_hi, int n_min, int n_max, int dec_span, uint8_t sep, uint32_t seed,
+    int32_t* pair_ctx_row, int32_t* pair_tgt_row, int32_t* pair_copy_row, uint8_t* pair_copy_valid, float* pair_n, uint8_t* pair_valid,
+    int32_t* ctx_row, int32_t* ctx_b, int32_t* ctx_end, int32_t* ctx_span, uint8_t* ctx_valid,
+    float* valid_count);
+JEPA_API void jepa_gather_rows(jepa_stream_t stream, const float* src, const int32_t* idx, const uint8_t* valid, float* dst, int P, int D);
+JEPA_API void jepa_scatter_add_rows(jepa_stream_t stream, const float* d_rows, const int32_t* idx, const uint8_t* valid, float* d_dst, int P, int D, float scale);
+JEPA_API void jepa_add_horizon_sin(jepa_stream_t stream, const float* in, const float* n, float* out, int P, int D, float amp);
+JEPA_API void jepa_vicreg_masked(jepa_cublas_t cublas, jepa_stream_t stream, const float* h, const uint8_t* mask, float* dh,
+                                 float* acc, float* scratch, int N, int D, float var_w, float cov_w);
+JEPA_API void jepa_ln_cos_loss(jepa_stream_t stream, const float* pred, const float* tgt, const uint8_t* valid, const float* n,
+    float* dpred, float* stats, const float* valid_count, float scale, int P, int D);
+JEPA_API void jepa_ln_rows_fwd(jepa_stream_t stream, const float* x, float* y, float* inv_std, int R, int D);
+JEPA_API void jepa_ln_rows_bwd(jepa_stream_t stream, const float* y, const float* dy, const float* inv_std, float* dx, int R, int D);
+JEPA_API void jepa_repeat_add_pos_fwd(jepa_stream_t stream, const float* in, const float* pos, float* out, int n_in, int rep, int D);
+JEPA_API void jepa_repeat_add_pos_bwd(jepa_stream_t stream, const float* dout, float* din, float* dpos, int n_in, int rep, int D);
+JEPA_API void jepa_gather_span_bytes(jepa_stream_t stream, const uint8_t* bytes, const int32_t* ctx_b, const int32_t* ctx_end,
+    const int32_t* ctx_span, const uint8_t* ctx_valid, uint8_t* tgt, uint8_t* mask, int R, int L, int span);
+JEPA_API void jepa_masked_byte_ce(jepa_stream_t stream, const float* logits, const uint8_t* tgt, const uint8_t* mask, float* dlogits,
+    float* stats, float* n_masked_scratch, float scale, int N);
+
+/* attn_gemm.cu: causal GQA attention on cuBLAS batched GEMMs (tensor cores via TF32 on sm_80+). L <= 1024, no window.
+ * S and dS scratch are each B*H_q*L*L floats. Return 0 on success. */
+JEPA_API int jepa_gemm_f32_sb(jepa_cublas_t handle, jepa_stream_t stream, int trans_a, int trans_b, int M, int N, int K,
+    float alpha, const float* A, long long stride_a, const float* B, long long stride_b,
+    float beta, float* C, long long stride_c, int batch);
+JEPA_API int jepa_attn_gemm_fwd(jepa_cublas_t cublas, jepa_stream_t stream,
+    const float* q, const float* k, const float* v, const uint8_t* valid_mask,
+    float* out, float* lse, float* S, int B, int H_q, int H_kv, int L);
+JEPA_API int jepa_attn_gemm_bwd(jepa_cublas_t cublas, jepa_stream_t stream,
     const float* dout, const float* out, const float* lse,
-    const float* q, const float* k, const float* v,
-    const int32_t* scale_id, const uint8_t* valid_mask,
-    float* dq, float* dk, float* dv, int B, int H_q, int H_kv, int L
-);
-
-JEPA_API void jepa_cross_entropy_fwd_bwd(
-    jepa_stream_t stream,
-    const float* logits, const int32_t* targets,
-    float* dlogits, float* out_loss, float* out_acc,
-    int N, int V, float loss_scale
-);
-
-JEPA_API void jepa_downsample_avg_1d(
-    jepa_stream_t stream, const float* in, float* out, int B, int L_in, int D, int stride
-);
-
-JEPA_API void jepa_downsample_avg_bwd_1d(
-    jepa_stream_t stream, const float* dout, float* din, int B, int L_in, int D, int stride
-);
-
-JEPA_API void jepa_upsample_add_1d(
-    jepa_stream_t stream, const float* coarse, float* fine_acc, int B, int L_fine, int D, int stride
-);
-
-JEPA_API void jepa_upsample_add_bwd_1d(
-    jepa_stream_t stream, const float* dfine, float* dcoarse, int B, int L_fine, int D, int stride
-);
-
-JEPA_API void jepa_ncm_pack_seq(
-    jepa_stream_t stream, const float* cond, const float* s_proj, const float* pos_emb,
-    float* seq_out, int B, int L_seq, int P_prefix, int s0_len, int D
-);
-
-JEPA_API void jepa_ncm_unpack_grad(
-    jepa_stream_t stream, const float* dseq, float* dcond, float* ds_proj, float* dpos_emb,
-    int B, int L_seq, int P_prefix, int s0_len, int D
-);
-
-JEPA_API void jepa_ncm_strip_prefix(
-    jepa_stream_t stream, const float* seq_in, float* out_no_prefix, int B, int L_seq, int P_prefix, int D
-);
-
-JEPA_API void jepa_ncm_pad_prefix_grad(
-    jepa_stream_t stream, const float* dout_no_prefix, float* dseq_out, int B, int L_seq, int P_prefix, int D
-);
-
-JEPA_API void jepa_gather_ncm_prefix(
-    jepa_stream_t stream, const float* h_online, const int32_t* chunk_ends, const uint8_t* valid_mask,
-    const float* pred_1n, float* prefix_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix
-);
-
-JEPA_API void jepa_scatter_ncm_prefix_bwd(
-    jepa_stream_t stream, const float* dprefix, const int32_t* chunk_ends, const uint8_t* valid_mask,
-    float* dh_online, float* dpred_out, int B, int K_cap, int D, int block_i, int blk_len, int P_prefix, float chunk_scale
-);
-
-JEPA_API void jepa_hnet_dechunk_causal_fwd(
-    jepa_stream_t stream,
-    const float* z_chunks, const int32_t* chunk_ends, const uint8_t* valid_mask,
-    const float* probs, const float* h_byte, float* out,
-    int B, int L, int K_cap, int D
-);
-
-JEPA_API void jepa_hnet_dechunk_causal_bwd(
-    jepa_stream_t stream,
-    const float* dout, const int32_t* chunk_ends, const uint8_t* valid_mask,
-    const float* probs, float* dz_chunks, float* dh_byte_accum,
-    int B, int L, int K_cap, int D, float skip_scale
-);
-
-JEPA_API void jepa_selective_byte_ce_fwd_bwd(
-    jepa_stream_t stream,
-    const float* logits, const float* conf_logit, const uint8_t* targets,
-    float* dlogits, float* dconf_logit, float* out_stats_4f,
-    int B, int L, float loss_scale, float aux_w, float abstain_tau
-);
-
-JEPA_API void jepa_clamped_grad_add(
-    jepa_stream_t stream,
-    float* jepa_grad, const float* dec_grad,
-    const float* jepa_norm_sq, const float* dec_norm_sq,
-    int n, float req_scale, float max_ratio
-);
+    const float* q, const float* k, const float* v, const uint8_t* valid_mask,
+    float* dq, float* dk, float* dv, float* S, float* dS, int B, int H_q, int H_kv, int L);
 
 #ifdef __cplusplus
 }

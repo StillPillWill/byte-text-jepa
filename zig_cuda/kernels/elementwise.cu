@@ -255,9 +255,10 @@ __global__ void k_swiglu_fwd_f4(const float4* __restrict__ g, const float4* __re
     out[i] = o;
 }
 
+// g/dg and u/du may alias (the FFN-recompute backward runs it in place), so they are not __restrict__.
 __global__ void k_swiglu_bwd_f4(
-    const float4* __restrict__ dout, const float4* __restrict__ g, const float4* __restrict__ u,
-    float4* __restrict__ dg, float4* __restrict__ du, int n4
+    const float4* __restrict__ dout, const float4* g, const float4* u,
+    float4* dg, float4* du, int n4
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
@@ -599,157 +600,6 @@ void jepa_add_inplace(jepa_stream_t stream, float* a, const float* b, int n) {
     );
 }
 
-__global__ void k_sub_inplace_f4(float4* __restrict__ a, const float4* __restrict__ b, int n4) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n4) return;
-    float4 av = a[i], bv = b[i];
-    av.x -= bv.x; av.y -= bv.y; av.z -= bv.z; av.w -= bv.w;
-    a[i] = av;
-}
-
-void jepa_sub_inplace(jepa_stream_t stream, float* a, const float* b, int n) {
-    int n4 = n >> 2;
-    k_sub_inplace_f4<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        reinterpret_cast<float4*>(a), reinterpret_cast<const float4*>(b), n4
-    );
-}
-
-__global__ void k_add_row_bias_fwd_f4(const float4* __restrict__ x, const float4* __restrict__ bias, float4* __restrict__ out, int B, int D4) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * D4) return;
-    int d4 = idx % D4;
-    float4 xv = x[idx], bv = bias[d4];
-    out[idx] = make_float4(xv.x + bv.x, xv.y + bv.y, xv.z + bv.z, xv.w + bv.w);
-}
-
-__global__ void k_add_row_bias_bwd(const float* __restrict__ dx, float* __restrict__ dbias, int B, int D, float scale) {
-    int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= D) return;
-    float s = 0.0f;
-    for (int b = 0; b < B; ++b) s += dx[(size_t)b * D + d];
-    dbias[d] += s * scale;
-}
-
-void jepa_add_row_bias_fwd(jepa_stream_t stream, const float* x, const float* bias_row, float* out, int B, int D) {
-    int D4 = D >> 2;
-    int total = B * D4;
-    k_add_row_bias_fwd_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        reinterpret_cast<const float4*>(x), reinterpret_cast<const float4*>(bias_row), reinterpret_cast<float4*>(out), B, D4
-    );
-}
-
-void jepa_add_row_bias_bwd(jepa_stream_t stream, const float* dx, float* dbias_row, int B, int D, float scale) {
-    k_add_row_bias_bwd<<<(D + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dx, dbias_row, B, D, scale);
-}
-
-__global__ void k_add_pos_emb_fwd_f4(float4* __restrict__ x, const float4* __restrict__ pos, int B, int L, int D4) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int LD4 = L * D4;
-    if (idx >= B * LD4) return;
-    int p_idx = idx % LD4;
-    float4 xv = x[idx], pv = pos[p_idx];
-    x[idx] = make_float4(xv.x + pv.x, xv.y + pv.y, xv.z + pv.z, xv.w + pv.w);
-}
-
-__global__ void k_add_pos_emb_bwd(const float* __restrict__ dx, float* __restrict__ dpos, int B, int L, int D) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int LD = L * D;
-    if (idx >= LD) return;
-    float s = 0.0f;
-    for (int b = 0; b < B; ++b) s += dx[(size_t)b * LD + idx];
-    dpos[idx] += s;
-}
-
-void jepa_add_pos_emb_fwd(jepa_stream_t stream, float* x, const float* pos_emb, int B, int L, int D) {
-    int total = B * L * (D >> 2);
-    k_add_pos_emb_fwd_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        reinterpret_cast<float4*>(x), reinterpret_cast<const float4*>(pos_emb), B, L, D >> 2
-    );
-}
-
-void jepa_add_pos_emb_bwd(jepa_stream_t stream, const float* dx, float* dpos_emb, int B, int L, int D) {
-    int total = L * D;
-    k_add_pos_emb_bwd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dx, dpos_emb, B, L, D);
-}
-
-__global__ void k_gather_i32_emb_f4(const int32_t* __restrict__ ids, const float4* __restrict__ table, float4* __restrict__ out, int N, int D4) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N * D4) return;
-    int d4 = idx % D4;
-    int pos = idx / D4;
-    out[idx] = table[(size_t)ids[pos] * D4 + d4];
-}
-
-__global__ void k_gather_i32_emb_bwd(const int32_t* __restrict__ ids, const float* __restrict__ dout, float* __restrict__ dtable, int N, int D) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N * D) return;
-    int d = idx % D;
-    int pos = idx / D;
-    atomicAdd(&dtable[(size_t)ids[pos] * D + d], dout[idx]);
-}
-
-void jepa_gather_i32_emb_fwd(jepa_stream_t stream, const int32_t* ids, const float* table, float* out, int N, int D) {
-    int D4 = D >> 2;
-    int total = N * D4;
-    k_gather_i32_emb_f4<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        ids, reinterpret_cast<const float4*>(table), reinterpret_cast<float4*>(out), N, D4
-    );
-}
-
-void jepa_gather_i32_emb_bwd(jepa_stream_t stream, const int32_t* ids, const float* dout, float* dtable, int N, int D) {
-    int total = N * D;
-    k_gather_i32_emb_bwd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(ids, dout, dtable, N, D);
-}
-
-__global__ void k_u8_to_i32(const uint8_t* __restrict__ src, int32_t* __restrict__ dst, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = (int32_t)src[i];
-}
-
-void jepa_u8_to_i32(jepa_stream_t stream, const uint8_t* src, int32_t* dst, int n) {
-    k_u8_to_i32<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, n);
-}
-
-__global__ void k_argmax_rows(const float* __restrict__ logits, int32_t* __restrict__ out_ids, int N, int V) {
-    int n = blockIdx.x;
-    if (n >= N) return;
-    const float* row = logits + (size_t)n * V;
-    float mx = -1e30f;
-    int best_v = 0;
-    for (int v = threadIdx.x; v < V; v += blockDim.x) {
-        float x = row[v];
-        if (x > mx) { mx = x; best_v = v; }
-    }
-    __shared__ float s_val[8];
-    __shared__ int s_idx[8];
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_down_sync(0xffffffffu, mx, off);
-        int oi = __shfl_down_sync(0xffffffffu, best_v, off);
-        if (ov > mx || (ov == mx && oi < best_v)) { mx = ov; best_v = oi; }
-    }
-    if (lane == 0) { s_val[wid] = mx; s_idx[wid] = best_v; }
-    __syncthreads();
-    int nw = blockDim.x >> 5;
-    if (wid == 0) {
-        mx = (lane < nw) ? s_val[lane] : -1e30f;
-        best_v = (lane < nw) ? s_idx[lane] : 0;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, mx, off);
-            int oi = __shfl_down_sync(0xffffffffu, best_v, off);
-            if (ov > mx || (ov == mx && oi < best_v)) { mx = ov; best_v = oi; }
-        }
-        if (lane == 0) out_ids[n] = best_v;
-    }
-}
-
-void jepa_argmax_rows(jepa_stream_t stream, const float* logits, int32_t* out_ids, int N, int V) {
-    int threads = (V <= 256) ? 128 : 256;
-    k_argmax_rows<<<N, threads, 0, (cudaStream_t)stream>>>(logits, out_ids, N, V);
-}
-
 /* Fused split: (B, L, 3*H*32) -> q, k, v each (B, H, L, 32) in ONE launch */
 __global__ void k_qkv_split_bhl(
     const float* __restrict__ qkv, float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
@@ -1069,38 +919,6 @@ __global__ void k_bhld_to_blhd(const float* __restrict__ src, float* __restrict_
     dst[idx] = src[(((size_t)b * H + h) * L + t) * 32 + d];
 }
 
-/* Slice zero-overlap future blocks B_1..B_{M-1} from byte_ids (B, L) -> tgt_bytes (B*(M-1), blk_len) */
-__global__ void k_slice_future_blocks_u8(
-    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int B, int L, int M, int blk_len
-) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int Mm1 = M - 1;
-    int total = B * Mm1 * blk_len;
-    if (idx >= total) return;
-    int pos = idx % blk_len;
-    int rem = idx / blk_len;
-    int j_idx = rem % Mm1; // 0..M-2 -> block j = j_idx + 1
-    int b = rem / Mm1;
-    dst[idx] = src[(size_t)b * L + (j_idx + 1) * blk_len + pos];
-}
-
-/* Gather block i slice: h_blocks (B, M, D) -> out (B, D) and scatter back */
-__global__ void k_gather_block_slice(const float* __restrict__ h_blocks, float* __restrict__ out, int B, int M, int D, int blk_idx) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * D) return;
-    int d = idx % D;
-    int b = idx / D;
-    out[idx] = h_blocks[((size_t)b * M + blk_idx) * D + d];
-}
-
-__global__ void k_scatter_add_block_slice(const float* __restrict__ grad, float* __restrict__ dh_blocks, int B, int M, int D, int blk_idx, float scale) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * D) return;
-    int d = idx % D;
-    int b = idx / D;
-    dh_blocks[((size_t)b * M + blk_idx) * D + d] += grad[idx] * scale;
-}
-
 void jepa_transpose_blhd_to_bhld(jepa_stream_t stream, const float* src, float* dst, int B, int L, int H) {
     int total = B * H * L * 32;
     k_blhd_to_bhld<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, B, L, H);
@@ -1111,63 +929,142 @@ void jepa_transpose_bhld_to_blhd(jepa_stream_t stream, const float* src, float* 
     k_bhld_to_blhd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, B, L, H);
 }
 
-void jepa_slice_future_blocks_u8(jepa_stream_t stream, const uint8_t* src, uint8_t* dst, int B, int L, int M, int blk_len) {
-    int total = B * (M - 1) * blk_len;
-    k_slice_future_blocks_u8<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, B, L, M, blk_len);
+/* =========================================================================
+ * Fused BF16-output variants of the layer's elementwise steps (BF16 path). Each matches the FP32 kernel followed by
+ * jepa_cast_f32_to_bf16 bit for bit (same arithmetic, round-to-nearest-even), without the FP32 round trip.
+ * ========================================================================= */
+static __device__ __forceinline__ uint16_t f2bf_rn(float x) {
+    __nv_bfloat16 b = __float2bfloat16_rn(x);
+    return *reinterpret_cast<uint16_t*>(&b);
+}
+static __device__ __forceinline__ void st_bf16x4(uint16_t* p, float a, float b, float c, float d) {
+    uint2 v;
+    v.x = (uint32_t)f2bf_rn(a) | ((uint32_t)f2bf_rn(b) << 16);
+    v.y = (uint32_t)f2bf_rn(c) | ((uint32_t)f2bf_rn(d) << 16);
+    *reinterpret_cast<uint2*>(p) = v;
 }
 
-void jepa_gather_block_slice(jepa_stream_t stream, const float* h_blocks, float* out, int B, int M, int D, int blk_idx) {
-    int total = B * D;
-    k_gather_block_slice<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(h_blocks, out, B, M, D, blk_idx);
-}
-
-void jepa_scatter_add_block_slice(jepa_stream_t stream, const float* grad, float* dh_blocks, int B, int M, int D, int blk_idx, float scale) {
-    int total = B * D;
-    k_scatter_add_block_slice<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(grad, dh_blocks, B, M, D, blk_idx, scale);
-}
-
-/* Hard Dynamic Gradient-Norm Dominance Clamp (Zero CPU Sync!):
- *   jepa_grad += min(req_scale, max_ratio * ||jepa_grad|| / ||dec_grad||) * dec_grad
- *   Mathematically guarantees ||dec_contrib|| <= max_ratio * ||jepa_grad|| at every step! */
-__global__ void k_clamped_grad_add_f4(
-    float* __restrict__ jepa_grad,
-    const float* __restrict__ dec_grad,
-    const float* __restrict__ jepa_norm_sq,
-    const float* __restrict__ dec_norm_sq,
-    int n, float req_scale, float max_ratio
+/* RES=false: out = bf16(rmsnorm(x) * w).  RES=true: x_mid = x + sub (FP32, written), out = bf16(rmsnorm(x_mid) * w). */
+template <bool RES>
+__global__ void k_rmsnorm_fwd_bf16out(
+    const float* __restrict__ x, const float* __restrict__ sub, float* __restrict__ x_mid,
+    const float* __restrict__ w, uint16_t* __restrict__ out, float* __restrict__ inv_rms, int rows, int dim, float eps
 ) {
-    float n_j = sqrtf(fmaxf(*jepa_norm_sq, 0.0f));
-    float n_d = sqrtf(fmaxf(*dec_norm_sq, 0.0f));
-    float eff = 0.0f;
-    if (n_d > 1e-8f && n_j > 0.0f && req_scale > 0.0f) {
-        float cap = (max_ratio * n_j) / n_d;
-        eff = (req_scale < cap) ? req_scale : cap;
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int vec_dim = dim >> 2;
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t)row * dim);
+    const float4* sr = reinterpret_cast<const float4*>(RES ? sub + (size_t)row * dim : x);
+    float4* mr = reinterpret_cast<float4*>(RES ? x_mid + (size_t)row * dim : nullptr);
+    const float4* wr = reinterpret_cast<const float4*>(w);
+    uint16_t* orow = out + (size_t)row * dim;
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < vec_dim; i += blockDim.x) {
+        float4 v = xr[i];
+        if (RES) {
+            float4 sv = sr[i];
+            v.x += sv.x; v.y += sv.y; v.z += sv.z; v.w += sv.w;
+            mr[i] = v;
+        }
+        sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
-    if (eff <= 0.0f) return;
-    int n4 = n >> 2;
+    __shared__ float smem[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    sum_sq = warp_reduce_sum(sum_sq);
+    if (lane == 0) smem[wid] = sum_sq;
+    __syncthreads();
+    int nw = blockDim.x >> 5;
+    float total = (threadIdx.x < nw) ? smem[lane] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(total / (float)dim + eps);
+    __syncthreads();
+    float ir = smem[0];
+    if (threadIdx.x == 0 && inv_rms != nullptr) inv_rms[row] = ir;
+    const float4* vr = RES ? reinterpret_cast<const float4*>(mr) : xr;
+    for (int i = threadIdx.x; i < vec_dim; i += blockDim.x) {
+        float4 v = vr[i], wv = wr[i];
+        st_bf16x4(orow + 4 * i, v.x * ir * wv.x, v.y * ir * wv.y, v.z * ir * wv.z, v.w * ir * wv.w);
+    }
+}
+
+void jepa_rmsnorm_fwd_bf16out(jepa_stream_t stream, const float* x, const float* weight, uint16_t* out, float* inv_rms,
+                              int rows, int dim, float eps) {
+    int threads = (dim <= 256) ? 64 : 128;
+    k_rmsnorm_fwd_bf16out<false><<<rows, threads, 0, (cudaStream_t)stream>>>(x, nullptr, nullptr, weight, out, inv_rms, rows, dim, eps);
+}
+
+void jepa_residual_rmsnorm_fwd_bf16out(jepa_stream_t stream, const float* x, const float* sub, float* x_mid,
+                                       const float* weight, uint16_t* out, float* inv_rms, int rows, int dim, float eps) {
+    int threads = (dim <= 256) ? 64 : 128;
+    k_rmsnorm_fwd_bf16out<true><<<rows, threads, 0, (cudaStream_t)stream>>>(x, sub, x_mid, weight, out, inv_rms, rows, dim, eps);
+}
+
+__global__ void k_swiglu_fwd_bf16out(const float4* __restrict__ g, const float4* __restrict__ u, uint16_t* __restrict__ out, int n4) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n4) {
-        float4 jv = reinterpret_cast<float4*>(jepa_grad)[i];
-        float4 dv = reinterpret_cast<const float4*>(dec_grad)[i];
-        jv.x += eff * dv.x; jv.y += eff * dv.y; jv.z += eff * dv.z; jv.w += eff * dv.w;
-        reinterpret_cast<float4*>(jepa_grad)[i] = jv;
-    }
-    int tail = n4 << 2;
-    if (blockIdx.x == 0 && threadIdx.x < (n - tail)) {
-        int idx = tail + threadIdx.x;
-        jepa_grad[idx] += eff * dec_grad[idx];
-    }
+    if (i >= n4) return;
+    float4 gv = g[i], uv = u[i];
+    st_bf16x4(out + 4 * (size_t)i, fast_silu(gv.x) * uv.x, fast_silu(gv.y) * uv.y, fast_silu(gv.z) * uv.z, fast_silu(gv.w) * uv.w);
 }
 
-void jepa_clamped_grad_add(
-    jepa_stream_t stream,
-    float* jepa_grad, const float* dec_grad,
-    const float* jepa_norm_sq, const float* dec_norm_sq,
-    int n, float req_scale, float max_ratio
+void jepa_swiglu_fwd_bf16out(jepa_stream_t stream, const float* gate, const float* up, uint16_t* out, int n) {
+    int n4 = n >> 2;
+    k_swiglu_fwd_bf16out<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up), out, n4);
+}
+
+__global__ void k_add_out_f4(const float4* __restrict__ a, const float4* __restrict__ b, float4* __restrict__ out, int n4) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 x = a[i], y = b[i];
+    out[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+}
+
+/* out = a + b (replaces memcpy(out, a) + add_inplace(out, b)); n a multiple of 4. */
+void jepa_add_out(jepa_stream_t stream, const float* a, const float* b, float* out, int n) {
+    int n4 = n >> 2;
+    k_add_out_f4<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(a), reinterpret_cast<const float4*>(b), reinterpret_cast<float4*>(out), n4);
+}
+
+__global__ void k_head_rmsnorm_silu_fwd_bf16out(
+    const float* __restrict__ o_bhl, const float* __restrict__ z_blh, const float* __restrict__ nw,
+    uint16_t* __restrict__ out_blh, int B, int L, int H, float eps
 ) {
-    int blocks = ((n >> 2) + 255) / 256;
-    if (blocks < 1) blocks = 1;
-    k_clamped_grad_add_f4<<<blocks, 256, 0, (cudaStream_t)stream>>>(
-        jepa_grad, dec_grad, jepa_norm_sq, dec_norm_sq, n, req_scale, max_ratio
-    );
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int bhl = blockIdx.x * 4 + wid;
+    if (bhl >= B * H * L) return;
+    int t = bhl % L, rem = bhl / L, h = rem % H, b = rem / H;
+    float ov = o_bhl[(size_t)bhl * 32 + lane];
+    float sq = ov * ov;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    float ir = rsqrtf(sq * (1.0f / 32.0f) + eps);
+    size_t blh_off = (((size_t)b * L + t) * H + h) * 32 + lane;
+    float zv = z_blh[blh_off];
+    float sz = zv / (1.0f + expf(-zv));
+    out_blh[blh_off] = f2bf_rn((ov * ir * nw[lane]) * sz);
+}
+
+void jepa_head_rmsnorm_silu_fwd_bf16out(jepa_stream_t stream, const float* o_bhl, const float* z_blh, const float* nw,
+                                        uint16_t* out_blh, int B, int L, int H, float eps) {
+    int total = B * H * L;
+    k_head_rmsnorm_silu_fwd_bf16out<<<(total + 3) / 4, 128, 0, (cudaStream_t)stream>>>(o_bhl, z_blh, nw, out_blh, B, L, H, eps);
+}
+
+__global__ void k_bhld_to_blhd_bf16out(const float* __restrict__ src, uint16_t* __restrict__ dst, int B, int L, int H) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * H * L * 32;
+    if (idx >= total) return;
+    int d = idx & 31;
+    int rem = idx >> 5;
+    int h = rem % H;
+    rem /= H;
+    int t = rem % L;
+    int b = rem / L;
+    dst[idx] = f2bf_rn(src[(((size_t)b * H + h) * L + t) * 32 + d]);
+}
+
+void jepa_transpose_bhld_to_blhd_bf16out(jepa_stream_t stream, const float* src, uint16_t* dst, int B, int L, int H) {
+    int total = B * H * L * 32;
+    k_bhld_to_blhd_bf16out<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, B, L, H);
 }
