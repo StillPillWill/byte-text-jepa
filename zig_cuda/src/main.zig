@@ -229,6 +229,7 @@ pub fn main() !void {
     const d_t_counts = io_arena.alloc(i32, B_tgt);
 
     const d_h_online = io_arena.alloc(f32, B * K_cap * D);
+    const d_h_dec_cond = io_arena.alloc(f32, B * K_cap * D); // h_online + pred_1n(h_online) for decoder!
     const d_inv_rms_on = io_arena.alloc(f32, B * K_cap);
     const d_dh_online = io_arena.alloc(f32, B * K_cap * D);
     const d_h_tgt_out = io_arena.alloc(f32, B_tgt * K_tgt * D);
@@ -371,10 +372,11 @@ pub fn main() !void {
 
         const collect_metrics = ((step + 1) == 1 or (step + 1) % cfg.log_interval == 0 or (step + 1) == total_steps);
 
-        for (0..cfg.grad_accum) |_| {
+        for (0..cfg.grad_accum) |micro_i| {
             const cur = buf_idx & 1;
             const nxt = cur ^ 1;
             buf_idx += 1;
+            const drop_skip = (micro_i & 1) == 1; // 50% byte-skip dropout: forces decoder to decode from 124M JEPA concepts!
 
             if (train_ds) |*ds| ds.sampleBatch(h_bytes[nxt].slice, B, L) else for (h_bytes[nxt].slice) |*v| v.* = rand.int(u8);
             cuda.memcpyH2D(d_bytes[nxt], h_bytes[nxt].slice.ptr, B * L, copy_stream);
@@ -474,12 +476,22 @@ pub fn main() !void {
                 }
             }
 
-            // --- C2. CONCURRENT REVERSED H-NET BYTE DECODER + CONFIDENCE GATE (ALL 2,048B x 128 DOCS/STEP!) ---
+            // --- C2. CONCURRENT 9.63M REVERSED H-NET DECODER: JEPA (h_online + pred_1n) + 50% SKIP DROPOUT! ---
+            // Compute JEPA's 1n future forecast for every chunk k and add to h_online -> decoder sees BOTH past & forecast!
+            {
+                const rk = B * K_cap;
+                cuda.jepa_add_row_bias_fwd(compute_stream, d_h_online, model.horizon_emb, d_h_dec_cond, @intCast(rk), @intCast(D));
+                model.horizon_gate.fwd(cublas, compute_stream, d_h_dec_cond, model.wk.d_gate, model.wk.x_bf16, rk, cfg.use_bf16);
+                model.horizon_up.fwd(cublas, compute_stream, d_h_dec_cond, model.wk.d_up, model.wk.x_bf16, rk, cfg.use_bf16);
+                cuda.jepa_swiglu_fwd(compute_stream, model.wk.d_gate, model.wk.d_up, model.wk.ff_act, @intCast(rk * d_ff));
+                model.horizon_down.fwd(cublas, compute_stream, model.wk.ff_act, d_h_dec_cond, model.wk.x_bf16, rk, cfg.use_bf16);
+                cuda.jepa_add_inplace(compute_stream, d_h_dec_cond, d_h_online, @intCast(rk * D));
+            }
             const dmet = hnet_dec.forwardBackward(
-                cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, d_h_byte, d_bytes[cur],
-                micro_scale, collect_metrics,
+                cublas, compute_stream, d_h_dec_cond, d_chunk_ends, d_valid, d_probs, d_h_byte, d_bytes[cur],
+                micro_scale, collect_metrics and !drop_skip, drop_skip,
             );
-            if (collect_metrics) {
+            if (collect_metrics and !drop_skip) {
                 dec_bpb_sum += dmet.dec_bpb;
                 sel_bpb_sum += dmet.sel_bpb;
                 commit_sum += dmet.commit_rate;
@@ -496,16 +508,16 @@ pub fn main() !void {
             cuda.jepa_causal_block_pool_bwd(compute_stream, d_dh_blocks, d_chunk_ends, d_valid, d_dh_online, @intCast(B), @intCast(K_cap), @intCast(D), @intCast(M), @intCast(blk_len));
             // Update dechunk_proj.dw & skip_proj.dw (and accumulate into JEPA ONLY if eff_dec_gw > 0, hard-clamped <= 20% of JEPA grad!)
             hnet_dec.accumulateIntoJepa(
-                cublas, compute_stream, d_h_online, d_h_byte, d_chunk_ends, d_valid, d_probs,
-                d_dh_online, null, model.wk.d_sub, eff_dec_gw,
+                cublas, compute_stream, d_h_dec_cond, d_h_byte, d_chunk_ends, d_valid, d_probs,
+                d_dh_online, null, model.wk.d_sub, eff_dec_gw, drop_skip,
             );
             model.backwardBackboneOnline(cublas, compute_stream, d_valid, d_dh_online, d_inv_rms_on, B, K_cap);
             model.chunk_proj.bwd(cublas, compute_stream, d_packed, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
             cuda.jepa_hnet_pack_bwd(compute_stream, d_dpacked, d_chunk_ends, d_valid, d_dh_byte, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
-            if (eff_dec_gw > 0.0) {
+            if (eff_dec_gw > 0.0 and !drop_skip) {
                 hnet_dec.accumulateIntoJepa(
-                    cublas, compute_stream, d_h_online, d_h_byte, d_chunk_ends, d_valid, d_probs,
-                    null, d_dh_byte, d_dh_router_tmp, eff_dec_gw,
+                    cublas, compute_stream, d_h_dec_cond, d_h_byte, d_chunk_ends, d_valid, d_probs,
+                    null, d_dh_byte, d_dh_router_tmp, eff_dec_gw, false,
                 );
             }
 
@@ -646,9 +658,19 @@ pub fn main() !void {
             const val_indoc = val_indoc_sum / @as(f32, @floatFromInt(M - 1));
             last_val_acc = val_acc;
 
-            const val_dec = hnet_dec.evalBatch(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0]);
-            const val_no_jepa = hnet_dec.evalBatchAblated(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0], true, false);
-            const val_jepa_only = hnet_dec.evalBatchAblated(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0], false, true);
+            // Build JEPA cond = h_online + pred_1n(h_online) for held-out eval & ablations!
+            {
+                const rk = B * K_cap;
+                cuda.jepa_add_row_bias_fwd(compute_stream, d_h_online, model.horizon_emb, d_h_dec_cond, @intCast(rk), @intCast(D));
+                model.horizon_gate.fwd(cublas, compute_stream, d_h_dec_cond, model.wk.d_gate, model.wk.x_bf16, rk, cfg.use_bf16);
+                model.horizon_up.fwd(cublas, compute_stream, d_h_dec_cond, model.wk.d_up, model.wk.x_bf16, rk, cfg.use_bf16);
+                cuda.jepa_swiglu_fwd(compute_stream, model.wk.d_gate, model.wk.d_up, model.wk.ff_act, @intCast(rk * d_ff));
+                model.horizon_down.fwd(cublas, compute_stream, model.wk.ff_act, d_h_dec_cond, model.wk.x_bf16, rk, cfg.use_bf16);
+                cuda.jepa_add_inplace(compute_stream, d_h_dec_cond, d_h_online, @intCast(rk * D));
+            }
+            const val_dec = hnet_dec.evalBatch(cublas, compute_stream, d_h_dec_cond, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0]);
+            const val_no_jepa = hnet_dec.evalBatchAblated(cublas, compute_stream, d_h_dec_cond, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0], true, false);
+            const val_jepa_only = hnet_dec.evalBatchAblated(cublas, compute_stream, d_h_dec_cond, d_chunk_ends, d_valid, d_probs, vo_hb, d_bytes[0], false, true);
             const jepa_bpb_gain = val_no_jepa.dec_bpb - val_dec.dec_bpb;
             std.debug.print("  [VAL held-out] step {d} | val_nce={d:.4} val_ret240_h1={d:.3} val_indoc_h1={d:.3} | val_dec_bpb={d:.3} (noJEPA={d:.3} gain={d:.3} jepaOnly={d:.3}) sel={d:.3} cmt={d:.0}%\n", .{
                 step1, val_nce, val_acc, val_indoc, val_dec.dec_bpb, val_no_jepa.dec_bpb, jepa_bpb_gain, val_jepa_only.dec_bpb, val_dec.sel_bpb, val_dec.commit_rate * 100.0,
@@ -679,13 +701,19 @@ pub fn main() !void {
                     cuda.jepa_hnet_route_and_pack(compute_stream, j_hb, d_rq, d_rk, d_probs, d_bmask, d_packed, d_chunk_conf, d_chunk_ends, d_valid, d_counts, 1, @intCast(gen_pos), @intCast(D_b), @intCast(gen_k_cur));
                     model.chunk_proj.fwd(cublas, compute_stream, d_packed, model.online_inputs[0], model.wk.x_bf16, gen_k_cur, cfg.use_bf16);
                     model.forwardBackboneOnline(cublas, compute_stream, d_valid, d_h_online, d_inv_rms_on, 1, gen_k_cur, false);
+                    cuda.jepa_add_row_bias_fwd(compute_stream, d_h_online, model.horizon_emb, d_h_dec_cond, @intCast(gen_k_cur), @intCast(D));
+                    model.horizon_gate.fwd(cublas, compute_stream, d_h_dec_cond, model.wk.d_gate, model.wk.x_bf16, gen_k_cur, cfg.use_bf16);
+                    model.horizon_up.fwd(cublas, compute_stream, d_h_dec_cond, model.wk.d_up, model.wk.x_bf16, gen_k_cur, cfg.use_bf16);
+                    cuda.jepa_swiglu_fwd(compute_stream, model.wk.d_gate, model.wk.d_up, model.wk.ff_act, @intCast(gen_k_cur * d_ff));
+                    model.horizon_down.fwd(cublas, compute_stream, model.wk.ff_act, d_h_dec_cond, model.wk.x_bf16, gen_k_cur, cfg.use_bf16);
+                    cuda.jepa_add_inplace(compute_stream, d_h_dec_cond, d_h_online, @intCast(gen_k_cur * D));
                     jepa_bursts += 1;
                     burst_len = 0;
                 }
                 gen_seq[gen_pos] = 0; // causal placeholder (never seen by byte[t-1] or chunks<t!)
                 cuda.memcpyH2D(d_gen_bytes, &gen_seq, L_cur, compute_stream);
                 const g_hb = model.forwardByteFrontEnd(cublas, compute_stream, d_gen_bytes, 1, L_cur, false);
-                const pred_res = hnet_dec.predictNextByte(cublas, compute_stream, d_h_online, d_chunk_ends, d_valid, d_probs, g_hb, L_cur, gen_k_cur, 0.70, rand);
+                const pred_res = hnet_dec.predictNextByte(cublas, compute_stream, d_h_dec_cond, d_chunk_ends, d_valid, d_probs, g_hb, L_cur, gen_k_cur, 0.70, rand);
                 gen_seq[gen_pos] = pred_res.byte;
                 gen_pos += 1;
                 burst_len += 1;
