@@ -236,9 +236,9 @@ pub fn main() !void {
 
     const d_h_blocks = io_arena.alloc(f32, B * M * D);
     const d_dh_blocks = io_arena.alloc(f32, B * M * D);
-    const Q_SLOTS: usize = 4; // 4 x 240 = 960 EMA hard-negative FIFO queue!
+    const Q_SLOTS: usize = 1; // 240-pool (high in-doc hard-negative ratio -> drove 52.5% val_indoc_h1!)
     const d_y_pool = io_arena.alloc(f32, Q_SLOTS * B_tgt * D);
-    const d_y_future = d_y_pool; // slot 0 always holds the current microbatch's 240 EMA targets
+    const d_y_future = d_y_pool;
     var q_filled_slots: usize = 1;
 
     const d_ctx_i = io_arena.alloc(f32, B * D);
