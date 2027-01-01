@@ -360,17 +360,29 @@ pub const HNetRevDecoder = struct {
         }
     }
 
-    pub fn evalBatch(
+    /// Forward-only held-out evaluation on B * L bytes.
+    /// Set `zero_jepa=true` to ablate JEPA concepts to 0 (tests decoder+skip alone),
+    /// or `zero_skip=true` to ablate h_byte skip to 0 (tests JEPA concepts alone!).
+    pub fn evalBatchAblated(
         self: HNetRevDecoder, cublas: cuda.CublasHandle, s: cuda.Stream,
         h_online: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8,
         probs: [*]const f32, h_byte: [*]const f32, target_bytes: [*]const u8,
+        zero_jepa: bool, zero_skip: bool,
     ) HNetDecMetrics {
         const B = self.B;
         const L = self.L;
         const K_cap = self.K_cap;
         const rows = B * L;
-        self.dechunk_proj.fwd(cublas, s, h_online, self.d_z_chunks, self.sc.x_bf16, B * K_cap, self.use_bf16);
-        self.skip_proj.fwd(cublas, s, h_byte, self.d_h_skip, self.sc.x_bf16, rows, self.use_bf16);
+        if (zero_jepa) {
+            cuda.memsetZero(self.d_z_chunks, B * K_cap * D_DEC * @sizeOf(f32), s);
+        } else {
+            self.dechunk_proj.fwd(cublas, s, h_online, self.d_z_chunks, self.sc.x_bf16, B * K_cap, self.use_bf16);
+        }
+        if (zero_skip) {
+            cuda.memsetZero(self.d_h_skip, rows * D_DEC * @sizeOf(f32), s);
+        } else {
+            self.skip_proj.fwd(cublas, s, h_byte, self.d_h_skip, self.sc.x_bf16, rows, self.use_bf16);
+        }
         cuda.jepa_hnet_dechunk_causal_fwd(s, self.d_z_chunks, chunk_ends, valid_mask, probs, self.d_h_skip, self.layer_inputs[0], @intCast(B), @intCast(L), @intCast(K_cap), D_DEC);
         for (0..NUM_LAYERS) |l| {
             const kv_h = if (self.layers[l].is_qsa) H_KV_DEC else H_DEC;
@@ -391,6 +403,14 @@ pub const HNetRevDecoder = struct {
             .sel_bpb = if (st[2] > 0.5) (st[1] / st[2]) * inv_ln2 else st[0] * inv_ln2,
             .sel_loss = st[3],
         };
+    }
+
+    pub fn evalBatch(
+        self: HNetRevDecoder, cublas: cuda.CublasHandle, s: cuda.Stream,
+        h_online: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8,
+        probs: [*]const f32, h_byte: [*]const f32, target_bytes: [*]const u8,
+    ) HNetDecMetrics {
+        return self.evalBatchAblated(cublas, s, h_online, chunk_ends, valid_mask, probs, h_byte, target_bytes, false, false);
     }
 
     pub fn predictNextByte(
