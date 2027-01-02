@@ -62,19 +62,9 @@ def main() -> None:
         },
     )
 
-    # Clean dashboard metric definitions (0_key/* sorts to the very top: strictly 6 core charts!)
+    # Plain live step curves (no extra .min/.max summary clutter)
     wandb.define_metric("global_step")
     wandb.define_metric("*", step_metric="global_step")
-    for k in (
-        "0_key/dec_bpb", "0_key/jepa_loss", "0_key/val_jepa_loss",
-        "val/bpb", "val/span_bpb", "dec/bpb_train", "loss/jepa", "val/jepa_loss",
-    ):
-        wandb.define_metric(k, summary="min")
-    for k in (
-        "0_key/jepa_gap_n128", "0_key/jepa_gap_n512", "0_key/val_forecast_gain",
-        "val/forecast_gain", "collapse/eff_rank", "sens/ratio",
-    ):
-        wandb.define_metric(k, summary="max")
 
     path = Path(args.jsonl)
     log_path = Path(args.log_file)
