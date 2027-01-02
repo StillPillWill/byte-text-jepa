@@ -6,7 +6,6 @@ const ckpt_mod = @import("checkpoint.zig");
 const live_mod = @import("live_config.zig");
 const tape = @import("model_tape.zig");
 const SD = @import("state_decoder.zig").StateDecoder;
-const DEC_HORIZON: usize = SD.SPAN; // D5/D16: exact 32B span bookend — decoder reads s(t) and y_hat(t + 32), inside trained n=[32, 1024]
 
 const CliArgs = struct {
     preset: []const u8 = "190m",
@@ -342,29 +341,18 @@ const PredBufs = struct {
     }
 };
 
-/// Scratch of the forward-only Flow Matching predictor passes (decoder input, eval, generation).
-const FoBufs = struct { h: [*]f32, inv: [*]f32, q_row: [*]i32, q_valid: [*]u8, vel: [*]f32, tau: [*]f32 };
+/// Scratch of the forward-only blind predictor passes (decoder input, eval, generation).
+const FoBufs = struct { h: [*]f32, inv: [*]f32, q_row: [*]i32, q_valid: [*]u8 };
 
-/// Forward-only Continuous Flow Matching Euler sampler over R rows of Lp slots with T query tokens each.
-/// Integrates x1-prediction from z_0 ~ N(0, I) (tau=0) to y_hat (tau=1) in `fm_steps` steps (1-step during training, 4-step at eval/gen).
-fn predictFO(model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, fo: FoBufs, x_src: [*]const f32, ctx_row: [*]const i32, pair_valid: [*]const u8, n: [*]const f32, src_valid: [*]const u8, R: usize, T: usize, Lp: usize, B: usize, K: usize, seed: u32, fm_steps: usize, y_hat: [*]f32) void {
+/// Forward-only pure blind JEPA predictor over R rows of Lp slots with T query tokens each (ZERO target/noise input).
+fn predictFO(model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, fo: FoBufs, x_src: [*]const f32, ctx_row: [*]const i32, pair_valid: [*]const u8, n: [*]const f32, src_valid: [*]const u8, R: usize, T: usize, Lp: usize, B: usize, K: usize, y_hat: [*]f32) void {
     const D = model.cfg.d_model;
-    const total_p = R * T;
-    const steps: usize = @max(1, fm_steps);
-    const dt: f32 = 1.0 / @as(f32, @floatFromInt(steps));
-    cuda.jepa_fm_init_noise(s, y_hat, seed, @intCast(total_p * D));
     const G = @max(1, (B * K) / Lp);
-    for (0..steps) |si| {
-        const tau_val: f32 = @as(f32, @floatFromInt(si)) * dt;
-        const alpha: f32 = @min(1.0, dt / @max(1e-4, 1.0 - tau_val));
-        cuda.jepa_fill_f32(s, fo.tau, tau_val, @intCast(total_p));
-        var off: usize = 0;
-        while (off < R) : (off += G) {
-            const nr = @min(G, R - off);
-            const p0 = off * T;
-            model.predictorForward(cublas, s, x_src, ctx_row + p0, pair_valid + p0, n + p0, src_valid, y_hat + p0 * D, fo.tau + p0, nr, K, Lp, T, false, fo.h, fo.inv, fo.q_row + p0, fo.q_valid + p0, fo.vel + p0 * D);
-        }
-        cuda.jepa_fm_euler_step(s, y_hat, fo.vel, alpha, @intCast(total_p * D));
+    var off: usize = 0;
+    while (off < R) : (off += G) {
+        const nr = @min(G, R - off);
+        const p0 = off * T;
+        model.predictorForward(cublas, s, x_src, ctx_row + p0, pair_valid + p0, n + p0, src_valid, null, null, nr, K, Lp, T, false, fo.h, fo.inv, fo.q_row + p0, fo.q_valid + p0, y_hat + p0 * D);
     }
 }
 
@@ -818,7 +806,7 @@ pub fn main() !void {
         \\
     , .{
         actual_jepa_m,   cfg.ema_decay, S_ctx, cfg.ctx_lo, cfg.ctx_hi, T_tgt, cfg.n_min, cfg.n_max,
-        actual_dec_m,    DEC_HORIZON,    SD.SPAN, cfg.dec_grad_weight,
+        actual_dec_m,    cfg.dec_horizon, SD.SPAN, cfg.dec_grad_weight,
         L,               B,             cfg.grad_accum,
     });
 
@@ -907,12 +895,7 @@ pub fn main() !void {
         .inv = io_arena.alloc(f32, B * K_cap),
         .q_row = io_arena.alloc(i32, @max(P, R_dec)),
         .q_valid = io_arena.alloc(u8, @max(P, R_dec)),
-        .vel = io_arena.alloc(f32, @max(P, R_dec) * D),
-        .tau = io_arena.alloc(f32, @max(P, R_dec)),
     };
-    const d_z_tau = io_arena.alloc(f32, P * D);
-    const d_v_tgt = io_arena.alloc(f32, P * D);
-    const d_fm_tau = io_arena.alloc(f32, P);
     const d_y_tgt = io_arena.alloc(f32, P * D);
     const d_y_copy = io_arena.alloc(f32, P * D);
     const d_dpred = io_arena.alloc(f32, P * D);
@@ -934,7 +917,7 @@ pub fn main() !void {
         cuda.memcpyH2D(d_ones, h_ones.ptr, D * @sizeOf(f32), compute_stream);
     }
     const d_cstats = io_arena.alloc(f32, 10);
-    const d_n_dec = io_arena.alloc(f32, R_dec); // every decoder row gets y_hat(t + DEC_HORIZON) (D16), independent of SPAN
+    const d_n_dec = io_arena.alloc(f32, R_dec); // every decoder row gets y_hat(t + cfg.dec_horizon) (hot-swappable!)
     const d_dec_tgt = io_arena.alloc(u8, R_dec * SD.SPAN);
     const d_rec_end = io_arena.alloc(i32, R_dec);
     const d_rec_span = io_arena.alloc(i32, R_dec);
@@ -947,13 +930,9 @@ pub fn main() !void {
     const d_dsctx = io_arena.alloc(f32, R_dec * D); // decoder grad wrt s(t), used only when dec_grad_weight > 0
     const d_ds_enc = io_arena.alloc(f32, B * K_cap * D); // that gradient scattered onto the world-state rows (D16 tap)
     const d_gen_bytes = io_arena.alloc(u8, L);
-    {
-        const h_n = try allocator.alloc(f32, R_dec);
-        defer allocator.free(h_n);
-        for (h_n) |*v| v.* = @floatFromInt(DEC_HORIZON);
-        cuda.memcpyH2D(d_n_dec, h_n.ptr, R_dec * @sizeOf(f32), compute_stream);
-        cuda.sync(compute_stream);
-    }
+    var cur_dec_horizon: usize = cfg.dec_horizon;
+    cuda.jepa_fill_f32(compute_stream, d_n_dec, @floatFromInt(cur_dec_horizon), @intCast(R_dec));
+    cuda.sync(compute_stream);
 
     const d_ratio_loss = io_arena.alloc(f32, 1);
     const d_ratio_scratch = io_arena.alloc(f32, 2);
@@ -1131,14 +1110,12 @@ pub fn main() !void {
                 @intCast(B), @intCast(L), cfg.target_compression, cfg.ratio_loss_weight * micro_scale,
             );
 
-            // --- C. Swept pairs (D8/P5/D10) + Continuous Flow Matching velocity regression ---
+            // --- C. Swept pairs (D8/P5/D10) + Pure Blind JEPA 1 - cos(LN(y_hat), LN(y)) regression (ZERO z_tau!) ---
             samplePairs(compute_stream, cfg, d_bytes[cur], d_sepcnt, ob, eb, pr, B, K_cap, L, rand.int(u32));
             cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.tgt_row, pr.valid, d_y_tgt, @intCast(P), @intCast(D));
-            cuda.jepa_fm_prep(compute_stream, d_y_tgt, pr.valid, rand.int(u32), -1.0, d_z_tau, d_v_tgt, d_fm_tau, @intCast(P), @intCast(D));
-            // D16 + FM: predictor over [s_1 .. s_k, z_tau + q(n, tau)] per row; predicts velocity v = y_ln - z_0.
-            model.predictorForward(cublas, compute_stream, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, d_z_tau, d_fm_tau, R_pred, K_cap, Lp, T_tgt, true, d_pred_h, d_pred_inv, d_qrow, d_qvalid, pb_main.out);
-            // Gradient is exact x1-FM MSE; log 1-cos(LN(y_pred), LN(y_raw)) into d_jstats so loss/jepa matches diag/copy_loss & val/jepa_loss!
-            cuda.jepa_fm_vel_loss(compute_stream, pb_main.out, d_v_tgt, d_z_tau, d_y_tgt, d_fm_tau, pr.valid, pr.n, d_dpred, null, d_jstats, micro_scale, @intCast(P), @intCast(D));
+            // D16: predictor sees ONLY prefix states s_1..s_k and blank horizon query q(n). ZERO target info!
+            model.predictorForward(cublas, compute_stream, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, null, null, R_pred, K_cap, Lp, T_tgt, true, d_pred_h, d_pred_inv, d_qrow, d_qvalid, pb_main.out);
+            cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, d_dpred, d_jstats, pr.valid_count, micro_scale, @intCast(P), @intCast(D));
             if (collect_metrics) {
                 // Copy baseline: how well y(t) itself would score as the prediction of y(t+n). Metrics only.
                 cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.copy_row, pr.copy_valid, d_y_copy, @intCast(P), @intCast(D));
@@ -1179,8 +1156,7 @@ pub fn main() !void {
 
             // --- D. Discrete Flow Matching Decoder (D5): (s(t), y_hat(t + SPAN)) -> SPAN bytes ---
             cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(R_train), @intCast(D));
-            // 1-step x1-prediction during training (direct E[y|s,n], 4x faster than 4-step ODE; eval/gen use 4-step!)
-            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, R_train, 1, Lp, B, K_cap, rand.int(u32), 1, pb_dec.out);
+            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, R_train, 1, Lp, B, K_cap, pb_dec.out);
             cuda.jepa_gather_span_bytes(compute_stream, d_bytes[cur], pr.c_b, pr.c_end, pr.c_span, pr.c_valid, d_dec_tgt, d_dec_mask, @intCast(R_train), @intCast(L), @intCast(SD.SPAN));
             const want_dy = dec_gw > 0.0;
             const dres = sdec.trainStep(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, R_train, micro_scale, rand.int(u32), collect_metrics, null, if (want_dy) d_dsctx else null);
@@ -1262,6 +1238,11 @@ pub fn main() !void {
         const used_lr_mult = lr_mult;
         if (step1 % cfg.log_interval == 0) {
             const hs = watcher.poll(allocator, &cfg, &lr_mult);
+            if (cfg.dec_horizon != cur_dec_horizon) {
+                cur_dec_horizon = cfg.dec_horizon;
+                cuda.jepa_fill_f32(compute_stream, d_n_dec, @floatFromInt(cur_dec_horizon), @intCast(R_dec));
+                std.debug.print("[hot-swap] Updated decoder horizon -> y_hat(t + {d})\n", .{cur_dec_horizon});
+            }
             if (hs.save_now) force_save = true;
             if (hs.new_train_bin) |nt| {
                 defer allocator.free(nt);
@@ -1394,11 +1375,11 @@ pub fn main() !void {
             // 3. Online contexts on the val windows.
             _ = encodeOnline(&model, cublas, compute_stream, d_val_bytes, B, L, K_cap, ob, false);
 
-            // 4. Flow-sampled 4-step y_hat vs EMA target (1 - cos) and copy baseline on val pairs.
+            // 4. Blind y_hat vs EMA target (1 - cos) and copy baseline on val pairs.
             cuda.memsetZero(d_jstats, 10 * @sizeOf(f32), compute_stream);
             cuda.memsetZero(d_cstats, 10 * @sizeOf(f32), compute_stream);
             samplePairs(compute_stream, cfg, d_val_bytes, d_sepcnt, ob, eb, pr, B, K_cap, L, 0x5EED5EED);
-            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, R_pred, T_tgt, Lp, B, K_cap, 0xFA010001, 4, pb_main.out);
+            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, R_pred, T_tgt, Lp, B, K_cap, pb_main.out);
             cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.tgt_row, pr.valid, d_y_tgt, @intCast(P), @intCast(D));
             cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, null, d_jstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
             cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.copy_row, pr.copy_valid, d_y_copy, @intCast(P), @intCast(D));
@@ -1415,14 +1396,14 @@ pub fn main() !void {
                 cuda.memcpyD2D(d_swap_valid, ob.valid + K_cap, (B - 1) * K_cap, compute_stream);
                 cuda.memcpyD2D(d_swap_valid + (B - 1) * K_cap, ob.valid, K_cap, compute_stream);
             }
-            predictFO(&model, cublas, compute_stream, fo, d_xhat, pr.ctx_row, pr.valid, pr.n, d_swap_valid, R_pred, T_tgt, Lp, B, K_cap, 0xFA010001, 4, pb_main.out);
+            predictFO(&model, cublas, compute_stream, fo, d_xhat, pr.ctx_row, pr.valid, pr.n, d_swap_valid, R_pred, T_tgt, Lp, B, K_cap, pb_main.out);
             cuda.memsetZero(d_jstats, 10 * @sizeOf(f32), compute_stream);
             cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, null, d_jstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
             const vsw = LossStats.fromRaw(readStats10(d_jstats, compute_stream));
 
             // 5. Decoder on the training-style spans of the same val contexts (4-stratum DFM ELBO).
             cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(R_train), @intCast(D));
-            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, R_train, 1, Lp, B, K_cap, 0xFA020001, 4, pb_dec.out);
+            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, R_train, 1, Lp, B, K_cap, pb_dec.out);
             cuda.jepa_gather_span_bytes(compute_stream, d_val_bytes, pr.c_b, pr.c_end, pr.c_span, pr.c_valid, d_dec_tgt, d_dec_mask, @intCast(R_train), @intCast(L), @intCast(SD.SPAN));
             const vspan = sdec.evalRows(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, R_train, 0xDF010001);
             const val_span_bpb: f32 = if (vspan.count > 0) vspan.nats / vspan.count / std.math.ln2 else 0;
@@ -1469,7 +1450,7 @@ pub fn main() !void {
                 cuda.memcpyH2D(pr.c_span, h_vr_span.ptr + off, nr * @sizeOf(i32), compute_stream);
                 cuda.memcpyH2D(pr.c_valid, h_vr_valid.ptr + off, nr, compute_stream);
                 cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(nr), @intCast(D));
-                predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, nr, 1, K_cap, B, K_cap, 0xFA030001 ^ @as(u32, @intCast(off)), 4, pb_dec.out);
+                predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, nr, 1, K_cap, B, K_cap, pb_dec.out);
                 cuda.jepa_gather_span_bytes(compute_stream, d_val_bytes, pr.c_b, pr.c_end, pr.c_span, pr.c_valid, d_dec_tgt, d_dec_mask, @intCast(nr), @intCast(L), @intCast(SD.SPAN));
                 const r1 = sdec.evalRows(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, nr, 0xDF020001 ^ @as(u32, @intCast(off)));
                 cuda.memsetZero(pb_dec.out, nr * D * @sizeOf(f32), compute_stream);
@@ -1515,7 +1496,7 @@ pub fn main() !void {
                 cuda.memcpyH2D(pr.c_row, &one_row, @sizeOf(i32), compute_stream);
                 cuda.memcpyH2D(pr.c_valid, &one_valid, 1, compute_stream);
                 cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, 1, @intCast(D));
-                predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, 1, 1, K_cap, B, K_cap, rand.int(u32), 4, pb_dec.out);
+                predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, 1, 1, K_cap, B, K_cap, pb_dec.out);
                 // 8-step parallel Discrete Flow Matching unmasking over the SPAN bytes!
                 var h_noisy: [SD.SPAN]u16 = .{SD.MASK_TOK} ** SD.SPAN;
                 var h_conf: [SD.SPAN]f32 = .{0.0} ** SD.SPAN;

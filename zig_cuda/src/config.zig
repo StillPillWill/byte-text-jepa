@@ -38,11 +38,11 @@ pub const ModelConfig = struct {
     // D13 (revised 2027-01-01): VICReg on the online states s(t), all valid chunks of the micro-batch.
     // The diag run showed the online encoder collapsing first (predictor -> average target); this rules it out.
     // VICReg paper ratios (inv : var : cov = 25 : 25 : 1), with the ln-cos loss as the invariance term.
-    vicreg_var_weight: f32 = 0.25,
+    vicreg_var_weight: f32 = 0.50,
     vicreg_cov_weight: f32 = 0.01, // light: consecutive chunks of one document are legitimately correlated
     // Predictor (horizon_gate/up/down) learning rate = base LR x this. BYOL/DirectPred-style JEPAs train the
     // predictor faster than the encoder so it tracks the current encoder; hot-swappable, set from the live run.
-    pred_lr_mult: f32 = 1.5, // D16 + FM: predictor denoiser trains 1.5x faster than encoder (hot-swappable)
+    pred_lr_mult: f32 = 1.0, // D16: proven stable for pure blind 1-cos JEPA (hot-swappable)
     ema_decay: f32 = 0.997, // reached after cosine ramp 0.990 -> ema_decay over 5k steps
     // D11: scales the decoder's gradient into the JEPA (predictor + encoder). 0 = stop-gradient (default).
     dec_grad_weight: f32 = 0.0,
@@ -58,7 +58,8 @@ pub const ModelConfig = struct {
     horizon_amp: f32 = 0.35, // scaled sinusoidal amp so z_tau keeps high SNR into Layer 12 RMSNorm
 
     // D5/D12 Block-Masked Discrete Flow Matching state decoder.
-    dec_span: usize = 32, // bytes decoded after t via 8-step Block-Masked DFM (reads s(t), y_hat(t + 128))
+    dec_span: usize = 32, // bytes decoded after t via 8-step Block-Masked DFM
+    dec_horizon: usize = 32, // hot-swappable horizon n passed to decoder y_hat(t + dec_horizon) (no arch/ckpt change!)
     emit_eps: f32 = 0.5, // P4: emit the longest run whose summed doubt sum(1 - p_i) stays <= emit_eps
 
     // =========================================================================

@@ -34,6 +34,9 @@ pub const LiveConfigWatcher = struct {
                     \\ratio_loss_weight={d:.4}
                     \\ema_decay={d:.5}
                     \\dec_grad_weight={d:.4}
+                    \\recon_weight={d:.4}
+                    \\n_min={d}
+                    \\dec_horizon={d}
                     \\target_compression={d:.2}
                     \\max_grad_norm={d:.2}
                     \\ckpt_interval={d}
@@ -53,6 +56,9 @@ pub const LiveConfigWatcher = struct {
                     cfg.ratio_loss_weight,
                     cfg.ema_decay,
                     cfg.dec_grad_weight,
+                    cfg.recon_weight,
+                    cfg.n_min,
+                    cfg.dec_horizon,
                     cfg.target_compression,
                     cfg.max_grad_norm,
                     cfg.ckpt_interval,
@@ -121,6 +127,18 @@ pub const LiveConfigWatcher = struct {
             } else if (std.mem.eql(u8, key, "dec_grad_weight")) {
                 cfg.dec_grad_weight = std.fmt.parseFloat(f32, val) catch cfg.dec_grad_weight;
                 res.changed = true;
+            } else if (std.mem.eql(u8, key, "n_min")) {
+                const v = std.fmt.parseInt(usize, val, 10) catch cfg.n_min;
+                if (v >= 1 and v <= cfg.n_max) {
+                    cfg.n_min = v;
+                    res.changed = true;
+                }
+            } else if (std.mem.eql(u8, key, "dec_horizon")) {
+                const v = std.fmt.parseInt(usize, val, 10) catch cfg.dec_horizon;
+                if (v >= 1 and v <= cfg.n_max) {
+                    cfg.dec_horizon = v;
+                    res.changed = true;
+                }
             } else if (std.mem.eql(u8, key, "target_compression")) {
                 cfg.target_compression = std.fmt.parseFloat(f32, val) catch cfg.target_compression;
                 res.changed = true;
@@ -147,8 +165,8 @@ pub const LiveConfigWatcher = struct {
 
         if (res.changed or res.save_now) {
             std.debug.print(
-                "[hot-swap] Reloaded {s}: muon_lr={d:.5} lr_mult={d:.2} ema_decay={d:.4} ckpt_every={d} save_now={}\n",
-                .{ self.path, cfg.muon_lr, lr_mult.*, cfg.ema_decay, cfg.ckpt_interval, res.save_now },
+                "[hot-swap] Reloaded {s}: muon_lr={d:.5} lr_mult={d:.2} ema_decay={d:.4} n_min={d} dec_h={d} ckpt_every={d} save_now={}\n",
+                .{ self.path, cfg.muon_lr, lr_mult.*, cfg.ema_decay, cfg.n_min, cfg.dec_horizon, cfg.ckpt_interval, res.save_now },
             );
         }
         return res;
