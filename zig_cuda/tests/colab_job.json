@@ -1,9 +1,9 @@
 {
-  "job_id": "job_012_v18_next4_spanmatch_cap028_fw2500",
+  "job_id": "job_013_v18_gate4_multihorizon_n160_fw2500",
   "action": "run",
   "script": "zig_cuda/tests/colab_job.py",
   "metrics_path": "/content/t4_run/metrics.jsonl",
-  "description": "v18 Convergence & Gate 1/2 Sweet Spot: pure-future next4 ChunkLmAnchor (2x sharper SNR, zero past bytes!) + 50% next-chunk/50% 32B StateDecoder span matching (fixes 81% train/val mismatch!) + v17.1 (q_scale, zero-mean STE, Causal Intra-Chunk Mean+End Pooling, 5x emb LR, byte_bias) + lm_cap 0.45->0.28 + lr=7e-4, pred_lr_mult=3.0, 2500 steps FineWeb-Edu",
+  "description": "Gate 4 Multi-Horizon Scaling verification on winning v18 architecture: widen n_max 5x (6..160 bytes, testing BOTH n128 and n256 buckets!), next4 cap 0.45->0.28, lr=7e-4, pred_lr_mult=3.0, tgt_pool=4, dec_h=8, 2500 steps FineWeb-Edu",
   "env": {
     "JEPA_MODE": "fineweb",
     "JEPA_TEST_STEPS": "2500",
@@ -16,6 +16,6 @@
     "JEPA_DEC_H": "8",
     "JEPA_LR": "0.0007",
     "JEPA_N_MIN": "6",
-    "JEPA_N_MAX": "32"
+    "JEPA_N_MAX": "160"
   }
 }
