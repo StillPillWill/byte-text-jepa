@@ -96,7 +96,7 @@ pub const StateDecoder = struct {
         const chunk_layers = try allocator.alloc(tape.HybridLayer, N_CHUNK_LAYERS);
         const chunk_caches = try allocator.alloc(tape.LayerFwdCache, N_CHUNK_LAYERS);
         for (0..N_CHUNK_LAYERS) |l| {
-            const is_qsa = (l % 2 == 0); // owner: attention precedes DeltaNet
+            const is_qsa = true; // 100% All-QSA (zero DeltaNet)
             const kv_h = if (is_qsa) H_KV_DEC else H_DEC;
             chunk_layers[l] = tape.HybridLayer.init(&w_a, &g_a, &o_a, &b_a, D_DEC, FF_DEC, H_DEC, kv_h, is_qsa);
             chunk_caches[l] = if (use_bf16)
@@ -107,7 +107,7 @@ pub const StateDecoder = struct {
         const byte_layers = try allocator.alloc(tape.HybridLayer, N_BYTE_LAYERS);
         const byte_caches = try allocator.alloc(tape.LayerFwdCache, N_BYTE_LAYERS);
         for (0..N_BYTE_LAYERS) |l| {
-            const is_qsa = (l % 2 == 0); // owner: attention precedes DeltaNet
+            const is_qsa = true; // 100% All-QSA (zero DeltaNet)
             const kv_h = if (is_qsa) H_KV_DEC else H_DEC;
             byte_layers[l] = tape.HybridLayer.init(&w_a, &g_a, &o_a, &b_a, D_DEC, FF_DEC, H_DEC, kv_h, is_qsa);
             byte_caches[l] = if (use_bf16)
