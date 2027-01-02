@@ -138,6 +138,12 @@ pub const LiveConfigWatcher = struct {
             } else if (std.mem.eql(u8, key, "recon_weight")) {
                 cfg.recon_weight = std.fmt.parseFloat(f32, val) catch cfg.recon_weight;
                 res.changed = true;
+            } else if (std.mem.eql(u8, key, "lm_anchor_weight")) {
+                cfg.lm_anchor_weight = std.fmt.parseFloat(f32, val) catch cfg.lm_anchor_weight;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "lm_max_ratio")) {
+                cfg.lm_max_ratio = std.fmt.parseFloat(f32, val) catch cfg.lm_max_ratio;
+                res.changed = true;
             } else if (std.mem.eql(u8, key, "dec_grad_weight")) {
                 cfg.dec_grad_weight = std.fmt.parseFloat(f32, val) catch cfg.dec_grad_weight;
                 res.changed = true;

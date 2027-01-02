@@ -342,6 +342,11 @@ JEPA_API void jepa_vicreg_masked(jepa_cublas_t cublas, jepa_stream_t stream, con
 JEPA_API void jepa_sample_doc_rows(jepa_stream_t stream, const int32_t* ends, const int32_t* counts,
                                    int B, int K, int ctx_lo, uint32_t seed, int32_t* doc_rows, uint8_t* doc_valid);
 JEPA_API void jepa_axpy_f32(jepa_stream_t stream, float* dst, const float* src, float alpha, int n);
+JEPA_API void jepa_gather_chunk_lm_bytes(
+    jepa_stream_t stream, const uint8_t* bytes, const int32_t* sepcnt,
+    const int32_t* ends, const uint8_t* valid, uint8_t* tgt, uint8_t* mask,
+    int B, int K, int L, uint8_t sep
+);
 JEPA_API void jepa_ln_cos_loss(jepa_stream_t stream, const float* pred, const float* tgt, const uint8_t* valid, const float* n,
     float* dpred, float* stats, const float* valid_count, float scale, int P, int D);
 JEPA_API void jepa_ln_rows_fwd(jepa_stream_t stream, const float* x, float* y, float* inv_std, int R, int D);

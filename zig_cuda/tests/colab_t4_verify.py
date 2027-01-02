@@ -348,7 +348,15 @@ def main():
         return
 
     # 5. FineWeb-Edu run
-    log("=== [5/5] FineWeb-Edu check (Hybrid Enc + 4L All-QSA Pred, PURE JEPA) ===")
+    enc_qsa = os.environ.get("JEPA_ENC_QSA", "0") == "1"
+    lm_w = os.environ.get("JEPA_LM_W", "0.0")
+    lm_cap = os.environ.get("JEPA_LM_CAP", "0.50")
+    dec_gw = os.environ.get("JEPA_DEC_GW", "0.0")
+    rec_w = os.environ.get("JEPA_REC_W", "0.0")
+    lr_val = os.environ.get("JEPA_LR", "0.0004")
+    n_min = os.environ.get("JEPA_N_MIN", "6")
+    n_max = os.environ.get("JEPA_N_MAX", "32")
+    log(f"=== [5/5] FineWeb-Edu check (enc_qsa={enc_qsa}, lm_w={lm_w} cap={lm_cap}, dec_gw={dec_gw}, lr={lr_val}, n=[{n_min},{n_max}]) ===")
     tr_bin, va_bin = ensure_data()
     steps = int(os.environ.get("JEPA_TEST_STEPS", "400" if mode == "diag" else "1500"))
     log(f"=== Running {steps}-step --preset small on FineWeb-Edu ===")
@@ -360,10 +368,14 @@ def main():
         "eval_interval=100\n"
         "log_interval=25\n"
         "ckpt_interval=999999\n"
-        "muon_lr=0.0004\n"
-        "adamw_lr=0.0004\n"
-        "dec_grad_weight=0.0\n"
-        "recon_weight=0.0\n"
+        f"muon_lr={lr_val}\n"
+        f"adamw_lr={lr_val}\n"
+        f"dec_grad_weight={dec_gw}\n"
+        f"recon_weight={rec_w}\n"
+        f"lm_anchor_weight={lm_w}\n"
+        f"lm_max_ratio={lm_cap}\n"
+        f"n_min={n_min}\n"
+        f"n_max={n_max}\n"
     )
     metrics = RUN_DIR / "metrics.jsonl"
     cmd = [
@@ -378,9 +390,11 @@ def main():
         "--no-gdrive",
         "--no-auto-resume",
     ]
+    if enc_qsa:
+        cmd.append("--enc-all-qsa")
     if not use_bf16:
         cmd.append("--fp32")
-    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30, strict_low_loss=True)
+    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30, strict_low_loss=False)
 
     print_summary(metrics, "FINEWEB-EDU CHECK (val evals)")
     print(f"\n[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min", flush=True)

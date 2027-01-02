@@ -614,6 +614,57 @@ extern "C" JEPA_API void jepa_axpy_f32(jepa_stream_t stream, float* dst, const f
     k_axpy_f32<<<(unsigned)(((size_t)n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, src, alpha, (size_t)n);
 }
 
+/* Dense per-chunk grounding targets (LLM-JEPA anchor): for every valid chunk k ending at e, gather 8 byte targets:
+ *   slots 0..3: current 4 bytes [e-3 .. e] (forces s(k) to faithfully encode the bytes just read -> decodable y_true!)
+ *   slots 4..7: next 4 bytes [e+1 .. e+4] (forces s(k) to carry predictive syntax/semantics, stops cross-doc leakage)
+ * Output shapes: tgt (B*K*8), mask (B*K*8). */
+__global__ void k_gather_chunk_lm_bytes(
+    const uint8_t* __restrict__ bytes, const int32_t* __restrict__ sepcnt,
+    const int32_t* __restrict__ ends, const uint8_t* __restrict__ valid,
+    uint8_t* __restrict__ tgt, uint8_t* __restrict__ mask,
+    int K, int L, uint8_t sep
+) {
+    const int row = blockIdx.x;
+    const int m = threadIdx.x;
+    if (m >= 8) return;
+    const size_t out_idx = (size_t)row * 8 + m;
+    if (!valid[row]) {
+        tgt[out_idx] = 0;
+        mask[out_idx] = 0;
+        return;
+    }
+    const int b = row / K;
+    const int e = ends[row];
+    if (e < 0 || e >= L) {
+        tgt[out_idx] = 0;
+        mask[out_idx] = 0;
+        return;
+    }
+    const uint8_t* bx = bytes + (size_t)b * L;
+    const int32_t* sc = sepcnt + (size_t)b * L;
+    const int sep_e = sc[e];
+    int pos;
+    bool ok;
+    if (m < 4) {
+        pos = e - 3 + m;
+        ok = (pos >= 0 && pos < L && sc[pos] == sep_e && bx[pos] != sep);
+    } else {
+        pos = e + 1 + (m - 4);
+        ok = (pos >= 0 && pos < L && bx[e] != sep && sc[pos - 1] == sep_e);
+    }
+    tgt[out_idx] = ok ? bx[pos] : 0;
+    mask[out_idx] = ok ? 1 : 0;
+}
+
+extern "C" JEPA_API void jepa_gather_chunk_lm_bytes(
+    jepa_stream_t stream, const uint8_t* bytes, const int32_t* sepcnt,
+    const int32_t* ends, const uint8_t* valid, uint8_t* tgt, uint8_t* mask,
+    int B, int K, int L, uint8_t sep
+) {
+    if (B <= 0 || K <= 0) return;
+    k_gather_chunk_lm_bytes<<<B * K, 32, 0, (cudaStream_t)stream>>>(bytes, sepcnt, ends, valid, tgt, mask, K, L, sep);
+}
+
 /* Span-pooled targets. Measured on v11 EMA states: a single chunk's state is ~99% that chunk's local content
  * (centred same-document cosine 0.008 at 192 B), so a one-chunk target is mostly unpredictable detail. Averaging the
  * states of W consecutive chunks of the same document shrinks the local part ~W-fold and keeps what persists.

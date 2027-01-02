@@ -24,6 +24,7 @@ const CliArgs = struct {
     grad_accum_override: ?usize = null,
     ckpt_every_override: ?usize = null,
     bf16: bool = true,
+    enc_all_qsa: bool = false,
     enable_gdrive: bool = true,
     wait_stream_sec: usize = 120,
 };
@@ -70,6 +71,8 @@ fn parseArgs(allocator: std.mem.Allocator) !CliArgs {
             if (it.next()) |v| out.ckpt_every_override = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--fp32")) {
             out.bf16 = false;
+        } else if (std.mem.eql(u8, arg, "--enc-all-qsa")) {
+            out.enc_all_qsa = true;
         } else if (std.mem.eql(u8, arg, "--no-gdrive")) {
             out.enable_gdrive = false;
             out.pull_gdrive = false;
@@ -528,6 +531,125 @@ fn lnCos(center: bool, st: cuda.Stream, pred: [*]const f32, tgt: [*]const f32, v
     if (dpred) |dp| cuda.jepa_batch_center(st, dp, valid, dp, scr, @intCast(P), @intCast(D));
 }
 
+/// Dense per-chunk LLM-JEPA anchor: single linear readout s(k) -> cur 4B + next 4B across ALL valid chunks k.
+/// Lazily allocated only when lm_anchor_weight > 0. Strictly norm-capped at <= lm_max_ratio * ||ds_jepa||.
+const ChunkLmAnchor = struct {
+    const SLOTS: usize = 8; // 4 current bytes [e-3..e] + 4 next bytes [e+1..e+4]
+    const OUT_DIM: usize = SLOTS * 256; // 2048
+    w_a: cuda.DeviceArena,
+    g_a: cuda.DeviceArena,
+    o_a: cuda.DeviceArena,
+    b_a: cuda.DeviceArena,
+    act_a: cuda.DeviceArena,
+    proj: tape.Linear,
+    d_logits: [*]f32,
+    d_dlogits: [*]f32,
+    d_ds: [*]f32,
+    d_tgt: [*]u8,
+    d_mask: [*]u8,
+    d_stats: [*]f32,
+    d_nmask: [*]f32,
+    d_x_bf16: [*]u16,
+    d_dy_bf16: [*]u16,
+    d_norm_sq: [*]f32,
+    d_nonfinite: [*]i32,
+    rows_cap: usize,
+    d_model: usize,
+    use_bf16: bool,
+
+    pub fn init(allocator: std.mem.Allocator, rows_cap: usize, D: usize, use_bf16: bool, s: cuda.Stream) !ChunkLmAnchor {
+        const n = D * OUT_DIM;
+        var w_a = cuda.DeviceArena.init(n * @sizeOf(f32) + 4096);
+        var g_a = cuda.DeviceArena.init(n * @sizeOf(f32) + 4096);
+        var o_a = cuda.DeviceArena.init((n + OUT_DIM) * @sizeOf(f32) + 4096);
+        var b_a = cuda.DeviceArena.init(n * @sizeOf(u16) + 4096);
+        var act_a = cuda.DeviceArena.initGrowable();
+        const proj = tape.Linear.init(&w_a, &g_a, &o_a, &b_a, D, OUT_DIM);
+
+        const h_init = try allocator.alloc(f32, n);
+        defer allocator.free(h_init);
+        var prng = std.Random.Xoshiro256.init(8821);
+        const rnd = prng.random();
+        for (h_init) |*v| {
+            const u = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32)) - 1.5;
+            v.* = u * 0.02;
+        }
+        cuda.memcpyH2D(proj.w, h_init.ptr, n * @sizeOf(f32), s);
+        cuda.memsetZero(g_a.base, g_a.offset, s);
+        cuda.memsetZero(o_a.base, o_a.offset, s);
+        if (use_bf16) proj.syncBf16(s);
+
+        const res = ChunkLmAnchor{
+            .w_a = w_a, .g_a = g_a, .o_a = o_a, .b_a = b_a, .act_a = act_a,
+            .proj = proj,
+            .d_logits = act_a.alloc(f32, rows_cap * OUT_DIM),
+            .d_dlogits = act_a.alloc(f32, rows_cap * OUT_DIM),
+            .d_ds = act_a.alloc(f32, rows_cap * D),
+            .d_tgt = act_a.alloc(u8, rows_cap * SLOTS),
+            .d_mask = act_a.alloc(u8, rows_cap * SLOTS),
+            .d_stats = act_a.alloc(f32, 2),
+            .d_nmask = act_a.alloc(f32, 1),
+            .d_x_bf16 = act_a.alloc(u16, rows_cap * D),
+            .d_dy_bf16 = act_a.alloc(u16, rows_cap * OUT_DIM),
+            .d_norm_sq = act_a.alloc(f32, 1),
+            .d_nonfinite = act_a.alloc(i32, 1),
+            .rows_cap = rows_cap,
+            .d_model = D,
+            .use_bf16 = use_bf16,
+        };
+        std.debug.print("[lm-anchor] Dense per-chunk cur4+next4 head ready ({d:.2}M params, act={d:.1} MB)\n", .{
+            @as(f64, @floatFromInt(n)) / 1e6, res.act_a.usedMB(),
+        });
+        return res;
+    }
+
+    pub fn deinit(self: *ChunkLmAnchor) void {
+        self.act_a.deinit();
+        self.b_a.deinit();
+        self.o_a.deinit();
+        self.g_a.deinit();
+        self.w_a.deinit();
+    }
+
+    pub fn zeroGrads(self: ChunkLmAnchor, s: cuda.Stream) void {
+        cuda.memsetZero(self.g_a.base, self.g_a.offset, s);
+    }
+
+    pub fn trainMicro(
+        self: ChunkLmAnchor, cublas: cuda.CublasHandle, s: cuda.Stream,
+        s_out: [*]const f32, bytes: [*]const u8, sepcnt: [*]const i32, ends: [*]const i32, valid: [*]const u8,
+        B: usize, K: usize, L: usize, scale: f32, read_stats: bool,
+    ) [2]f32 {
+        const rows = B * K;
+        cuda.memsetZero(self.d_stats, 2 * @sizeOf(f32), s);
+        cuda.jepa_gather_chunk_lm_bytes(s, bytes, sepcnt, ends, valid, self.d_tgt, self.d_mask, @intCast(B), @intCast(K), @intCast(L), DOC_SEP);
+        self.proj.fwd(cublas, s, s_out, self.d_logits, self.d_x_bf16, rows, self.use_bf16);
+        cuda.jepa_masked_byte_ce(s, self.d_logits, self.d_tgt, self.d_mask, self.d_dlogits, self.d_stats, self.d_nmask, scale, @intCast(rows * SLOTS));
+        self.proj.bwd(cublas, s, s_out, self.d_dlogits, self.d_ds, self.d_x_bf16, self.d_dy_bf16, rows, self.use_bf16);
+        if (!read_stats) return .{ 0, 0 };
+        var st: [2]f32 = .{ 0, 0 };
+        cuda.memcpyD2H(&st, self.d_stats, 2 * @sizeOf(f32), s);
+        cuda.sync(s);
+        return st;
+    }
+
+    pub fn stepOptim(self: ChunkLmAnchor, cublas: cuda.CublasHandle, s: cuda.Stream, d_scratch: [*]f32, lr: f32, mom: f32, wd: f32, step1: usize) void {
+        const n: c_int = @intCast(self.d_model * OUT_DIM);
+        cuda.memsetZero(self.d_norm_sq, @sizeOf(f32), s);
+        cuda.memsetZero(self.d_nonfinite, @sizeOf(i32), s);
+        cuda.jepa_grad_norm_sq_accum(s, self.proj.dw, self.d_norm_sq, self.d_nonfinite, n);
+        var h_nf: i32 = 0;
+        var h_gn2: f32 = 0.0;
+        cuda.memcpyD2H(&h_nf, self.d_nonfinite, @sizeOf(i32), s);
+        cuda.memcpyD2H(&h_gn2, self.d_norm_sq, @sizeOf(f32), s);
+        cuda.sync(s);
+        if (h_nf != 0 or !std.math.isFinite(h_gn2)) return;
+        cuda.jepa_grad_clip_scale(s, self.proj.dw, self.d_norm_sq, n, 1.0);
+        self.proj.stepMuon(cublas, s, d_scratch, lr, mom, wd, step1, self.use_bf16);
+        if (self.use_bf16) self.proj.syncBf16(s);
+    }
+};
+
 fn bufL2Norm(s: cuda.Stream, ptr: [*]const f32, n: usize, d_tmp: [*]f32) f32 {
     if (n == 0) return 0.0;
     cuda.memsetZero(d_tmp, @sizeOf(f32), s);
@@ -776,6 +898,7 @@ pub fn main() !void {
         cfg_mod.ModelConfig.rtx3090Full190M();
 
     cfg.use_bf16 = cli.bf16;
+    if (cli.enc_all_qsa) cfg.enc_all_qsa = true;
     if (cli.steps_override) |s| cfg.steps = s;
     if (cli.bs_override) |b| cfg.batch_size = b;
     if (cli.grad_accum_override) |g| cfg.grad_accum = g;
@@ -830,6 +953,9 @@ pub fn main() !void {
     // T3 reconstruction anchor: allocated lazily only when recon_weight > 0 (saves ~450 MB VRAM when off!).
     var rdec: ?SD = if (cfg.recon_weight > 0.0) try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream) else null;
     defer if (rdec) |*rd| rd.deinit(allocator);
+    // Dense per-chunk LLM-JEPA anchor: allocated lazily only when lm_anchor_weight > 0.
+    var lm_anchor: ?ChunkLmAnchor = if (cfg.lm_anchor_weight > 0.0) try ChunkLmAnchor.init(allocator, B * K_cap, D, cfg.use_bf16, compute_stream) else null;
+    defer if (lm_anchor) |*la| la.deinit();
 
     const actual_jepa_m = @as(f64, @floatFromInt(model.weightFloats())) / 1e6;
     const actual_dec_m = @as(f64, @floatFromInt(sdec.weightFloats())) / 1e6;
@@ -996,7 +1122,7 @@ pub fn main() !void {
     const d_trunc_acc = io_arena.alloc(i32, 2); // [online, target] truncation count accumulated async on GPU
     const d_sel_bpb = io_arena.alloc(f32, 2); // [nats, emitted_bytes] for P4 selective BPB on metric steps
 
-    const max_dim = @max(3 * D, d_ff);
+    const max_dim = @max(3 * D, @max(d_ff, ChunkLmAnchor.OUT_DIM));
     const muon_scratch_len = 6 * max_dim * max_dim + 1024;
     const d_scratch = io_arena.alloc(f32, muon_scratch_len);
 
@@ -1119,6 +1245,10 @@ pub fn main() !void {
             rdec = try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream);
         }
         if (rdec) |*rd| rd.zeroGrads(compute_stream);
+        if (cfg.lm_anchor_weight > 0.0 and lm_anchor == null) {
+            lm_anchor = try ChunkLmAnchor.init(allocator, B * K_cap, D, cfg.use_bf16, compute_stream);
+        }
+        if (lm_anchor) |*la| la.zeroGrads(compute_stream);
         cuda.memsetZero(d_jstats, 10 * @sizeOf(f32), compute_stream);
         cuda.memsetZero(d_vic, 4 * @sizeOf(f32), compute_stream);
         cuda.memsetZero(d_pm, 3 * @sizeOf(f32), compute_stream);
@@ -1133,6 +1263,9 @@ pub fn main() !void {
         var rec_nats: f64 = 0.0;
         var rec_bytes: f64 = 0.0;
         const rec_w = cfg.recon_weight;
+        var lm_nats: f64 = 0.0;
+        var lm_bytes: f64 = 0.0;
+        const lm_w = cfg.lm_anchor_weight;
         var trunc_online: usize = 0;
         var trunc_target: usize = 0;
         var router_micro: usize = 0;
@@ -1213,7 +1346,7 @@ pub fn main() !void {
             // in backwardEncoderOnline, together with the decoder's s(t) tap.
             cuda.memsetZero(d_ds_enc, B * K_cap * D * @sizeOf(f32), compute_stream);
             model.backwardPredictor(cublas, compute_stream, d_hp, d_pred_inv, pr.ctx_row, pr.valid, R_pred, K_cap, Lp, T_tgt, d_ds_enc);
-            const need_jnorm = (dec_gw > 0.0 or rec_w > 0.0 or (collect_metrics and micro_i == 0));
+            const need_jnorm = (dec_gw > 0.0 or rec_w > 0.0 or lm_w > 0.0 or (collect_metrics and micro_i == 0));
             const j_norm_cur: f32 = if (need_jnorm) bufL2Norm(compute_stream, d_ds_enc, B * K_cap * D, d_grad_norm_sq) else 0.0;
             if (collect_metrics and micro_i == 0) {
                 gnorm_dpred = bufL2Norm(compute_stream, d_dpred, P * D, d_grad_norm_sq);
@@ -1290,6 +1423,20 @@ pub fn main() !void {
                     cuda.jepa_scatter_add_rows(compute_stream, d_rec_ds, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), eff_rec);
                 }
             }
+            if (lm_w > 0.0) {
+                // Dense per-chunk LLM-JEPA anchor (cur 4B + next 4B across all K chunks), strictly capped at <= lm_max_ratio * ||ds_jepa||!
+                const lres = lm_anchor.?.trainMicro(cublas, compute_stream, ob.s_out, d_bytes[cur], d_sepcnt, ob.ends, ob.valid, B, K_cap, L, micro_scale, collect_metrics);
+                if (collect_metrics) {
+                    lm_nats += lres[0];
+                    lm_bytes += lres[1];
+                }
+                const ln = bufL2Norm(compute_stream, lm_anchor.?.d_ds, B * K_cap * D, d_grad_norm_sq);
+                const eff_lm: f32 = if (ln > 1e-12 and j_norm_cur > 1e-12) @min(lm_w, cfg.lm_max_ratio * j_norm_cur / ln) else 0.0;
+                if (collect_metrics and micro_i == 0) gnorm_ds_aux += eff_lm * ln;
+                if (eff_lm > 0.0) {
+                    cuda.jepa_axpy_f32(compute_stream, d_ds_enc, lm_anchor.?.d_ds, eff_lm, @intCast(B * K_cap * D));
+                }
+            }
 
             if (timed) cuda.eventRecord(ph_ev[micro_i][4], compute_stream);
 
@@ -1348,6 +1495,9 @@ pub fn main() !void {
             const rec_age = step - start_step;
             _ = rdec.?.clipAndStepAll(cublas, compute_stream, d_scratch, SD.scheduledLr(rec_age, 1e-3), SD.scheduledLr(rec_age, 4e-4), mom, cfg.weight_decay, rec_age + 1, 1.0);
         }
+        if (lm_w > 0.0) {
+            lm_anchor.?.stepOptim(cublas, compute_stream, d_scratch, lr_muon * 3.0, mom, cfg.weight_decay, step1);
+        }
         if (collect_metrics) cuda.eventRecord(opt_ev[1], compute_stream);
         if (diag_w) {
             diagRaw("wpost.bin", model.w_arena.base, model.w_arena.offset);
@@ -1400,6 +1550,10 @@ pub fn main() !void {
             });
             const dec_bpb: f32 = if (dec_bytes > 0) @floatCast(dec_nats / dec_bytes / std.math.ln2) else 0;
             const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
+            const lm_bpb: f32 = if (lm_bytes > 0) @floatCast(lm_nats / lm_bytes / std.math.ln2) else 0;
+            if (lm_w > 0.0) {
+                std.debug.print("[LM-ANCHOR] step {d} | dense cur4+next4 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, cfg.lm_max_ratio });
+            }
 
             var h_rat: f32 = 0;
             var gn2: f32 = 0;

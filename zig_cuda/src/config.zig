@@ -27,6 +27,9 @@ pub const ModelConfig = struct {
     // their EMA copy, the target y); layers [enc_layers, num_layers) + the horizon head are the predictor.
     // 12 / 4: three [1 QSA + 3 DeltaNet] blocks build the world, the fourth block predicts.
     enc_layers: usize = 12,
+    // Architecture switch: false = 2L Byte DN + [1QSA+3DN] enc + 4L All-QSA pred;
+    // true = 100% All-QSA (2L 16B-window Flash QSA bytes + All-QSA enc + 4L All-QSA pred).
+    enc_all_qsa: bool = false,
     num_heads: usize = 24, // 24 * 32 = 768
     qsa_kv_heads: usize = 6, // 4:1 GQA
     ffn_hidden: usize = 2048, // multiple of 128 for Tensor Cores
@@ -55,6 +58,10 @@ pub const ModelConfig = struct {
     // D11: scales the decoder's gradient into the JEPA (predictor + encoder). 0 = stop-gradient (default).
     dec_grad_weight: f32 = 0.0,
     recon_weight: f32 = 0.0, // T3: weight of the reconstruction head's s(t) gradient (rebuild the SPAN bytes just read); 0 = off
+    // Dense per-chunk LLM-JEPA anchor: single linear readout s(k) -> cur 4B + next 4B on ALL K chunks, strictly
+    // norm-capped at <= lm_max_ratio * ||ds_jepa|| so JEPA always dominates the encoder update! 0 = off.
+    lm_anchor_weight: f32 = 0.0,
+    lm_max_ratio: f32 = 0.50,
 
     // D8/D9/P5 swept targets: short-horizon bootstrap curriculum (n_min=6..n_max=32 bytes = ~1..5 chunks, minimal
     // byte-offset phase drift!). Both n_min and n_max are hot-swappable in live_config.kv to widen 32->128->512->1024.
