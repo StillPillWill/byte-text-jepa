@@ -852,14 +852,12 @@ pub const JepaFullModel = struct {
         const byte_layers = try allocator.alloc(HybridLayer, cfg.byte_layers);
         const byte_caches = try allocator.alloc(LayerFwdCache, cfg.byte_layers);
         for (0..cfg.byte_layers) |bl| {
-            // Local sliding-window (16B) FlashAttention-2 QSA byte front-end: sharp word boundaries from step 1
-            // (fixes comp=256B/c global prefix averaging!), 16x faster, zero DeltaNet!
-            byte_layers[bl] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, true);
-            byte_layers[bl].attn_window = 16;
+            // 2L Byte DeltaNet front-end (sharp local chunking comp~6B/c from step 1, high new-text sensitivity).
+            byte_layers[bl] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false);
             byte_caches[bl] = if (cfg.use_bf16)
-                LayerFwdCache.initBf16Ffn(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, true, true)
+                LayerFwdCache.initBf16Ffn(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true)
             else
-                LayerFwdCache.initRecompute(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, true, true);
+                LayerFwdCache.initRecompute(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true);
         }
 
         const router_q = Linear.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, cfg.d_byte);
@@ -869,9 +867,9 @@ pub const JepaFullModel = struct {
         const layers = try allocator.alloc(HybridLayer, cfg.num_layers);
         const online_caches = try allocator.alloc(LayerFwdCache, cfg.num_layers);
         for (0..cfg.num_layers) |l| {
-            // 2L Byte front-end stays O(L) DeltaNet; ALL chunk-backbone layers (encoder + predictor, K <= 416) use
-            // QSA 4:1 GQA attention for exact multi-hop recall, faster cuBLAS GEMM speed, and ~1 GB lower VRAM!
-            const is_qsa = true;
+            // Encoder [0, enc_layers): [1 QSA + 3 DeltaNet] hybrid (prevents prefix-freezing, keeps sens~0.90);
+            // Predictor [enc_layers, num_layers): 4L All-QSA multi-hop attention (fixes 1-QSA blind predictor!).
+            const is_qsa = (l >= cfg.enc_layers) or (l % 4 == 0);
             layers[l] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa);
             online_caches[l] = if (cfg.use_bf16)
                 LayerFwdCache.initBf16Ffn(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true)

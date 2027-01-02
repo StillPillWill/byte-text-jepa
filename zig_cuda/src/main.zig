@@ -837,14 +837,14 @@ pub fn main() !void {
     std.debug.print(
         \\================================================================================
         \\  Zig+CUDA v6: swept prefix-inclusive Byte-JEPA + state-only decoder (DESIGN.md)
-        \\  JEPA: {d:.2}M params (100% All-QSA: 2L byte Flash + {d}L chunk backbone) | EMA target tau={d:.4}
+        \\  JEPA: {d:.2}M params (2L byte DN + {d}L [1QSA+3DN] enc + 4L All-QSA pred) | EMA target tau={d:.4}
         \\  Pairs: {d} ctx/row in [{d},{d}] B x {d} targets, n log-uniform in [{d},{d}] B | loss 1-cos(LN)
         \\  Decoder: {d:.2}M params, y_hat(t+{d}) only -> {d} bytes | dec_grad_weight={d:.3}
         \\  Seq={d}B | bs={d}x{d}
         \\================================================================================
         \\
     , .{
-        actual_jepa_m,   cfg.num_layers, cfg.ema_decay, S_ctx, cfg.ctx_lo, cfg.ctx_hi, T_tgt, cfg.n_min, cfg.n_max,
+        actual_jepa_m,   cfg.enc_layers, cfg.ema_decay, S_ctx, cfg.ctx_lo, cfg.ctx_hi, T_tgt, cfg.n_min, cfg.n_max,
         actual_dec_m,    cfg.dec_horizon, SD.SPAN, cfg.dec_grad_weight,
         L,               B,             cfg.grad_accum,
     });

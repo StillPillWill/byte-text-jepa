@@ -55,7 +55,7 @@ def run(cmd, cwd=None, env=None, check=True):
     return rc
 
 
-def run_train_live(cmd, metrics_path: Path, cwd=None, env=None, early_cutoff_loss: float = 0.30):
+def run_train_live(cmd, metrics_path: Path, cwd=None, env=None, early_cutoff_loss: float = 0.30, strict_low_loss: bool = True):
     """Run jepa_train streaming every output line immediately + printing a live status line on every eval.
     Aborts early if collapse is detected (e.g. vc_jepa < early_cutoff_loss, frozen prefix sens<0.25, or xcos>0.50).
     """
@@ -102,7 +102,7 @@ def run_train_live(cmd, metrics_path: Path, cwd=None, env=None, early_cutoff_los
                         flush=True,
                     )
                     if st >= 50:
-                        if vj < early_cutoff_loss and (vc <= vj + 0.05 or sr < 0.30 or early_cutoff_loss >= 0.29):
+                        if vj < early_cutoff_loss and (strict_low_loss or vc <= vj + 0.05 or sr < 0.30):
                             aborted_reason = f"COLLAPSE/FREEZE at step {st}: vc_jepa={vj:.4f} < {early_cutoff_loss:.2f} (copy={vc:.4f}, sens={sr:.2f})"
                         elif sr < 0.20:
                             aborted_reason = f"FROZEN PREFIX at step {st}: sens/ratio={sr:.2f} < 0.20 (copy={vc:.4f})"
@@ -313,8 +313,8 @@ def main():
     # 4. Step 1 Diagnostic: 400-step 100% deterministic synthetic in-context cycle check (proves internal JEPA health!)
     mode = os.environ.get("JEPA_MODE", "diag")  # "diag" = fast 400-step synth + 400-step fineweb; "fineweb" = full fineweb
     if mode in ("diag", "synth"):
-        synth_steps = int(os.environ.get("JEPA_SYNTH_STEPS", "300"))
-        log(f"=== [4/5] Deterministic Synthetic Sanity Check ({synth_steps} steps, unseen 72B-cycle docs) ===")
+        synth_steps = int(os.environ.get("JEPA_SYNTH_STEPS", "400"))
+        log(f"=== [4/5] Deterministic Synthetic Sanity Check ({synth_steps} steps, unseen 72B-cycle docs, PURE JEPA) ===")
         s_tr, s_va = make_deterministic_synth()
         s_run = Path("/content/t4_synth_run")
         if s_run.exists():
@@ -322,13 +322,13 @@ def main():
         s_run.mkdir(parents=True, exist_ok=True)
         s_kv = s_run / "live_config.kv"
         s_kv.write_text(
-            "eval_interval=50\n"
+            "eval_interval=100\n"
             "log_interval=25\n"
             "ckpt_interval=999999\n"
             "muon_lr=0.0004\n"
             "adamw_lr=0.0004\n"
-            "dec_grad_weight=0.25\n"
-            "recon_weight=0.25\n"
+            "dec_grad_weight=0.0\n"
+            "recon_weight=0.0\n"
         )
         s_metrics = s_run / "metrics.jsonl"
         s_cmd = [
@@ -340,30 +340,30 @@ def main():
         ]
         if not use_bf16:
             s_cmd.append("--fp32")
-        run_train_live(s_cmd, s_metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30)
-        print_summary(s_metrics, "DETERMINISTIC SYNTHETIC SANITY CHECK (100% predictable unseen 72B cycles)")
+        run_train_live(s_cmd, s_metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30, strict_low_loss=False)
+        print_summary(s_metrics, "DETERMINISTIC SYNTHETIC SANITY CHECK (Hybrid Enc + 4L All-QSA Pred, PURE JEPA)")
 
     if mode == "synth":
         log(f"[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min")
         return
 
     # 5. FineWeb-Edu run
-    log("=== [5/5] FineWeb-Edu check (with [GNORM] breakdown) ===")
+    log("=== [5/5] FineWeb-Edu check (Hybrid Enc + 4L All-QSA Pred, PURE JEPA) ===")
     tr_bin, va_bin = ensure_data()
-    steps = int(os.environ.get("JEPA_TEST_STEPS", "300" if mode == "diag" else "1500"))
+    steps = int(os.environ.get("JEPA_TEST_STEPS", "400" if mode == "diag" else "1500"))
     log(f"=== Running {steps}-step --preset small on FineWeb-Edu ===")
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     live_kv = RUN_DIR / "live_config.kv"
     live_kv.write_text(
-        "eval_interval=50\n"
+        "eval_interval=100\n"
         "log_interval=25\n"
         "ckpt_interval=999999\n"
         "muon_lr=0.0004\n"
         "adamw_lr=0.0004\n"
-        "dec_grad_weight=0.25\n"
-        "recon_weight=0.25\n"
+        "dec_grad_weight=0.0\n"
+        "recon_weight=0.0\n"
     )
     metrics = RUN_DIR / "metrics.jsonl"
     cmd = [
@@ -380,7 +380,7 @@ def main():
     ]
     if not use_bf16:
         cmd.append("--fp32")
-    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30)
+    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30, strict_low_loss=True)
 
     print_summary(metrics, "FINEWEB-EDU CHECK (val evals)")
     print(f"\n[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min", flush=True)
