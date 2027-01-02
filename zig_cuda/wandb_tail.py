@@ -62,17 +62,16 @@ def main() -> None:
         },
     )
 
-    # Clean dashboard metric definitions (0_key/* sorts to the very top as the primary overview tab in W&B)
+    # Clean dashboard metric definitions (0_key/* sorts to the very top: strictly 6 core charts!)
     wandb.define_metric("global_step")
     wandb.define_metric("*", step_metric="global_step")
     for k in (
-        "0_key/val_bpb", "0_key/val_jepa_loss", "0_key/train_fm_loss", "0_key/train_dec_bpb", "0_key/ms_per_step",
+        "0_key/val_bpb", "0_key/val_span_bpb", "0_key/val_jepa_loss",
         "val/bpb", "val/span_bpb", "dec/bpb_train", "loss/jepa", "val/jepa_loss",
     ):
         wandb.define_metric(k, summary="min")
     for k in (
-        "0_key/val_forecast_gain", "0_key/val_jepa_vs_copy", "0_key/val_docswap_gap",
-        "0_key/eff_rank", "0_key/sens_ratio",
+        "0_key/val_forecast_gain", "0_key/val_jepa_vs_copy", "0_key/gen_avg_emit",
         "val/forecast_gain", "collapse/eff_rank", "sens/ratio",
     ):
         wandb.define_metric(k, summary="max")
@@ -106,27 +105,19 @@ def main() -> None:
                             continue
                         rec.pop("stage", None)
                         rec.pop("ncm/pred_bpb", None)
-                        # Mirror the core decision metrics into top-level `0_key/` tab
+                        # Strictly 6 core decision metrics in top-level `0_key/` tab
                         if "val/bpb" in rec:
                             rec["0_key/val_bpb"] = rec["val/bpb"]
+                        if "val/span_bpb" in rec:
+                            rec["0_key/val_span_bpb"] = rec["val/span_bpb"]
                         if "val/forecast_gain" in rec:
                             rec["0_key/val_forecast_gain"] = rec["val/forecast_gain"]
                         if "val/jepa_loss" in rec:
                             rec["0_key/val_jepa_loss"] = rec["val/jepa_loss"]
                             if "val/copy_loss" in rec:
                                 rec["0_key/val_jepa_vs_copy"] = rec["val/copy_loss"] - rec["val/jepa_loss"]
-                            if "val/jepa_docswap" in rec:
-                                rec["0_key/val_docswap_gap"] = rec["val/jepa_docswap"] - rec["val/jepa_loss"]
-                        if "loss/jepa" in rec:
-                            rec["0_key/train_fm_loss"] = rec["loss/jepa"]
-                        if "dec/bpb_train" in rec:
-                            rec["0_key/train_dec_bpb"] = rec["dec/bpb_train"]
-                        if "collapse/eff_rank" in rec:
-                            rec["0_key/eff_rank"] = rec["collapse/eff_rank"]
-                        if "sens/ratio" in rec:
-                            rec["0_key/sens_ratio"] = rec["sens/ratio"]
-                        if "perf/gpu_ms_total" in rec:
-                            rec["0_key/ms_per_step"] = rec["perf/gpu_ms_total"]
+                        if "gen/avg_emit" in rec:
+                            rec["0_key/gen_avg_emit"] = rec["gen/avg_emit"]
 
                         rec["global_step"] = step
                         last_step = max(last_step, step)
@@ -137,7 +128,7 @@ def main() -> None:
                         run.log(rec, step=step)
                     pos = f.tell()
 
-            # Tail live v12 [VAL]/[GEN] text samples into 0_key/samples W&B Table!
+            # Tail live v12 [VAL]/[GEN] text samples into samples/gen W&B Table
             if log_path.is_file():
                 with log_path.open("r", encoding="utf-8", errors="replace") as lf:
                     lf.seek(log_pos)
@@ -166,7 +157,7 @@ def main() -> None:
                                     columns=["step", "avg_emit_bytes", "prompt", "true_next", "generated"],
                                     data=sample_rows[-40:],
                                 )
-                                run.log({"0_key/samples": tbl, "global_step": max(last_step, cur_sample["step"])}, step=max(last_step, cur_sample["step"]))
+                                run.log({"samples/gen": tbl, "global_step": max(last_step, cur_sample["step"])}, step=max(last_step, cur_sample["step"]))
                             cur_sample = {}
                     log_pos = lf.tell()
 
