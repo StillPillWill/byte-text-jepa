@@ -4,7 +4,7 @@ This file records **what the model is supposed to be**. Check every change again
 If a change conflicts with a **Decided** item, stop and discuss it. Don't work around it.
 Where this file conflicts with `architecture_plan.md` (a historical log of revisions), this file wins.
 
-Last updated: 2027-01-01 (v12: Pure blind 1-cos JEPA predictor, 4B Block-Masked DFM decoder, aligned 32B span/horizon & speedups)
+Last updated: 2027-01-02 (v16: All-QSA + Cautious NorMuon + Doc-Queue VICReg + Pure-Future `next8` LLM-JEPA Anchor + Phrase Targets + 4× Dense Convergence Upgrade)
 
 ---
 
@@ -93,24 +93,48 @@ Settled items moved out: P1 (decoder sees its own bytes) was rejected, see D5. P
 - **Prefer removing things to adding them.** Diagnostics, guards and automation count as additions.
 - **Nothing changes silently.** That includes auto-tuning. Any runtime change to the objective or hyperparameters must show up in the metrics log.
 
-## 8. Where the code stands (v12, ready to deploy, 2027-01-01)
+## 8. Where the code stands (v16, active T4 verification, 2027-01-02)
 
-v12 upgrades the v11 split-backbone JEPA (`124.4M` JEPA + `7.4M` decoder) with **Continuous $x_1$-Flow Matching** in the predictor, **4-Byte Block-Masked Discrete Flow Matching (DFM)** in the `SPAN = 32` decoder, aligned `DEC_HORIZON = n_min = 32` span bookending, Logit-Normal $\tau$ sampling, scaled conditioning (`horizon_amp = 0.35`), and a CUDA/Zig speed bundle (1-step training `predictFO`, DeltaNet `CKPT_STRIDE = 8`, BF16 FFN caches with zero `ffn_recompute`, fused `qkv_split+l2norm` / `l2norm+qkv_merge`, lazy `rdec`, async truncation counters, and encoder-only EMA updates).
+`v13`–`v16` evolved the architecture from `v12` based on systematic FineWeb-Edu ablation runs (`job_001`–`job_008` on Colab T4, `--preset small`, 6.07M JEPA + 6.69M `StateDecoder`) while preserving **every Decided rule (`D1`–`D16`)**: zero InfoNCE, zero data leakage, raw UTF-8 bytes in/out, and strict JEPA gradient dominance inside the encoder.
+
+### Key Architectural & Experimental Findings (`v13`–`v16`)
+
+1. **Zero-Leakage & Anti-Bypass Verification of `StateDecoder` (`state_decoder.zig`, `main.zig`, `sweep_ops.cu`):**
+   - **Exact inputs:** `s_ctx = s(t)` (1 strictly causal vector at chunk end `e`, `preSplice = 0.00e0`), `y_hat = y_hat(t + dec_h)` (1 strictly blind predictor vector from `s_0..s_k` + blank query `q(n)`, `z_tau = null`), and Block-Masked DFM `noisy_bytes` (32 target bytes `[e+1..e+32]` masked in contiguous 4-byte blocks with random phase `0..3`, mean 67% masked during training, strictly `[MASK]=256` positions scored).
+   - **Never received:** **zero past/context bytes (`0..e`)**, **zero true EMA targets `y_true`** (except diagnostic `[ABL]` eval), and **zero decoder-to-JEPA gradient bypass** (`dec_grad_weight = 0.0`).
+   - **Proof against intra-span fill-in bypass (`job_007` step 2,200, `tau = 0.02` = 98% masked):** `(0, 0) = 5.408 bpb` → `(0, y_true) = 4.872 bpb` (`-0.536`) → `(s, 0) = 4.303 bpb` (`-1.105`) → `(s, y_hat) = 3.974 bpb` (**`-1.434 bpb` total**, with `y_hat` adding `-0.329 bpb` on top of `s(t)` even at 98% masking, and **`+0.493 bpb` forecast gain** on full 4-stratum ELBO!).
+
+2. **Core Optimization & Anti-Collapse Fixes (`v13`–`v14.4`):**
+   - **Cautious NorMuon** (`jepa_ops.cu`): Moonlight/Kimi K2 RMS-matched scaling `0.2 * sqrt(max(in, out)) * lr`, per-output `v_out` normalization with Frobenius preservation, and Cautious masking (`orth * grad > 0`).
+   - **Document-Queue VICReg** (`sweep_ops.cu`, `main.zig`): runs strictly across `B + Q_DOC` (`Q_DOC >= max(1024, 2*D)`) *different* documents (`VR_STD_FLOOR = 0.6`, norm-preserving `sqrt(N/B)` live scaling) + `posmean_weight = 1.0`, eliminating the old per-chunk `1.0`-floor whitening blowup.
+   - **Top-K Layer-Averaged EMA Targets** (data2vec / T2) + **Shared Router Boundaries** (`jepa_hnet_pack_from_ends`) + **100% All-QSA** (`--enc-all-qsa`: 2L 16B sliding-window FlashAttention-2 byte front-end + independent `router_k` init + 4L QSA encoder + 4L All-QSA predictor + 4L All-QSA `StateDecoder`, ~390 ms/step on T4).
+   - **Why pure causal `1 - cos` from scratch stalled:** Without grounding, Hybrid `[1QSA+3DN]` stagnated at `vc_jepa = 0.712–0.835` (`job_001`, weak `4.22 bpb` / `fg = +0.019`), while raw All-QSA collapsed to the global prefix-freeze minimum (`sens = 0.07–0.24`).
+
+3. **Pure-Future `next8` LLM-JEPA Anchor + Phrase Targets (`v15`–`v15.3`, `job_002`–`job_007`):**
+   - Adding a 1-matrix linear `ChunkLmAnchor` (`+ bias` via `jepa_add_bias_fwd/bwd`, strictly norm-capped at `<= lm_cap * ||ds_jepa||`, `lm_cap <= 0.45`, so JEPA always dominates the encoder by `>= 2.2×`) **completely eliminated All-QSA prefix-freezing** (`sens > 0.70`, `rank = 53–61`, `xcos = +0.05–0.11`).
+   - **Critical bug / discovery (`job_002` vs `job_003`):** Omitting bias from `ChunkLmAnchor` forced a constant unigram mean vector into `s(k)` (`xcos = +0.779`); adding bias (`lr = 0.01` AdamW) dropped `xcos` to `+0.05–0.09`.
+   - **Critical target-pollution discovery (`job_004` vs `job_006`):** Including `cur4` (`[e-3..e]`, past-byte reconstruction) turned `s(k)` / `y(k)` into an exact local 4-byte character hash (`lmBpb = 1.67`, `vc_copy = 0.96`, `vc_jepa = 0.883`, `swapGap = +0.127`), even though decoder `val/bpb` plunged to `3.689`. Removing `cur4` → **pure-future `next8` (`[e+1..e+8]`)** + **phrase-level `tgt_pool = 4`** (~24B, strictly `>= t+n`, zero overlap with `copy` strictly `<= t`) + **`dec_horizon = 8`** (aligning `y_hat(t+8)` with the full 32B decoded span) unlocked **both** genuine JEPA learning (`job_006`: `vc_jepa = 0.668`, `margin = +0.149`, `swapGap = +0.327`, `rank = 58.1`, `xcos = +0.095`) **and** strong decodability (`val/bpb = 3.73–3.83`, `selBpb = 2.42–2.66`, `fg = +0.31–0.49 bpb`, `abl_00 - abl_yt = +0.89–1.08 bpb`, generating real English phrases).
+
+4. **Root Causes of Slow Convergence vs a Normal Transformer (`v16` / `job_008`):**
+   - Auditing why `StateDecoder` took ~2,000 steps to reach `3.7–3.8 bpb` (vs ~2.5 bpb for a standard byte Transformer on the same tokens) exposed **4 bottlenecks**:
+     1. **12–16× supervision sparsity:** `ctx_per_row = 2` used only 2.3% of chunks/window for JEPA (while `tgt_per_ctx = 16` duplicated the ~5 chunks in `[6, 32]` B 3.2×) and only 2 spans/window (`~1,360` masked bytes/micro-batch vs `16,384` in a normal LM!) for `StateDecoder`. Proof: the 1-layer linear `ChunkLmAnchor` (on all ~85 chunks/window) hit `3.92 bpb` while the 6.7M 4-layer `StateDecoder` (on 2 chunks/window) barely beat it at `3.84 bpb`. **Fix:** `ctx_per_row = 8, tgt_per_ctx = 4, DEC_S = 8` on `small` (`4×8` on `190m`) with independent `pred_rows` buffer sizing → **4× denser JEPA contexts and 4× more `StateDecoder` bytes/step**.
+     2. **Timid `StateDecoder` LR:** `1e-3` NorMuon (`2e-4` RMS step) → raised 2.5× to `2.5e-3` NorMuon / `1e-3` AdamW.
+     3. **`final_norm` LR shrinkage bug (`job_007`):** `pred_lr_mult = 6.0` at `6e-4` applied `3.6e-3` AdamW to `final_norm.w`, shrinking `||y_hat||`, blowing up `dpred` 8× (`2.56e-2`), and shrinking `w_pred` 2.5× (`4.3e-2`), hurting `vc_jepa` (`0.740` vs `0.659`). **Fix:** pin `final_norm` to `1.0x` AdamW LR, `muon_lr = 8e-4`, `pred_lr_mult = 3.0`.
+     4. **250-step stale early EMA:** `ema_decay` jumped to `0.996` by step 500 → lowered early floor to `ema_lo = 0.990` ramping smoothly to `0.999` over the run (2.5× fresher early targets).
 
 | Item | Status |
 |------|--------|
-| D1 prefix-inclusive targets | ✓ one causal EMA pass over the whole window (`encodeEma` in `main.zig`); EMA updates/BF16 casts skip unused predictor layers 12–15 |
-| D2 / D4 shared FM predictor | ✓ D16 + $x_1$-Flow Matching: layers 13–16 over `[s_1 … s_k, z_τ + q_emb + 0.35*(sin/cos(log n) + sin/cos(τ))]`, Logit-Normal $\tau \in [0.02, 0.98]$ |
-| D8 swept targets, D9 window plan | ✓ phase 1: `ctx_per_row = 2` in `[256, 1024]` × `tgt_per_ctx = 16`, `n` log-uniform in `[32, 1024]` bytes (buckets `<128, <256, <512, >=512`), `Lp = 208`, 4,096 pairs/step |
-| D10 document separator + masking | ✓ `0xFF` separator; cross-document pairs masked out |
-| D3 / D14 regression loss | ✓ $x_1$-Flow Matching MSE against `LN(y_ema)` (matches `final_norm` unit RMS); 1-step `predictFO` in training, 4-step convex Euler ODE at eval/gen; `val/jepa_loss` & `val/copy_loss` track `1 - cos` |
-| D5 / D6 Block-Masked DFM decoder | ✓ `state_decoder.zig`: `(s(t), ŷ(t+32))` → 4 slots (2 bidir layers) → 32 bytes + 4-byte block-masked byte/time embeddings (2 bidir layers, $\tau = 0.02 + 0.94u^2$, ~67% masked, strictly `[MASK]=256` scored) → 256-way logits; 8-step confidence-ordered unmasking at gen |
-| D11 gradient knob at 0 | ✓ `dec_grad_weight`, default `0.0`, hot-swappable, logged; lazy `rdec` only allocated if `recon_weight > 0` |
-| D12 variable-length emission | ✓ Block-Masked DFM training; generation applies 8-step parallel unmasking + P4 (`emit_eps = 0.5`) |
-| D13 VICReg on s(t) | ✓ masked var (`0.25`) + cov (`0.01`) on gain-free `x_hat`; collapse/sensitivity/doc-swap watches active |
-| D15 bpb ≤ 0.9 | ⧗ target for v12 run (`val/bpb` + `val/forecast_gain` + `val/span_bpb` logged every 250 steps) |
-| Throughput optimizations (v12) | ✓ 1-step training `predictFO`, `CKPT_STRIDE = 8` (2× less DeltaNet ckpt VRAM/HBM, 16 KB SRAM preserved), BF16 FFN caches (zero `ffn_recompute`), fused `qkv_split+l2norm` & `l2norm+qkv_merge`, zero mid-step `cuda.sync` stalls, lazy `rdec`, encoder-only EMA updates |
-| Watchdog | ✓ rebuilt (`watchdog.py`): never silently mutates hyperparameters; restarts on crash/hang/NaN |
+| D1 prefix-inclusive targets | ✓ one causal EMA pass over the whole window (`encodeEma`), Top-K LN layer averaging, shared router boundaries |
+| D2 / D4 shared blind predictor | ✓ 4L All-QSA branched predictor over `[s_1 … s_k, q(n)]`, zero `z_tau`, zero `s_k` copy shortcut (`--branch-test` PASS) |
+| D8 swept targets, D9 window plan | ✓ `v16`: `ctx_per_row = 8 × tgt_per_ctx = 4` (`small`) / `4 × 8` (`190m`), `tgt_pool = 4`, short-horizon bootstrap `n ∈ [6, 32]` B (hot-swappable to `128+` B) |
+| D10 document separator + masking | ✓ `0xFF` separator; cross-document pairs, pooled targets, and `next8` anchor bytes all strictly masked |
+| D3 / D14 regression loss | ✓ batch-centred `1 - cos(LN(ŷ), LN(y))` (zero InfoNCE, zero `z_tau`) + pure-future `next8` anchor strictly capped `<= 0.45x -> 0.15x ||ds_jepa||` |
+| D5 / D6 Block-Masked DFM decoder | ✓ 4L All-QSA `state_decoder.zig`: `(s(t), ŷ(t+8))` only (zero context bytes!), 4B block-masked DFM, `DEC_S = 8` (4× denser spans), `2.5e-3` NorMuon |
+| D11 gradient knob at 0 | ✓ `dec_grad_weight = 0.0` (hard stop-grad between `StateDecoder` and JEPA) |
+| D12 variable-length emission | ✓ 8-step parallel unmasking from 100% `[MASK]` + P4 (`emit_eps = 0.5`) |
+| D13 Document-Queue VICReg | ✓ `Q_DOC >= max(1024, 2*D)` cross-doc queue, `VR_STD_FLOOR = 0.6`, `sqrt(N/B)` scaling, `posmean_weight = 1.0` |
+| D15 bpb ≤ 0.9 | ⧗ verifying `v16` fast-convergence + multi-horizon scaling (`n_max = 128+`) on T4 before paid 3090 (`sm_86`) launch |
+| Watchdog & Unit Tests | ✓ `watchdog.py --selftest` (41 cases), `test_flow.cu` (12 CUDA/FD tests), `--branch-test` all PASS |
 
 ## 9. Possible future tests (not decided)
 
