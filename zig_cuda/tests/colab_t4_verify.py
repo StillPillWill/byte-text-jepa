@@ -26,10 +26,72 @@ RUN_DIR = Path("/content/t4_run")
 
 def run(cmd, cwd=None, env=None, check=True):
     print(f"\n$ {' '.join(cmd) if isinstance(cmd, list) else cmd}", flush=True)
-    res = subprocess.run(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str))
-    if check and res.returncode != 0:
-        sys.exit(res.returncode)
-    return res.returncode
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        shell=isinstance(cmd, str),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    rc = proc.wait()
+    if check and rc != 0:
+        sys.exit(rc)
+    return rc
+
+
+def run_train_live(cmd, metrics_path: Path, cwd=None, env=None):
+    """Run jepa_train streaming every output line immediately + printing a live status line on every eval."""
+    print(f"\n$ {' '.join(cmd)}", flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    seen_evals = 0
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        if "[CENTRED]" in line or "[ABL]" in line:
+            # Also surface a compact live health banner once metrics.jsonl flushes the eval row.
+            if metrics_path.is_file():
+                ev_rows = []
+                for ml in metrics_path.read_text().splitlines():
+                    if '"val/jepa_loss"' in ml:
+                        try:
+                            ev_rows.append(json.loads(ml))
+                        except Exception:
+                            pass
+                if len(ev_rows) > seen_evals:
+                    seen_evals = len(ev_rows)
+                    e = ev_rows[-1]
+                    st = int(e.get("step", 0))
+                    vj = float(e.get("valc/jepa_loss", e.get("val/jepa_loss", float("nan"))))
+                    vs = float(e.get("valc/jepa_docswap", e.get("val/jepa_docswap", float("nan"))))
+                    rk = float(e.get("collapse/eff_rank", float("nan")))
+                    xc = float(e.get("collapse/xwin_cos", float("nan")))
+                    sr = float(e.get("sens/ratio", float("nan")))
+                    bpb = float(e.get("val/bpb", float("nan")))
+                    fg = float(e.get("val/forecast_gain", float("nan")))
+                    print(
+                        f"  >>> [LIVE EVAL step {st}] vc_jepa={vj:.4f} swapGap={vs - vj:+.4f} "
+                        f"rank={rk:.1f} xcos={xc:+.3f} sens={sr:.2f} bpb={bpb:.3f} fg={fg:+.3f}",
+                        flush=True,
+                    )
+    rc = proc.wait()
+    if rc != 0:
+        sys.exit(rc)
 
 
 def detect_gpu():
@@ -195,8 +257,8 @@ def main():
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     live_kv = RUN_DIR / "live_config.kv"
     live_kv.write_text(
-        "eval_interval=200\n"
-        "log_interval=25\n"
+        "eval_interval=100\n"
+        "log_interval=10\n"
         "ckpt_interval=999999\n"
     )
     metrics = RUN_DIR / "metrics.jsonl"
@@ -214,7 +276,7 @@ def main():
     ]
     if not use_bf16:
         cmd.append("--fp32")
-    run(cmd, cwd=str(ZIG_DIR), env=env)
+    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env)
 
     print_summary(metrics)
     print(f"\n[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min", flush=True)
