@@ -454,6 +454,8 @@ pub extern "c" fn jepa_gather_chunk_lm_bytes(
     ends: [*]const i32, valid: [*]const u8, tgt: [*]u8, mask: [*]u8,
     B: c_int, K: c_int, L: c_int, sep: u8,
 ) void;
+pub extern "c" fn jepa_add_bias_fwd(stream: Stream, out: [*]f32, bias: [*]const f32, R: c_int, C: c_int) void;
+pub extern "c" fn jepa_add_bias_bwd(stream: Stream, dout: [*]const f32, dbias: [*]f32, R: c_int, C: c_int) void;
 pub extern "c" fn jepa_ln_cos_loss(stream: Stream, pred: [*]const f32, tgt: [*]const f32, valid: [*]const u8, n: [*]const f32, dpred: ?[*]f32, stats: [*]f32, valid_count: [*]const f32, scale: f32, P: c_int, D: c_int) void;
 pub extern "c" fn jepa_ln_rows_fwd(stream: Stream, x: [*]const f32, y: [*]f32, inv_std: [*]f32, R: c_int, D: c_int) void;
 pub extern "c" fn jepa_ln_rows_bwd(stream: Stream, y: [*]const f32, dy: [*]const f32, inv_std: [*]const f32, dx: [*]f32, R: c_int, D: c_int) void;

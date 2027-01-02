@@ -665,6 +665,31 @@ extern "C" JEPA_API void jepa_gather_chunk_lm_bytes(
     k_gather_chunk_lm_bytes<<<B * K, 32, 0, (cudaStream_t)stream>>>(bytes, sepcnt, ends, valid, tgt, mask, K, L, sep);
 }
 
+/* Row-wise bias add & backward sum over rows: out[r, c] += bias[c], dbias[c] += sum_r dout[r, c]. */
+__global__ void k_add_bias_fwd(float* __restrict__ out, const float* __restrict__ bias, int R, int C) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)R * C) out[i] += bias[i % C];
+}
+
+__global__ void k_add_bias_bwd(const float* __restrict__ dout, float* __restrict__ dbias, int R, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float s = 0.0f;
+    for (int r = 0; r < R; ++r) s += dout[(size_t)r * C + c];
+    dbias[c] += s;
+}
+
+extern "C" JEPA_API void jepa_add_bias_fwd(jepa_stream_t stream, float* out, const float* bias, int R, int C) {
+    const size_t n = (size_t)R * C;
+    if (n == 0) return;
+    k_add_bias_fwd<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(out, bias, R, C);
+}
+
+extern "C" JEPA_API void jepa_add_bias_bwd(jepa_stream_t stream, const float* dout, float* dbias, int R, int C) {
+    if (R <= 0 || C <= 0) return;
+    k_add_bias_bwd<<<(C + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dout, dbias, R, C);
+}
+
 /* Span-pooled targets. Measured on v11 EMA states: a single chunk's state is ~99% that chunk's local content
  * (centred same-document cosine 0.008 at 192 B), so a one-chunk target is mostly unpredictable detail. Averaging the
  * states of W consecutive chunks of the same document shrinks the local part ~W-fold and keeps what persists.

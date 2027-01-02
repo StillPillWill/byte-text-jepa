@@ -542,6 +542,7 @@ const ChunkLmAnchor = struct {
     b_a: cuda.DeviceArena,
     act_a: cuda.DeviceArena,
     proj: tape.Linear,
+    bias: tape.RmsNormParam, // absorbs unigram byte offsets so s(k) stays zero-mean (no xwinCos collapse!)
     d_logits: [*]f32,
     d_dlogits: [*]f32,
     d_ds: [*]f32,
@@ -559,12 +560,13 @@ const ChunkLmAnchor = struct {
 
     pub fn init(allocator: std.mem.Allocator, rows_cap: usize, D: usize, use_bf16: bool, s: cuda.Stream) !ChunkLmAnchor {
         const n = D * OUT_DIM;
-        var w_a = cuda.DeviceArena.init(n * @sizeOf(f32) + 4096);
-        var g_a = cuda.DeviceArena.init(n * @sizeOf(f32) + 4096);
-        var o_a = cuda.DeviceArena.init((n + OUT_DIM) * @sizeOf(f32) + 4096);
+        var w_a = cuda.DeviceArena.init((n + OUT_DIM) * @sizeOf(f32) + 4096);
+        var g_a = cuda.DeviceArena.init((n + OUT_DIM) * @sizeOf(f32) + 4096);
+        var o_a = cuda.DeviceArena.init((n + 3 * OUT_DIM) * @sizeOf(f32) + 4096);
         var b_a = cuda.DeviceArena.init(n * @sizeOf(u16) + 4096);
         var act_a = cuda.DeviceArena.initGrowable();
         const proj = tape.Linear.init(&w_a, &g_a, &o_a, &b_a, D, OUT_DIM);
+        const bias = tape.RmsNormParam.init(&w_a, &g_a, &o_a, OUT_DIM);
 
         const h_init = try allocator.alloc(f32, n);
         defer allocator.free(h_init);
@@ -575,6 +577,7 @@ const ChunkLmAnchor = struct {
             v.* = u * 0.02;
         }
         cuda.memcpyH2D(proj.w, h_init.ptr, n * @sizeOf(f32), s);
+        cuda.memsetZero(bias.w, OUT_DIM * @sizeOf(f32), s);
         cuda.memsetZero(g_a.base, g_a.offset, s);
         cuda.memsetZero(o_a.base, o_a.offset, s);
         if (use_bf16) proj.syncBf16(s);
@@ -582,6 +585,7 @@ const ChunkLmAnchor = struct {
         const res = ChunkLmAnchor{
             .w_a = w_a, .g_a = g_a, .o_a = o_a, .b_a = b_a, .act_a = act_a,
             .proj = proj,
+            .bias = bias,
             .d_logits = act_a.alloc(f32, rows_cap * OUT_DIM),
             .d_dlogits = act_a.alloc(f32, rows_cap * OUT_DIM),
             .d_ds = act_a.alloc(f32, rows_cap * D),
@@ -624,7 +628,9 @@ const ChunkLmAnchor = struct {
         cuda.memsetZero(self.d_stats, 2 * @sizeOf(f32), s);
         cuda.jepa_gather_chunk_lm_bytes(s, bytes, sepcnt, ends, valid, self.d_tgt, self.d_mask, @intCast(B), @intCast(K), @intCast(L), DOC_SEP);
         self.proj.fwd(cublas, s, s_out, self.d_logits, self.d_x_bf16, rows, self.use_bf16);
+        cuda.jepa_add_bias_fwd(s, self.d_logits, self.bias.w, @intCast(rows), @intCast(OUT_DIM));
         cuda.jepa_masked_byte_ce(s, self.d_logits, self.d_tgt, self.d_mask, self.d_dlogits, self.d_stats, self.d_nmask, scale, @intCast(rows * SLOTS));
+        cuda.jepa_add_bias_bwd(s, self.d_dlogits, self.bias.dw, @intCast(rows), @intCast(OUT_DIM));
         self.proj.bwd(cublas, s, s_out, self.d_dlogits, self.d_ds, self.d_x_bf16, self.d_dy_bf16, rows, self.use_bf16);
         if (!read_stats) return .{ 0, 0 };
         var st: [2]f32 = .{ 0, 0 };
@@ -646,6 +652,7 @@ const ChunkLmAnchor = struct {
         if (h_nf != 0 or !std.math.isFinite(h_gn2)) return;
         cuda.jepa_grad_clip_scale(s, self.proj.dw, self.d_norm_sq, n, 1.0);
         self.proj.stepMuon(cublas, s, d_scratch, lr, mom, wd, step1, self.use_bf16);
+        self.bias.stepAdamW(s, 0.01, step1); // fast unigram bias convergence so s(k) stays zero-mean!
         if (self.use_bf16) self.proj.syncBf16(s);
     }
 };

@@ -376,6 +376,7 @@ def main():
         f"lm_max_ratio={lm_cap}\n"
         f"n_min={n_min}\n"
         f"n_max={n_max}\n"
+        "posmean_weight=1.0\n"
     )
     metrics = RUN_DIR / "metrics.jsonl"
     cmd = [

@@ -939,9 +939,12 @@ pub const JepaFullModel = struct {
 
         fillGaussianLike(h_tmp[0 .. cfg.d_byte * cfg.d_byte], 0.06, rand);
         cuda.memcpyH2D(router_q.w, h_tmp.ptr, cfg.d_byte * cfg.d_byte * @sizeOf(f32), stream);
-        // Stronger perturbation when byte front-end is QSA so comp starts ~4-8 B/c instead of 240 B/c!
-        const rk_noise: f32 = if (cfg.enc_all_qsa) 0.05 else 0.01;
-        for (h_tmp[0 .. cfg.d_byte * cfg.d_byte]) |*v| v.* += (rand.float(f32) - 0.5) * rk_noise;
+        if (cfg.enc_all_qsa) {
+            // Independent random router_k when byte front-end is QSA so comp starts ~2-4 B/c instead of 244 B/c!
+            fillGaussianLike(h_tmp[0 .. cfg.d_byte * cfg.d_byte], 0.06, rand);
+        } else {
+            for (h_tmp[0 .. cfg.d_byte * cfg.d_byte]) |*v| v.* += (rand.float(f32) - 0.5) * 0.01;
+        }
         cuda.memcpyH2D(router_k.w, h_tmp.ptr, cfg.d_byte * cfg.d_byte * @sizeOf(f32), stream);
 
 

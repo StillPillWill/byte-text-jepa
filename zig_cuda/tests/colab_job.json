@@ -1,9 +1,9 @@
 {
-  "job_id": "job_002_llmjepa_allqsa_fw1500",
+  "job_id": "job_003_v151_allqsa_bias_fw1500",
   "action": "run",
   "script": "zig_cuda/tests/colab_job.py",
   "metrics_path": "/content/t4_run/metrics.jsonl",
-  "description": "v15 LLM-JEPA: 100% All-QSA (16B local byte QSA + 4L QSA enc + 4L QSA pred) + dense per-chunk cur4+next4 anchor (capped <=0.50x JEPA) on FineWeb-Edu 1500 steps",
+  "description": "v15.1 LLM-JEPA: 100% All-QSA + bias-enabled cur4+next4 anchor (<=0.50x JEPA cap) + independent router_k init + posmean=1.0, 1500 steps FineWeb-Edu",
   "env": {
     "JEPA_MODE": "fineweb",
     "JEPA_TEST_STEPS": "1500",
