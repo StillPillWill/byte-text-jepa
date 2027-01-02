@@ -832,9 +832,13 @@ pub const JepaFullModel = struct {
 
         const on_rows = B * K_cap;
         const on_ck = B * ((K_cap + 7) / 8); // matches CKPT_STRIDE = 8 in deltanet.cu (2x less VRAM & HBM traffic!)
+        const Lp = cfg.predLen();
+        const pred_r = B * cfg.ctx_per_row;
+        const pred_rows = @max(on_rows, pred_r * Lp);
+        const pred_ck = @max(on_ck, pred_r * ((Lp + 7) / 8));
         // D1/D8: the EMA target now runs one causal pass over the full window (B x K_cap rows).
         const tg_rows = on_rows;
-        const max_rows = @max(on_rows, tg_rows);
+        const max_rows = @max(on_rows, pred_rows);
 
         const byte_ff = cfg.d_byte * 3;
         const max_byte_rows = B * L;
@@ -871,11 +875,13 @@ pub const JepaFullModel = struct {
             // Predictor [enc_layers, num_layers): always 4L All-QSA multi-hop attention.
             // Encoder [0, enc_layers): All-QSA when cfg.enc_all_qsa, else [1 QSA + 3 DeltaNet] hybrid.
             const is_qsa = cfg.enc_all_qsa or (l >= cfg.enc_layers) or (l % 4 == 0);
+            const l_rows = if (l >= cfg.enc_layers) pred_rows else on_rows;
+            const l_ck = if (l >= cfg.enc_layers) pred_ck else on_ck;
             layers[l] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa);
             online_caches[l] = if (cfg.use_bf16)
-                LayerFwdCache.initBf16Ffn(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true)
+                LayerFwdCache.initBf16Ffn(&act_a, l_rows, l_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true)
             else
-                LayerFwdCache.initRecompute(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true);
+                LayerFwdCache.initRecompute(&act_a, l_rows, l_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true);
         }
 
         const final_norm = RmsNormParam.init(&w_a, &g_a, &o_a, cfg.d_model);
@@ -910,7 +916,10 @@ pub const JepaFullModel = struct {
         const byte_sc = LayerScratch.init(&act_a, max_byte_rows, cfg.d_byte, byte_ff, cfg.byte_heads);
 
         const online_inputs = try allocator.alloc([*]f32, cfg.num_layers + 1);
-        for (0..cfg.num_layers + 1) |l| online_inputs[l] = act_a.alloc(f32, on_rows * cfg.d_model);
+        for (0..cfg.num_layers + 1) |l| {
+            const in_rows = if (l > cfg.enc_layers) pred_rows else on_rows;
+            online_inputs[l] = act_a.alloc(f32, in_rows * cfg.d_model);
+        }
         const tgt_ping = [2][*]f32{
             act_a.alloc(f32, tg_rows * cfg.d_model),
             act_a.alloc(f32, tg_rows * cfg.d_model),
@@ -919,8 +928,8 @@ pub const JepaFullModel = struct {
         var tgt_fwd_cache = LayerFwdCache.initRecompute(&act_a, tg_rows, 1, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, false, false);
         tgt_fwd_cache.lse = act_a.alloc(f32, tg_rows * cfg.num_heads);
         var wk = LayerScratch.init(&act_a, max_rows, cfg.d_model, cfg.ffn_hidden, cfg.num_heads);
-        // Backbone attention runs at L = K_cap on max_rows = B_max * K_cap rows: B*H*L*L = max_rows * H * K_cap floats.
-        const attn_a = wk.addAttn(max_rows * cfg.num_heads * K_cap);
+        // Backbone attention scratch covers both encoder (B*H*K_cap*K_cap) and predictor (pred_r*H*Lp*Lp).
+        const attn_a = wk.addAttn(@max(on_rows * cfg.num_heads * K_cap, pred_rows * cfg.num_heads * Lp));
 
         std.debug.print("[mem] JEPA activation cache (EMA Target mode): {d:.2} GB (exact, growable arena)\n", .{act_a.usedMB() / 1024.0});
 
@@ -996,8 +1005,8 @@ pub const JepaFullModel = struct {
             .layers = layers, .ema_layers = ema_layers,
             .final_norm = final_norm, .ema_final_norm = ema_final_norm,
             .enc_norm = enc_norm, .ema_enc_norm = ema_enc_norm,
-            .q_emb = q_emb, .pred_in = act_a.alloc(f32, on_rows * cfg.d_model), .pred_valid = act_a.alloc(u8, on_rows), .pred_valid_fo = act_a.alloc(u8, on_rows),
-            .pred_qs = act_a.alloc(i32, on_rows), .pred_qs_fo = act_a.alloc(i32, on_rows),
+            .q_emb = q_emb, .pred_in = act_a.alloc(f32, pred_rows * cfg.d_model), .pred_valid = act_a.alloc(u8, pred_rows), .pred_valid_fo = act_a.alloc(u8, on_rows),
+            .pred_qs = act_a.alloc(i32, pred_rows), .pred_qs_fo = act_a.alloc(i32, on_rows),
             .online_inputs = online_inputs, .online_caches = online_caches,
             .tgt_ping = tgt_ping, .tgt_fwd_cache = tgt_fwd_cache,
             .wk = wk,
@@ -1301,8 +1310,9 @@ pub const JepaFullModel = struct {
             ly.stepOptim(cublas, s, d_scratch, lr_muon * m, lr_adamw * m, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16, self.cfg.num_heads, self.cfg.d_model);
         }
 
-        self.final_norm.stepAdamW(s, lr_adamw * pred_lr_mult, step1);
-        self.q_emb.stepAdamW(s, lr_adamw * pred_lr_mult * 3.0, step1);
+        // Keep final_norm at base AdamW LR (1.0x) so pred_lr_mult never shrinks ||y_hat|| and blows up dpred!
+        self.final_norm.stepAdamW(s, lr_adamw, step1);
+        self.q_emb.stepAdamW(s, lr_adamw * pred_lr_mult * 2.0, step1);
         self.enc_norm.stepAdamW(s, lr_adamw, step1);
 
 

@@ -71,8 +71,8 @@ pub const ModelConfig = struct {
     ctx_hi: usize = 1024,
     n_min: usize = 6, // horizon floor (bytes): ~1 chunk ahead
     n_max: usize = 32, // horizon cap (bytes): short-horizon bootstrap (~5 chunks), widen live via live_config.kv!
-    ctx_per_row: usize = 2, // D16: context cutoffs t per window; each is one predictor row of K_cap/ctx_per_row slots
-    tgt_per_ctx: usize = 16, // D16: query tokens per cutoff (branched, each sees only s_1..s_k), horizons log-uniform in [n_min, n_max]
+    ctx_per_row: usize = 4, // D16: context cutoffs t per window (4 on 190m, 8 on small -> 4x denser JEPA & decoder!)
+    tgt_per_ctx: usize = 8, // D16: query tokens per cutoff (branched, each sees only s_1..s_k), horizons log-uniform in [n_min, n_max]
     horizon_amp: f32 = 0.35, // scaled sinusoidal amp
 
     // D5/D12 Block-Masked Discrete Flow Matching state decoder.
@@ -101,6 +101,12 @@ pub const ModelConfig = struct {
         if (self.seq_len == 1024) return 208;
         if (self.seq_len == 2048) return 416;
         return @max(64, self.seq_len / 4);
+    }
+
+    /// Predictor row length Lp (multiple of 16): holds prefix chunks up to ctx_hi plus tgt_per_ctx queries.
+    pub fn predLen(self: ModelConfig) usize {
+        const half = (self.kCap() / 2) / 16 * 16;
+        return @min(self.kCap(), @max(@as(usize, 48), half));
     }
 
     pub fn paramCountJepa(self: ModelConfig) usize {
@@ -168,6 +174,8 @@ pub const ModelConfig = struct {
             .seq_len = 512,
             .ctx_lo = 128,
             .ctx_hi = 256,
+            .ctx_per_row = 8,
+            .tgt_per_ctx = 4,
             .n_min = 6,
             .n_max = 32,
             .batch_size = 32,

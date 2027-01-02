@@ -214,9 +214,13 @@ def run_job(job: dict, commit: str):
                     preempted["reason"] = f"preempted by remote action={r_act} job_id={r_id}"
                     log(f"!!! {preempted['reason']} — terminating process group {proc.pid}")
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGTERM)
+                        time.sleep(3)
+                        if proc.poll() is None:
+                            os.killpg(pgid, signal.SIGKILL)
                     except Exception:
-                        proc.terminate()
+                        proc.kill()
                     break
 
     mon = threading.Thread(target=monitor_loop, daemon=True)
