@@ -216,11 +216,17 @@ def run_job(job: dict, commit: str):
                     try:
                         pgid = os.getpgid(proc.pid)
                         os.killpg(pgid, signal.SIGTERM)
-                        time.sleep(3)
-                        if proc.poll() is None:
-                            os.killpg(pgid, signal.SIGKILL)
+                        time.sleep(2)
+                        # Always SIGKILL the full process group even if the immediate child already exited,
+                        # because grandchildren (jepa_train) may still hold stdout open!
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     except Exception:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
                     break
 
     mon = threading.Thread(target=monitor_loop, daemon=True)
