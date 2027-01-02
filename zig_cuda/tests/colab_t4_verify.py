@@ -101,13 +101,15 @@ def run_train_live(cmd, metrics_path: Path, cwd=None, env=None, early_cutoff_los
                         f"swapGap={vs - vj:+.4f} rank={rk:.1f} xcos={xc:+.3f} sens={sr:.2f} bpb={bpb:.3f} fg={fg:+.3f}",
                         flush=True,
                     )
-                    if st >= 50:
-                        if vj < early_cutoff_loss and (strict_low_loss or vc <= vj + 0.05 or sr < 0.30):
+                    if st >= 100:
+                        if abs(xc) > 0.60 or rk < 8.0 or sr < 0.12:
+                            aborted_reason = f"HARD COLLAPSE at step {st}: xcos={xc:+.3f} rank={rk:.1f} sens={sr:.2f}"
+                        elif st >= 300 and vj < early_cutoff_loss and (strict_low_loss or vc <= vj + 0.05 or sr < 0.30):
                             aborted_reason = f"COLLAPSE/FREEZE at step {st}: vc_jepa={vj:.4f} < {early_cutoff_loss:.2f} (copy={vc:.4f}, sens={sr:.2f})"
-                        elif sr < 0.20:
-                            aborted_reason = f"FROZEN PREFIX at step {st}: sens/ratio={sr:.2f} < 0.20 (copy={vc:.4f})"
-                        elif abs(xc) > 0.50 or rk < 8.0:
-                            aborted_reason = f"SHARED-VECTOR/RANK COLLAPSE at step {st}: xcos={xc:+.3f} rank={rk:.1f}"
+                        elif st >= 300 and sr < 0.25:
+                            aborted_reason = f"FROZEN PREFIX at step {st}: sens/ratio={sr:.2f} < 0.25 (copy={vc:.4f})"
+                        elif st >= 300 and abs(xc) > 0.45:
+                            aborted_reason = f"SHARED-VECTOR COLLAPSE at step {st}: xcos={xc:+.3f} rank={rk:.1f}"
                         if aborted_reason:
                             log(f"[EARLY CUTOFF] {aborted_reason} — stopping run immediately!")
                             proc.terminate()

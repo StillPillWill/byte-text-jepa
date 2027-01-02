@@ -140,6 +140,13 @@ def run_job(job: dict, commit: str):
         run.finish(exit_code=1)
         return
 
+    # Clear any stale metrics.jsonl from a previous job before launching, so W&B never ingests old rows.
+    try:
+        if metrics_path.is_file():
+            metrics_path.unlink()
+    except Exception:
+        pass
+
     cmd = [sys.executable, "-u", str(script_path)]
     proc = subprocess.Popen(
         cmd,

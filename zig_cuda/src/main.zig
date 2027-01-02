@@ -967,17 +967,18 @@ pub fn main() !void {
     const actual_jepa_m = @as(f64, @floatFromInt(model.weightFloats())) / 1e6;
     const actual_dec_m = @as(f64, @floatFromInt(sdec.weightFloats())) / 1e6;
 
+    const enc_arch_str: []const u8 = if (cfg.enc_all_qsa) "100% All-QSA (2L 16B-win byte QSA + QSA enc + 4L QSA pred)" else "Hybrid (2L byte DN + [1QSA+3DN] enc + 4L All-QSA pred)";
     std.debug.print(
         \\================================================================================
         \\  Zig+CUDA v6: swept prefix-inclusive Byte-JEPA + state-only decoder (DESIGN.md)
-        \\  JEPA: {d:.2}M params (2L byte DN + {d}L [1QSA+3DN] enc + 4L All-QSA pred) | EMA target tau={d:.4}
+        \\  JEPA: {d:.2}M params ({s}, enc_L={d}) | EMA target tau={d:.4}
         \\  Pairs: {d} ctx/row in [{d},{d}] B x {d} targets, n log-uniform in [{d},{d}] B | loss 1-cos(LN)
         \\  Decoder: {d:.2}M params, y_hat(t+{d}) only -> {d} bytes | dec_grad_weight={d:.3}
         \\  Seq={d}B | bs={d}x{d}
         \\================================================================================
         \\
     , .{
-        actual_jepa_m,   cfg.enc_layers, cfg.ema_decay, S_ctx, cfg.ctx_lo, cfg.ctx_hi, T_tgt, cfg.n_min, cfg.n_max,
+        actual_jepa_m,   enc_arch_str, cfg.enc_layers, cfg.ema_decay, S_ctx, cfg.ctx_lo, cfg.ctx_hi, T_tgt, cfg.n_min, cfg.n_max,
         actual_dec_m,    cfg.dec_horizon, SD.SPAN, cfg.dec_grad_weight,
         L,               B,             cfg.grad_accum,
     });

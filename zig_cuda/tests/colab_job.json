@@ -1,12 +1,12 @@
 {
-  "job_id": "job_003_v151_allqsa_bias_fw1500",
+  "job_id": "job_004_v151_allqsa_bias_fw2000",
   "action": "run",
   "script": "zig_cuda/tests/colab_job.py",
   "metrics_path": "/content/t4_run/metrics.jsonl",
-  "description": "v15.1 LLM-JEPA: 100% All-QSA + bias-enabled cur4+next4 anchor (<=0.50x JEPA cap) + independent router_k init + posmean=1.0, 1500 steps FineWeb-Edu",
+  "description": "v15.1 LLM-JEPA: 100% All-QSA + bias-enabled cur4+next4 anchor (<=0.50x JEPA cap) + independent router_k + posmean=1.0, 2000 steps FineWeb-Edu (grace until step 300)",
   "env": {
     "JEPA_MODE": "fineweb",
-    "JEPA_TEST_STEPS": "1500",
+    "JEPA_TEST_STEPS": "2000",
     "JEPA_ENC_QSA": "1",
     "JEPA_LM_W": "1.0",
     "JEPA_LM_CAP": "0.50",
