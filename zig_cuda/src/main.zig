@@ -1275,9 +1275,9 @@ pub fn main() !void {
         var lm_nats: f64 = 0.0;
         var lm_bytes: f64 = 0.0;
         const lm_w = cfg.lm_anchor_weight;
-        const lm_cap_now: f32 = if (cfg.lm_min_ratio > 0.0 and cfg.lm_min_ratio < cfg.lm_max_ratio) blk: {
-            if (step <= 500) break :blk cfg.lm_max_ratio;
-            const p: f32 = @min(1.0, @as(f32, @floatFromInt(step - 500)) / 1000.0);
+        const lm_cap_now: f32 = if (cfg.lm_min_ratio >= 0.0 and cfg.lm_min_ratio < cfg.lm_max_ratio) blk: {
+            if (step <= 300) break :blk cfg.lm_max_ratio;
+            const p: f32 = @min(1.0, @as(f32, @floatFromInt(step - 300)) / 400.0);
             const c: f32 = 0.5 * (1.0 + @cos(std.math.pi * p));
             break :blk cfg.lm_min_ratio + (cfg.lm_max_ratio - cfg.lm_min_ratio) * c;
         } else cfg.lm_max_ratio;

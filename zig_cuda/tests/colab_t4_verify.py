@@ -353,7 +353,7 @@ def main():
     enc_qsa = os.environ.get("JEPA_ENC_QSA", "0") == "1"
     lm_w = os.environ.get("JEPA_LM_W", "0.0")
     lm_cap = os.environ.get("JEPA_LM_CAP", "0.50")
-    lm_min_cap = os.environ.get("JEPA_LM_MIN_CAP", "0.0")
+    lm_min_cap = os.environ.get("JEPA_LM_MIN_CAP", "-1.0")
     pred_mult = os.environ.get("JEPA_PRED_LR_MULT", "4.0")
     tgt_pool = os.environ.get("JEPA_TGT_POOL", "1")
     dec_h = os.environ.get("JEPA_DEC_H", "32")

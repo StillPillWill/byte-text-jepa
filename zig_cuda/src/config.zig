@@ -59,11 +59,11 @@ pub const ModelConfig = struct {
     dec_grad_weight: f32 = 0.0,
     recon_weight: f32 = 0.0, // T3: weight of the reconstruction head's s(t) gradient (rebuild the SPAN bytes just read); 0 = off
     // Dense per-chunk LLM-JEPA anchor: single linear readout s(k) -> next 8B on ALL K chunks, strictly
-    // norm-capped at <= lm_max_ratio * ||ds_jepa|| (optional cosine anneal to lm_min_ratio over steps 500..1500)
-    // so JEPA always dominates the encoder update! 0 = off.
+    // norm-capped at <= lm_max_ratio * ||ds_jepa|| (when lm_min_ratio >= 0, cosine-anneals to lm_min_ratio over
+    // steps 300..700 — set lm_min_ratio=0.0 for bootstrap-only -> 100% pure JEPA!). 0 = off.
     lm_anchor_weight: f32 = 0.0,
     lm_max_ratio: f32 = 0.50,
-    lm_min_ratio: f32 = 0.0,
+    lm_min_ratio: f32 = -1.0,
 
     // D8/D9/P5 swept targets: short-horizon bootstrap curriculum (n_min=6..n_max=32 bytes = ~1..5 chunks, minimal
     // byte-offset phase drift!). Both n_min and n_max are hot-swappable in live_config.kv to widen 32->128->512->1024.
@@ -174,8 +174,8 @@ pub const ModelConfig = struct {
             .seq_len = 512,
             .ctx_lo = 128,
             .ctx_hi = 256,
-            .ctx_per_row = 8,
-            .tgt_per_ctx = 4,
+            .ctx_per_row = 2,
+            .tgt_per_ctx = 16,
             .n_min = 6,
             .n_max = 32,
             .batch_size = 32,
