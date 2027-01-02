@@ -27,12 +27,19 @@ pub const ModelConfig = struct {
     // their EMA copy, the target y); layers [enc_layers, num_layers) + the horizon head are the predictor.
     // 12 / 4: three [1 QSA + 3 DeltaNet] blocks build the world, the fourth block predicts.
     enc_layers: usize = 12,
-    // Architecture switch: false = 2L Byte DN + [1QSA+3DN] enc + 4L All-QSA pred;
-    // true = 100% All-QSA (2L 16B-window Flash QSA bytes + All-QSA enc + 4L All-QSA pred).
-    enc_all_qsa: bool = false,
+    // Architecture switch: true = 100% All-QSA (2L 16B-window Flash QSA bytes + All-QSA enc + 4L All-QSA pred).
+    enc_all_qsa: bool = true,
     num_heads: usize = 24, // 24 * 32 = 768
     qsa_kv_heads: usize = 6, // 4:1 GQA
     ffn_hidden: usize = 2048, // multiple of 128 for Tensor Cores
+
+    // StateDecoder sizing (configurable per preset: small=6.7M, 70m/140m/190m=18.9M 2+4L All-QSA!)
+    dec_d_model: usize = 512,
+    dec_heads: usize = 16,
+    dec_kv_heads: usize = 4,
+    dec_ffn_hidden: usize = 1536,
+    dec_chunk_layers: usize = 2,
+    dec_byte_layers: usize = 4,
 
     seq_len: usize = 2048,
     batch_size: usize = 32, // 32 x 4 grad_accum = 128 docs/step (262 KB/step)
@@ -45,25 +52,24 @@ pub const ModelConfig = struct {
     vicreg_cov_weight: f32 = 0.002,
     // Batch-centred JEPA loss: subtract the batch mean of predictions and targets before cosine (1 = on, hot-swappable).
     loss_center: f32 = 1.0,
-    // Span-pooled targets: 1 = single chunk (no smearing). Hot-swappable.
-    tgt_pool: u32 = 1,
+    // Span-pooled targets (v18.1): base pool=4 chunks (~24B), widens proportionally W(n)=clamp(round(n/8), tgt_pool, 32).
+    tgt_pool: u32 = 4,
     // Light shared-vector guard across documents at each chunk position (belt-and-suspenders against clock vectors).
-    posmean_weight: f32 = 0.25,
+    posmean_weight: f32 = 1.0,
     posmean_tau: f32 = 0.10,
     // Top-K LayerNormed EMA encoder layers averaged for the target y(t+n) (data2vec / DESIGN T2; 1 = final layer only).
     ema_target_layers: usize = 4,
     // Predictor runs faster than encoder (BYOL/DirectPred) so it stays converged to the EMA target; hot-swappable.
-    pred_lr_mult: f32 = 4.0,
-    ema_decay: f32 = 0.999, // slow EMA target: cosine ramp 0.996 -> 0.999 over 5k steps after startup warmup
+    pred_lr_mult: f32 = 3.0,
+    ema_decay: f32 = 0.999, // slow EMA target: cosine ramp 0.990 -> 0.999 over the run after startup warmup
     // D11: scales the decoder's gradient into the JEPA (predictor + encoder). 0 = stop-gradient (default).
     dec_grad_weight: f32 = 0.0,
     recon_weight: f32 = 0.0, // T3: weight of the reconstruction head's s(t) gradient (rebuild the SPAN bytes just read); 0 = off
-    // Dense per-chunk LLM-JEPA anchor: single linear readout s(k) -> next 8B on ALL K chunks, strictly
-    // norm-capped at <= lm_max_ratio * ||ds_jepa|| (when lm_min_ratio >= 0, cosine-anneals to lm_min_ratio over
-    // steps 300..700 — set lm_min_ratio=0.0 for bootstrap-only -> 100% pure JEPA!). 0 = off.
-    lm_anchor_weight: f32 = 0.0,
-    lm_max_ratio: f32 = 0.50,
-    lm_min_ratio: f32 = -1.0,
+    // Dense per-chunk LLM-JEPA anchor (v18): single linear readout s(k) -> pure-future next 4B on ALL K chunks, strictly
+    // norm-capped at <= lm_max_ratio * ||ds_jepa|| (anneals 0.45 -> 0.28 over steps 300..700). 0 = off.
+    lm_anchor_weight: f32 = 1.0,
+    lm_max_ratio: f32 = 0.45,
+    lm_min_ratio: f32 = 0.28,
 
     // D8/D9/P5 swept targets: short-horizon bootstrap curriculum (n_min=6..n_max=32 bytes = ~1..5 chunks, minimal
     // byte-offset phase drift!). Both n_min and n_max are hot-swappable in live_config.kv to widen 32->128->512->1024.
@@ -77,7 +83,7 @@ pub const ModelConfig = struct {
 
     // D5/D12 Block-Masked Discrete Flow Matching state decoder.
     dec_span: usize = 32, // bytes decoded after t via 8-step Block-Masked DFM
-    dec_horizon: usize = 32, // hot-swappable horizon n passed to decoder y_hat(t + dec_horizon) (no arch/ckpt change!)
+    dec_horizon: usize = 8, // hot-swappable horizon n passed to decoder y_hat(t + dec_horizon) (with tgt_pool=4 covers full 32B span!)
     emit_eps: f32 = 0.5, // P4: emit the longest run whose summed doubt sum(1 - p_i) stays <= emit_eps
 
     // =========================================================================
@@ -144,7 +150,51 @@ pub const ModelConfig = struct {
         return 0.85 + 0.10 * frac;
     }
 
-    /// Default 190M preset (124M JEPA + 7.4M state decoder)
+    /// RTX 3090 Launch Preset (~69.2M total = 50.3M All-QSA JEPA + 18.9M All-QSA StateDecoder, BF16 Tensor-Core aligned)
+    pub fn rtx3090Launch70M() ModelConfig {
+        var c = ModelConfig{};
+        c.enc_all_qsa = true;
+        c.d_byte = 256;
+        c.byte_layers = 2;
+        c.byte_heads = 8;
+        c.d_model = 512;
+        c.num_layers = 16;
+        c.enc_layers = 12; // 12L world-building encoder + 4L branched predictor (3:1 D16 split)
+        c.ema_target_layers = 4;
+        c.num_heads = 16; // 16 * 32 = 512
+        c.qsa_kv_heads = 4; // 4:1 GQA
+        c.ffn_hidden = 1536; // 3x d_model, mult of 128 for Tensor Cores
+        c.dec_d_model = 512;
+        c.dec_heads = 16;
+        c.dec_kv_heads = 4;
+        c.dec_ffn_hidden = 1536;
+        c.dec_chunk_layers = 2;
+        c.dec_byte_layers = 4; // 18.88M StateDecoder (deep 4L byte unmasking)
+        c.seq_len = 2048;
+        c.ctx_lo = 256;
+        c.ctx_hi = 1024;
+        c.ctx_per_row = 4;
+        c.tgt_per_ctx = 8; // 4 x 8 = 32 pairs/doc -> 4,096 JEPA pairs/step + 512 decoder spans/step!
+        c.n_min = 6;
+        c.n_max = 160;
+        c.tgt_pool = 4;
+        c.dec_horizon = 8;
+        c.batch_size = 32; // ~8.5 GB / 24 GB VRAM (or --bs 64 --grad-accum 2 for ~14.5 GB)
+        c.grad_accum = 4; // 128 docs/step = 262 KB/step
+        c.muon_lr = 5e-4;
+        c.adamw_lr = 5e-4;
+        c.pred_lr_mult = 3.0;
+        c.ema_decay = 0.999;
+        c.lm_anchor_weight = 1.0;
+        c.lm_max_ratio = 0.45;
+        c.lm_min_ratio = 0.28;
+        c.posmean_weight = 1.0;
+        c.steps = 40000; // ~10.5 GB zero-repeat FineWeb-Edu (~2.6B BPE-equiv tokens)
+        c.warmup_steps = 300;
+        return c;
+    }
+
+    /// Default 190M preset (124M JEPA + 18.9M state decoder)
     pub fn rtx3090Full190M() ModelConfig {
         return .{};
     }
@@ -158,7 +208,7 @@ pub const ModelConfig = struct {
         return c;
     }
 
-    /// Fast smoke-test preset (8L d=256 JEPA, fits easily on local GTX 1080)
+    /// Fast smoke-test preset (6.07M JEPA + 6.69M StateDecoder, fits easily on T4 / GTX 1080)
     pub fn smallSmoke() ModelConfig {
         return .{
             .d_byte = 128,
@@ -167,10 +217,17 @@ pub const ModelConfig = struct {
             .d_model = 256,
             .num_layers = 8,
             .enc_layers = 4, // D16: one world-building block, one predictor block
+            .enc_all_qsa = true,
             .ema_target_layers = 2, // top 2 of 4 encoder layers averaged
             .num_heads = 8,
             .qsa_kv_heads = 2,
             .ffn_hidden = 688,
+            .dec_d_model = 384,
+            .dec_heads = 12,
+            .dec_kv_heads = 4,
+            .dec_ffn_hidden = 1024,
+            .dec_chunk_layers = 2,
+            .dec_byte_layers = 2,
             .seq_len = 512,
             .ctx_lo = 128,
             .ctx_hi = 256,
@@ -178,14 +235,20 @@ pub const ModelConfig = struct {
             .tgt_per_ctx = 16,
             .n_min = 6,
             .n_max = 32,
+            .tgt_pool = 4,
+            .dec_horizon = 8,
             .batch_size = 32,
             .grad_accum = 2,
             .steps = 3000,
             .warmup_steps = 100,
-            .muon_lr = 4e-4,
-            .adamw_lr = 4e-4,
-            .pred_lr_mult = 4.0,
+            .muon_lr = 7e-4,
+            .adamw_lr = 7e-4,
+            .pred_lr_mult = 3.0,
             .ema_decay = 0.999,
+            .lm_anchor_weight = 1.0,
+            .lm_max_ratio = 0.45,
+            .lm_min_ratio = 0.28,
+            .posmean_weight = 1.0,
         };
     }
 };

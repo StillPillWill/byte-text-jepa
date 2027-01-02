@@ -12,19 +12,28 @@ const tape = @import("model_tape.zig");
 /// It never sees context bytes and never sees its own output: what it writes goes back through the JEPA.
 /// All SPAN bytes come out in parallel. Training
 /// scores every byte of the span; only inference applies the confidence gate (D12, P4).
+pub const DecConfig = struct {
+    d_dec: usize = 384,
+    h_dec: usize = 12,
+    h_kv_dec: usize = 4,
+    ff_dec: usize = 1024,
+    n_chunk_layers: usize = 2,
+    n_byte_layers: usize = 2,
+};
+
 pub const StateDecoder = struct {
-    pub const D_DEC: usize = 384;
-    pub const H_DEC: usize = 12; // 12 * 32 = 384
-    pub const H_KV_DEC: usize = 4;
-    pub const FF_DEC: usize = 1024;
     pub const C_SLOTS: usize = 4; // 4 slots x 8 bytes = 32-byte Block-Masked Discrete Flow Matching span
     pub const BYTES_PER_SLOT: usize = 8;
     pub const SPAN: usize = C_SLOTS * BYTES_PER_SLOT; // 32 bytes
     pub const MASK_TOK: u16 = 256;
     pub const BYTE_VOCAB: usize = 257; // 0..255 UTF-8 bytes + 256 [MASK]
-    pub const N_CHUNK_LAYERS: usize = 2; // DeltaNet, QSA
-    pub const N_BYTE_LAYERS: usize = 2; // DeltaNet, QSA
 
+    d_dec: usize,
+    h_dec: usize,
+    h_kv_dec: usize,
+    ff_dec: usize,
+    n_chunk_layers: usize,
+    n_byte_layers: usize,
     R_max: usize,
     d_jepa: usize,
     use_bf16: bool,
@@ -78,11 +87,23 @@ pub const StateDecoder = struct {
 
     pub const CeResult = struct { nats: f32 = 0, count: f32 = 0 };
 
-    pub fn init(allocator: std.mem.Allocator, R_max: usize, d_jepa: usize, use_bf16: bool, stream: cuda.Stream) !StateDecoder {
-        var w_a = cuda.DeviceArena.init(48 * 1024 * 1024);
-        var g_a = cuda.DeviceArena.init(48 * 1024 * 1024);
-        var o_a = cuda.DeviceArena.init(64 * 1024 * 1024);
-        var b_a = cuda.DeviceArena.init(24 * 1024 * 1024);
+    pub fn init(allocator: std.mem.Allocator, R_max: usize, d_jepa: usize, dc: DecConfig, use_bf16: bool, stream: cuda.Stream) !StateDecoder {
+        const D_DEC = dc.d_dec;
+        const H_DEC = dc.h_dec;
+        const H_KV_DEC = dc.h_kv_dec;
+        const FF_DEC = dc.ff_dec;
+        const N_CHUNK_LAYERS = dc.n_chunk_layers;
+        const N_BYTE_LAYERS = dc.n_byte_layers;
+
+        const n_ly = N_CHUNK_LAYERS + N_BYTE_LAYERS;
+        const est_params = n_ly * (3 * D_DEC * FF_DEC + 4 * D_DEC * D_DEC) + 2 * d_jepa * D_DEC + 2 * D_DEC * D_DEC + (BYTE_VOCAB + SPAN + 256) * D_DEC + 65536;
+        const w_bytes = est_params * @sizeOf(f32) + 8 * 1024 * 1024;
+        const o_bytes = (est_params * 2) * @sizeOf(f32) + 8 * 1024 * 1024;
+        const b_bytes = est_params * @sizeOf(u16) + 4 * 1024 * 1024;
+        var w_a = cuda.DeviceArena.init(w_bytes);
+        var g_a = cuda.DeviceArena.init(w_bytes);
+        var o_a = cuda.DeviceArena.init(o_bytes);
+        var b_a = cuda.DeviceArena.init(b_bytes);
         var act_a = cuda.DeviceArena.initGrowable(); // exact size
 
         const rows_c = R_max * C_SLOTS;
@@ -129,6 +150,8 @@ pub const StateDecoder = struct {
         const attn_a = sc.addAttn(rows_b * H_DEC * SPAN);
 
         const dec = StateDecoder{
+            .d_dec = D_DEC, .h_dec = H_DEC, .h_kv_dec = H_KV_DEC, .ff_dec = FF_DEC,
+            .n_chunk_layers = N_CHUNK_LAYERS, .n_byte_layers = N_BYTE_LAYERS,
             .R_max = R_max, .d_jepa = d_jepa, .use_bf16 = use_bf16,
             .w_arena = w_a, .g_arena = g_a, .o_arena = o_a, .bf16_arena = b_a, .act_arena = act_a, .attn_arena = attn_a,
             .in_proj = in_proj, .s_proj = s_proj, .slot_emb = slot_emb, .byte_pos = byte_pos, .byte_emb = byte_emb,
@@ -175,21 +198,23 @@ pub const StateDecoder = struct {
         const ones = try allocator.alloc(f32, D_DEC);
         defer allocator.free(ones);
         for (ones) |*v| v.* = 1.0;
-        var qscale_init: [H_DEC]f32 = undefined;
-        for (&qscale_init) |*v| v.* = 1.5;
-        var dt_init: [H_DEC]f32 = undefined;
-        for (&dt_init) |*v| v.* = -3.0;
+        const qscale_init = try allocator.alloc(f32, H_DEC);
+        defer allocator.free(qscale_init);
+        for (qscale_init) |*v| v.* = 1.5;
+        const dt_init = try allocator.alloc(f32, H_DEC);
+        defer allocator.free(dt_init);
+        for (dt_init) |*v| v.* = -3.0;
         cuda.memcpyH2D(final_norm.w, ones.ptr, D_DEC * @sizeOf(f32), stream);
         cuda.memsetZero(byte_bias.w, 256 * @sizeOf(f32), stream);
         for ([_][]tape.HybridLayer{ chunk_layers, byte_layers }) |group| {
             for (group) |ly| {
                 cuda.memcpyH2D(ly.norm1.w, ones.ptr, D_DEC * @sizeOf(f32), stream);
                 cuda.memcpyH2D(ly.norm2.w, ones.ptr, D_DEC * @sizeOf(f32), stream);
-                if (ly.q_scale) |qs| cuda.memcpyH2D(qs.w, &qscale_init, H_DEC * @sizeOf(f32), stream);
+                if (ly.q_scale) |qs| cuda.memcpyH2D(qs.w, qscale_init.ptr, H_DEC * @sizeOf(f32), stream);
                 if (!ly.is_qsa) {
                     cuda.memcpyH2D(ly.head_nw.?.w, ones.ptr, 32 * @sizeOf(f32), stream);
                     cuda.memcpyH2D(ly.A_log.?, ones.ptr, H_DEC * @sizeOf(f32), stream);
-                    cuda.memcpyH2D(ly.dt_bias.?, &dt_init, H_DEC * @sizeOf(f32), stream);
+                    cuda.memcpyH2D(ly.dt_bias.?, dt_init.ptr, H_DEC * @sizeOf(f32), stream);
                 }
             }
         }
@@ -197,8 +222,8 @@ pub const StateDecoder = struct {
         cuda.memsetZero(o_a.base, o_a.offset, stream);
         if (use_bf16) dec.syncAllBf16(stream);
         cuda.sync(stream);
-        std.debug.print("[state-dec] State-only decoder ready: {d:.2}M params, {d} slots x {d} bytes, act={d:.2} GB\n", .{
-            @as(f64, @floatFromInt(wf)) / 1e6, C_SLOTS, BYTES_PER_SLOT, act_a.usedMB() / 1024.0,
+        std.debug.print("[state-dec] State-only decoder ready: {d:.2}M params (d={d}, {d}+{d}L All-QSA), {d} slots x {d} bytes, act={d:.2} GB\n", .{
+            @as(f64, @floatFromInt(wf)) / 1e6, D_DEC, N_CHUNK_LAYERS, N_BYTE_LAYERS, C_SLOTS, BYTES_PER_SLOT, act_a.usedMB() / 1024.0,
         });
         return dec;
     }
@@ -247,13 +272,16 @@ pub const StateDecoder = struct {
         return peak_lr * (0.15 + 0.85 * 0.5 * (1.0 + @cos(std.math.pi * prog)));
     }
 
-    fn layerKv(ly: tape.HybridLayer) usize {
-        return if (ly.is_qsa) H_KV_DEC else H_DEC;
+    fn layerKv(self: StateDecoder, ly: tape.HybridLayer) usize {
+        return if (ly.is_qsa) self.h_kv_dec else self.h_dec;
     }
 
     /// Logits for R rows (s_ctx = s(t), y_hat = y_hat(t+SPAN), noisy_bytes in 0..256, tau in [0,1]) land in `d_logits`.
     pub fn forward(self: StateDecoder, cublas: cuda.CublasHandle, s: cuda.Stream, y_hat: [*]const f32, s_ctx: [*]const f32, noisy_bytes: [*]const u16, tau: [*]const f32, R: usize, save: bool) void {
         std.debug.assert(R <= self.R_max);
+        const D_DEC = self.d_dec;
+        const H_DEC = self.h_dec;
+        const FF_DEC = self.ff_dec;
         cuda.jepa_set_attn_bidirectional(1);
         defer cuda.jepa_set_attn_bidirectional(0);
         cuda.jepa_ln_rows_fwd(s, y_hat, self.d_x_ln, self.d_inv_std, @intCast(R), @intCast(self.d_jepa));
@@ -261,45 +289,48 @@ pub const StateDecoder = struct {
         cuda.jepa_ln_rows_fwd(s, s_ctx, self.d_s_ln, self.d_s_inv, @intCast(R), @intCast(self.d_jepa));
         self.s_proj.fwd(cublas, s, self.d_s_ln, self.d_zs, self.sc.x_bf16, R, self.use_bf16);
         cuda.jepa_add_inplace(s, self.d_z, self.d_zs, @intCast(R * D_DEC));
-        cuda.jepa_repeat_add_pos_fwd(s, self.d_z, self.slot_emb.w, self.chunk_inputs[0], @intCast(R), C_SLOTS, D_DEC);
+        cuda.jepa_repeat_add_pos_fwd(s, self.d_z, self.slot_emb.w, self.chunk_inputs[0], @intCast(R), C_SLOTS, @intCast(D_DEC));
         for (self.chunk_layers, 0..) |ly, l| {
-            ly.forward(cublas, s, self.chunk_inputs[l], self.chunk_inputs[l + 1], null, self.chunk_caches[l], self.sc, R, C_SLOTS, D_DEC, FF_DEC, H_DEC, layerKv(ly), self.use_bf16, save);
+            ly.forward(cublas, s, self.chunk_inputs[l], self.chunk_inputs[l + 1], null, self.chunk_caches[l], self.sc, R, C_SLOTS, D_DEC, FF_DEC, H_DEC, self.layerKv(ly), self.use_bf16, save);
         }
-        cuda.jepa_repeat_add_pos_fwd(s, self.chunk_inputs[N_CHUNK_LAYERS], self.byte_pos.w, self.byte_inputs[0], @intCast(R * C_SLOTS), BYTES_PER_SLOT, D_DEC);
-        cuda.jepa_dfm_add_byte_time_fwd(s, self.byte_inputs[0], noisy_bytes, self.byte_emb.w, tau, @intCast(R), SPAN, D_DEC);
+        cuda.jepa_repeat_add_pos_fwd(s, self.chunk_inputs[self.n_chunk_layers], self.byte_pos.w, self.byte_inputs[0], @intCast(R * C_SLOTS), BYTES_PER_SLOT, @intCast(D_DEC));
+        cuda.jepa_dfm_add_byte_time_fwd(s, self.byte_inputs[0], noisy_bytes, self.byte_emb.w, tau, @intCast(R), SPAN, @intCast(D_DEC));
         for (self.byte_layers, 0..) |ly, l| {
-            ly.forward(cublas, s, self.byte_inputs[l], self.byte_inputs[l + 1], null, self.byte_caches[l], self.sc, R, SPAN, D_DEC, FF_DEC, H_DEC, layerKv(ly), self.use_bf16, save);
+            ly.forward(cublas, s, self.byte_inputs[l], self.byte_inputs[l + 1], null, self.byte_caches[l], self.sc, R, SPAN, D_DEC, FF_DEC, H_DEC, self.layerKv(ly), self.use_bf16, save);
         }
         const rows = R * SPAN;
-        cuda.jepa_rmsnorm_fwd(s, self.byte_inputs[N_BYTE_LAYERS], self.final_norm.w, self.d_h_final, self.d_inv_rms_f, @intCast(rows), D_DEC, 1e-6);
+        cuda.jepa_rmsnorm_fwd(s, self.byte_inputs[self.n_byte_layers], self.final_norm.w, self.d_h_final, self.d_inv_rms_f, @intCast(rows), @intCast(D_DEC), 1e-6);
         self.byte_head.fwd(cublas, s, self.d_h_final, self.d_logits, self.sc.x_bf16, rows, self.use_bf16);
         cuda.jepa_add_bias_fwd(s, self.d_logits, self.byte_bias.w, @intCast(rows), 256);
     }
 
     /// Backward from `d_dlogits`. Writes d(loss)/d(y_hat) to `dy_hat` and d(loss)/d(s(t)) to `ds_ctx` when given.
     fn backward(self: StateDecoder, cublas: cuda.CublasHandle, s: cuda.Stream, noisy_bytes: [*]const u16, R: usize, dy_hat: ?[*]f32, ds_ctx: ?[*]f32) void {
+        const D_DEC = self.d_dec;
+        const H_DEC = self.h_dec;
+        const FF_DEC = self.ff_dec;
         cuda.jepa_set_attn_bidirectional(1);
         defer cuda.jepa_set_attn_bidirectional(0);
         const rows = R * SPAN;
         cuda.jepa_add_bias_bwd(s, self.d_dlogits, self.byte_bias.dw, @intCast(rows), 256);
         self.byte_head.bwd(cublas, s, self.d_h_final, self.d_dlogits, self.d_dh, self.sc.x_bf16, self.sc.dy_bf16, rows, self.use_bf16);
-        cuda.jepa_rmsnorm_bwd(s, self.d_dh, self.byte_inputs[N_BYTE_LAYERS], self.final_norm.w, self.d_inv_rms_f, self.d_dh_tmp, self.final_norm.dw, @intCast(rows), D_DEC);
+        cuda.jepa_rmsnorm_bwd(s, self.d_dh, self.byte_inputs[self.n_byte_layers], self.final_norm.w, self.d_inv_rms_f, self.d_dh_tmp, self.final_norm.dw, @intCast(rows), @intCast(D_DEC));
         cuda.memcpyD2D(self.d_dh, self.d_dh_tmp, rows * D_DEC * @sizeOf(f32), s);
-        var l: usize = N_BYTE_LAYERS;
+        var l: usize = self.n_byte_layers;
         while (l > 0) {
             l -= 1;
             const ly = self.byte_layers[l];
-            ly.backward(cublas, s, self.byte_inputs[l], self.d_dh, null, self.byte_caches[l], self.sc, R, SPAN, D_DEC, FF_DEC, H_DEC, layerKv(ly), self.use_bf16);
+            ly.backward(cublas, s, self.byte_inputs[l], self.d_dh, null, self.byte_caches[l], self.sc, R, SPAN, D_DEC, FF_DEC, H_DEC, self.layerKv(ly), self.use_bf16);
         }
-        cuda.jepa_dfm_add_byte_time_bwd(s, self.d_dh, noisy_bytes, self.byte_emb.dw, @intCast(R), SPAN, D_DEC);
-        cuda.jepa_repeat_add_pos_bwd(s, self.d_dh, self.d_dchunk, self.byte_pos.dw, @intCast(R * C_SLOTS), BYTES_PER_SLOT, D_DEC);
-        l = N_CHUNK_LAYERS;
+        cuda.jepa_dfm_add_byte_time_bwd(s, self.d_dh, noisy_bytes, self.byte_emb.dw, @intCast(R), SPAN, @intCast(D_DEC));
+        cuda.jepa_repeat_add_pos_bwd(s, self.d_dh, self.d_dchunk, self.byte_pos.dw, @intCast(R * C_SLOTS), BYTES_PER_SLOT, @intCast(D_DEC));
+        l = self.n_chunk_layers;
         while (l > 0) {
             l -= 1;
             const ly = self.chunk_layers[l];
-            ly.backward(cublas, s, self.chunk_inputs[l], self.d_dchunk, null, self.chunk_caches[l], self.sc, R, C_SLOTS, D_DEC, FF_DEC, H_DEC, layerKv(ly), self.use_bf16);
+            ly.backward(cublas, s, self.chunk_inputs[l], self.d_dchunk, null, self.chunk_caches[l], self.sc, R, C_SLOTS, D_DEC, FF_DEC, H_DEC, self.layerKv(ly), self.use_bf16);
         }
-        cuda.jepa_repeat_add_pos_bwd(s, self.d_dchunk, self.d_dz, self.slot_emb.dw, @intCast(R), C_SLOTS, D_DEC);
+        cuda.jepa_repeat_add_pos_bwd(s, self.d_dchunk, self.d_dz, self.slot_emb.dw, @intCast(R), C_SLOTS, @intCast(D_DEC));
         self.in_proj.bwd(cublas, s, self.d_x_ln, self.d_dz, if (dy_hat != null) self.d_dx_ln else null, self.sc.x_bf16, self.sc.dy_bf16, R, self.use_bf16);
         if (dy_hat) |dy| cuda.jepa_ln_rows_bwd(s, self.d_x_ln, self.d_dx_ln, self.d_inv_std, dy, @intCast(R), @intCast(self.d_jepa));
         self.s_proj.bwd(cublas, s, self.d_s_ln, self.d_dz, if (ds_ctx != null) self.d_ds_ln else null, self.sc.x_bf16, self.sc.dy_bf16, R, self.use_bf16);
@@ -386,8 +417,8 @@ pub const StateDecoder = struct {
         self.slot_emb.stepAdamW(s, lr_adamw, step1);
         self.byte_pos.stepAdamW(s, lr_adamw, step1);
         self.byte_emb.stepAdamW(s, lr_adamw, step1);
-        for (self.chunk_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, H_DEC, D_DEC);
-        for (self.byte_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, H_DEC, D_DEC);
+        for (self.chunk_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, self.h_dec, self.d_dec);
+        for (self.byte_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, self.h_dec, self.d_dec);
         self.final_norm.stepAdamW(s, lr_adamw, step1);
         self.byte_head.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, step1, self.use_bf16);
         self.byte_bias.stepAdamW(s, 0.01, step1);

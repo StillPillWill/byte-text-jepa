@@ -30,6 +30,11 @@ pub const LiveConfigWatcher = struct {
                     \\lr_mult=1.0
                     \\vicreg_var_weight={d:.4}
                     \\vicreg_cov_weight={d:.4}
+                    \\posmean_weight={d:.4}
+                    \\tgt_pool={d}
+                    \\lm_anchor_weight={d:.4}
+                    \\lm_max_ratio={d:.4}
+                    \\lm_min_ratio={d:.4}
                     \\pred_lr_mult={d:.3}
                     \\ratio_loss_weight={d:.4}
                     \\ema_decay={d:.5}
@@ -53,6 +58,11 @@ pub const LiveConfigWatcher = struct {
                     cfg.adamw_lr,
                     cfg.vicreg_var_weight,
                     cfg.vicreg_cov_weight,
+                    cfg.posmean_weight,
+                    cfg.tgt_pool,
+                    cfg.lm_anchor_weight,
+                    cfg.lm_max_ratio,
+                    cfg.lm_min_ratio,
                     cfg.pred_lr_mult,
                     cfg.ratio_loss_weight,
                     cfg.ema_decay,

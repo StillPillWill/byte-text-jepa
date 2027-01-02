@@ -48,7 +48,7 @@ PRESETS = {
         "config": "sample-10BT",
         "text_field": "text",
         "has_val_split": False,
-        "default_max_mb": 4096,
+        "default_max_mb": 12288,
     },
     "codeparrot": {
         "repo": "codeparrot/codeparrot-clean",
@@ -95,7 +95,7 @@ def write_validation_split(
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Instant-start background streaming UTF-8 dataset feeder")
-    p.add_argument("--dataset", type=str, default="wikitext103", choices=list(PRESETS.keys()) + ["custom"])
+    p.add_argument("--dataset", type=str, default="fineweb_edu", choices=list(PRESETS.keys()) + ["custom"])
     p.add_argument("--hf-repo", type=str, default="")
     p.add_argument("--hf-config", type=str, default="")
     p.add_argument("--text-field", type=str, default="text")

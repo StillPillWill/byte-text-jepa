@@ -5,10 +5,11 @@ const data_mod = @import("data.zig");
 const ckpt_mod = @import("checkpoint.zig");
 const live_mod = @import("live_config.zig");
 const tape = @import("model_tape.zig");
-const SD = @import("state_decoder.zig").StateDecoder;
+const dec_mod = @import("state_decoder.zig");
+const SD = dec_mod.StateDecoder;
 
 const CliArgs = struct {
-    preset: []const u8 = "190m",
+    preset: []const u8 = "70m",
     stage: cfg_mod.TrainStage = .jepa,
     branch_test: bool = false,
     train_bin: []const u8 = "fineweb_train.bin",
@@ -899,6 +900,8 @@ pub fn main() !void {
     const cli = try parseArgs(allocator);
     var cfg = if (std.mem.eql(u8, cli.preset, "small"))
         cfg_mod.ModelConfig.smallSmoke()
+    else if (std.mem.eql(u8, cli.preset, "70m"))
+        cfg_mod.ModelConfig.rtx3090Launch70M()
     else if (std.mem.eql(u8, cli.preset, "140m"))
         cfg_mod.ModelConfig.rtx3090Medium140M()
     else
@@ -956,10 +959,18 @@ pub fn main() !void {
     if (cli.branch_test) return branchTest(allocator, &model, cublas, compute_stream);
     defer model.deinit(allocator);
 
-    var sdec = try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream);
+    const dec_cfg = dec_mod.DecConfig{
+        .d_dec = cfg.dec_d_model,
+        .h_dec = cfg.dec_heads,
+        .h_kv_dec = cfg.dec_kv_heads,
+        .ff_dec = cfg.dec_ffn_hidden,
+        .n_chunk_layers = cfg.dec_chunk_layers,
+        .n_byte_layers = cfg.dec_byte_layers,
+    };
+    var sdec = try SD.init(allocator, R_dec, D, dec_cfg, cfg.use_bf16, compute_stream);
     defer sdec.deinit(allocator);
     // T3 reconstruction anchor: allocated lazily only when recon_weight > 0 (saves ~450 MB VRAM when off!).
-    var rdec: ?SD = if (cfg.recon_weight > 0.0) try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream) else null;
+    var rdec: ?SD = if (cfg.recon_weight > 0.0) try SD.init(allocator, R_dec, D, dec_cfg, cfg.use_bf16, compute_stream) else null;
     defer if (rdec) |*rd| rd.deinit(allocator);
     // Dense per-chunk LLM-JEPA anchor: allocated lazily only when lm_anchor_weight > 0.
     var lm_anchor: ?ChunkLmAnchor = if (cfg.lm_anchor_weight > 0.0) try ChunkLmAnchor.init(allocator, B * K_cap, D, cfg.use_bf16, compute_stream) else null;
@@ -1131,7 +1142,7 @@ pub fn main() !void {
     const d_trunc_acc = io_arena.alloc(i32, 2); // [online, target] truncation count accumulated async on GPU
     const d_sel_bpb = io_arena.alloc(f32, 2); // [nats, emitted_bytes] for P4 selective BPB on metric steps
 
-    const max_dim = @max(3 * D, @max(d_ff, ChunkLmAnchor.OUT_DIM));
+    const max_dim = @max(@max(3 * D, @max(d_ff, ChunkLmAnchor.OUT_DIM)), @max(sdec.d_dec, sdec.ff_dec));
     const muon_scratch_len = 6 * max_dim * max_dim + 1024;
     const d_scratch = io_arena.alloc(f32, muon_scratch_len);
 
@@ -1251,7 +1262,7 @@ pub fn main() !void {
         model.zeroGrads(compute_stream);
         sdec.zeroGrads(compute_stream);
         if (cfg.recon_weight > 0.0 and rdec == null) {
-            rdec = try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream);
+            rdec = try SD.init(allocator, R_dec, D, dec_cfg, cfg.use_bf16, compute_stream);
         }
         if (rdec) |*rd| rd.zeroGrads(compute_stream);
         if (cfg.lm_anchor_weight > 0.0 and lm_anchor == null) {
@@ -1985,7 +1996,7 @@ pub fn main() !void {
                 compute_stream, cli.enable_gdrive, preempted,
             );
             try ckpt_mod.saveAtomicAndBackup(
-                allocator, cli.ckpt_dir, DEC_CKPT, 4, dec_age + 1, SD.D_DEC, SD.N_CHUNK_LAYERS + SD.N_BYTE_LAYERS, last_val_bpb,
+                allocator, cli.ckpt_dir, DEC_CKPT, 4, dec_age + 1, sdec.d_dec, sdec.n_chunk_layers + sdec.n_byte_layers, last_val_bpb,
                 rng_s, dw_ptr, sdec.weightFloats(), do_ptr, sdec.optFloats(),
                 compute_stream, cli.enable_gdrive, false,
             );
