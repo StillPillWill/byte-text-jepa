@@ -12,8 +12,10 @@ How it works (zero SSH tunnels, zero secrets in GitHub):
      cleanly terminates the current job and switches to the new one.
 """
 import collections
+import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -147,6 +149,7 @@ def run_job(job: dict, commit: str):
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=True,
     )
 
     tail_lines: collections.deque[str] = collections.deque(maxlen=120)
@@ -202,8 +205,11 @@ def run_job(job: dict, commit: str):
                 r_act = str(remote.get("action", "idle"))
                 if r_act == "stop" or (r_id and r_id != job_id):
                     preempted["reason"] = f"preempted by remote action={r_act} job_id={r_id}"
-                    log(f"!!! {preempted['reason']} — terminating {job_id}")
-                    proc.terminate()
+                    log(f"!!! {preempted['reason']} — terminating process group {proc.pid}")
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception:
+                        proc.terminate()
                     break
 
     mon = threading.Thread(target=monitor_loop, daemon=True)
@@ -252,12 +258,18 @@ def run_job(job: dict, commit: str):
 
 def main():
     ensure_wandb()
+    self_path = Path(__file__).resolve()
+    self_hash = hashlib.sha256(self_path.read_bytes()).hexdigest()
     log(f"Perpetual Colab worker online | project={WANDB_PROJECT} | polling every {POLL_SEC}s")
     last_hb = 0.0
 
     while True:
         try:
             commit = git_sync()
+            new_hash = hashlib.sha256(self_path.read_bytes()).hexdigest()
+            if new_hash != self_hash:
+                log(f"colab_worker.py updated (commit {commit}) — hot-reloading worker process!")
+                os.execv(sys.executable, [sys.executable, "-u", str(self_path)])
             if JOB_JSON.is_file():
                 job = json.loads(JOB_JSON.read_text())
                 job_id = str(job.get("job_id", "")).strip()
