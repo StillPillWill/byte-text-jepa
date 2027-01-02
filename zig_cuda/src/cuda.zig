@@ -157,6 +157,18 @@ pub extern "c" fn jepa_qsa_gqa_bwd(
     dq: [*]f32, dk: [*]f32, dv: [*]f32, B: c_int, H_q: c_int, H_kv: c_int, L: c_int,
 ) void;
 
+pub extern "c" fn jepa_qsa_gqa_fwd_win(
+    stream: Stream, q: [*]const f32, k: [*]const f32, v: [*]const f32,
+    valid_mask: ?[*]const u8, out: [*]f32, lse: ?[*]f32,
+    B: c_int, H_q: c_int, H_kv: c_int, L: c_int, window: c_int,
+) void;
+
+pub extern "c" fn jepa_qsa_gqa_bwd_win(
+    stream: Stream, dout: [*]const f32, out: [*]const f32, lse: [*]const f32,
+    q: [*]const f32, k: [*]const f32, v: [*]const f32, valid_mask: ?[*]const u8,
+    dq: [*]f32, dk: [*]f32, dv: [*]f32, B: c_int, H_q: c_int, H_kv: c_int, L: c_int, window: c_int,
+) void;
+
 // =========================================================================
 // 4. H-Net Router, InfoNCE, VICReg, Grad Clip, Muon (FP32 & BF16), AdamW
 // =========================================================================

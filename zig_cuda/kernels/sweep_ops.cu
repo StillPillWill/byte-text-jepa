@@ -854,11 +854,11 @@ __global__ void k_pred_build(const float* x_enc, const uint8_t* src_valid, const
     } else if (rv && m >= 0 && m < T && pair_valid[r * T + m]) {
         const int p = r * T + m;
         const float nr = n[p];
-        const float* sk = x_enc + ((size_t)b * K + k) * D;
         const float* zt = (z_tau != nullptr) ? (z_tau + (size_t)p * D) : nullptr;
         const float tp = (tau != nullptr) ? tau[p] : 0.0f;
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float v = sk[d] + q_emb[d] + amp * horizon_feat(nr, d, D);
+            // Blank horizon query into 4L All-QSA predictor (no s_k identity-copy shortcut!).
+            float v = q_emb[d] + amp * horizon_feat(nr, d, D);
             if (zt != nullptr) v += zt[d] + amp * time_feat(tp, d, D);
             o[d] = v;
         }
@@ -897,13 +897,11 @@ __global__ void k_pred_build_bwd(const float* dout, const int32_t* ctx_row, cons
         float* dst = dx_enc + ((size_t)b * K + j) * D;
         for (int d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(dst + d, g[d]);
     } else if (j == k + 1) {
-        float* dst_sk = dx_enc + ((size_t)b * K + k) * D;
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
             float acc = 0.0f;
             for (int m = 0; m < T; ++m)
                 if (pair_valid[r * T + m]) acc += dout[((size_t)r * Lp + k + 1 + m) * D + d];
             atomicAdd(dq_emb + d, acc);
-            atomicAdd(dst_sk + d, acc);
         }
     }
 }

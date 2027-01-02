@@ -338,26 +338,23 @@ __global__ void k_qsa_gqa_bwd_dkv(
     }
 }
 
-void jepa_qsa_gqa_fwd(
+void jepa_qsa_gqa_fwd_win(
     jepa_stream_t stream,
     const float* q, const float* k, const float* v, const uint8_t* valid_mask,
-    float* out, float* lse, int B, int H_q, int H_kv, int L
+    float* out, float* lse, int B, int H_q, int H_kv, int L, int window
 ) {
-    // Auto 512-byte sliding window when L > 1024 (byte-level decoder QSA -> 4x faster!), full causal for chunk-level JEPA!
-    int window = (L > 1024) ? 512 : 0;
     dim3 grid(B * H_q, (L + BR - 1) / BR);
     k_qsa_gqa_fwd_flash<<<grid, BR * HD, 0, (cudaStream_t)stream>>>(
         q, k, v, valid_mask, out, lse, B, H_q, H_kv, L, window
     );
 }
 
-void jepa_qsa_gqa_bwd(
+void jepa_qsa_gqa_bwd_win(
     jepa_stream_t stream,
     const float* dout, const float* out, const float* lse,
     const float* q, const float* k, const float* v, const uint8_t* valid_mask,
-    float* dq, float* dk, float* dv, int B, int H_q, int H_kv, int L
+    float* dq, float* dk, float* dv, int B, int H_q, int H_kv, int L, int window
 ) {
-    int window = (L > 1024) ? 512 : 0;
     cudaStream_t s = (cudaStream_t)stream;
     dim3 grid_q(B * H_q, (L + BR - 1) / BR);
     k_qsa_gqa_bwd_dq<<<grid_q, BR * HD, 0, s>>>(
@@ -367,4 +364,23 @@ void jepa_qsa_gqa_bwd(
     k_qsa_gqa_bwd_dkv<<<grid_kv, BR * HD, 0, s>>>(
         dout, out, lse, q, k, v, valid_mask, dk, dv, B, H_q, H_kv, L, window
     );
+}
+
+void jepa_qsa_gqa_fwd(
+    jepa_stream_t stream,
+    const float* q, const float* k, const float* v, const uint8_t* valid_mask,
+    float* out, float* lse, int B, int H_q, int H_kv, int L
+) {
+    int window = (L > 1024) ? 512 : 0;
+    jepa_qsa_gqa_fwd_win(stream, q, k, v, valid_mask, out, lse, B, H_q, H_kv, L, window);
+}
+
+void jepa_qsa_gqa_bwd(
+    jepa_stream_t stream,
+    const float* dout, const float* out, const float* lse,
+    const float* q, const float* k, const float* v, const uint8_t* valid_mask,
+    float* dq, float* dk, float* dv, int B, int H_q, int H_kv, int L
+) {
+    int window = (L > 1024) ? 512 : 0;
+    jepa_qsa_gqa_bwd_win(stream, dout, out, lse, q, k, v, valid_mask, dq, dk, dv, B, H_q, H_kv, L, window);
 }

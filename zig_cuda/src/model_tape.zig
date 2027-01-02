@@ -392,6 +392,7 @@ fn useGemmAttn(sc: LayerScratch, B: usize, H: usize, L: usize) bool {
 
 pub const HybridLayer = struct {
     is_qsa: bool,
+    attn_window: c_int = 0, // >0: local sliding-window FlashAttention-2 (used for byte front-end so chunks stay local!)
     norm1: RmsNormParam,
     norm2: RmsNormParam,
     ffn: SwiGLUBlock,
@@ -549,7 +550,9 @@ pub const HybridLayer = struct {
             cuda.jepa_rope_fwd(s, c.q_norm, c.k_norm, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), 32, 10000.0);
 
             if (query_branch_active and !useGemmAttn(sc, B, H, L)) std.debug.panic("query-branch predictor needs the GEMM attention path (B={d} L={d})", .{ B, L });
-            if (useGemmAttn(sc, B, H, L)) {
+            if (self.attn_window > 0) {
+                cuda.jepa_qsa_gqa_fwd_win(s, c.q_norm, c.k_norm, c.v_bhl, valid_mask, c.o_bhl, c.lse, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), self.attn_window);
+            } else if (useGemmAttn(sc, B, H, L)) {
                 const rc = cuda.jepa_attn_gemm_fwd(cublas, s, c.q_norm, c.k_norm, c.v_bhl, valid_mask, c.o_bhl, c.lse, sc.attn_s.?, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L));
                 if (rc != 0) std.debug.panic("jepa_attn_gemm_fwd failed: {d}", .{rc});
             } else {
@@ -689,7 +692,12 @@ pub const HybridLayer = struct {
         } else {
             cuda.jepa_transpose_blhd_to_bhld(s, sc.d_o_gated, sc.d_o_bhl, @intCast(B), @intCast(L), @intCast(H));
             if (query_branch_active and !useGemmAttn(sc, B, H, L)) std.debug.panic("query-branch predictor needs the GEMM attention path (B={d} L={d})", .{ B, L });
-            if (useGemmAttn(sc, B, H, L)) {
+            if (self.attn_window > 0) {
+                cuda.jepa_qsa_gqa_bwd_win(
+                    s, sc.d_o_bhl, c.o_bhl, c.lse, c.q_norm, c.k_norm, c.v_bhl, valid_mask,
+                    sc.d_q_norm, sc.d_k_norm, sc.d_v_bhl, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), self.attn_window,
+                );
+            } else if (useGemmAttn(sc, B, H, L)) {
                 const rc = cuda.jepa_attn_gemm_bwd(
                     cublas, s, sc.d_o_bhl, c.o_bhl, c.lse, c.q_norm, c.k_norm, c.v_bhl, valid_mask,
                     sc.d_q_norm, sc.d_k_norm, sc.d_v_bhl, sc.attn_s.?, sc.attn_ds.?, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L),
@@ -844,8 +852,10 @@ pub const JepaFullModel = struct {
         const byte_layers = try allocator.alloc(HybridLayer, cfg.byte_layers);
         const byte_caches = try allocator.alloc(LayerFwdCache, cfg.byte_layers);
         for (0..cfg.byte_layers) |bl| {
-            // All-QSA byte front-end (uses O(1)-VRAM FlashAttention-2 jepa_qsa_gqa_fwd/bwd; zero DeltaNet!).
+            // Local sliding-window (16B) FlashAttention-2 QSA byte front-end: sharp word boundaries from step 1
+            // (fixes comp=256B/c global prefix averaging!), 16x faster, zero DeltaNet!
             byte_layers[bl] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, true);
+            byte_layers[bl].attn_window = 16;
             byte_caches[bl] = if (cfg.use_bf16)
                 LayerFwdCache.initBf16Ffn(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, true, true)
             else

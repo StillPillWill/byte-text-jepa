@@ -201,6 +201,19 @@ JEPA_API void jepa_qsa_gqa_bwd(
     float* dq, float* dk, float* dv, int B, int H_q, int H_kv, int L
 );
 
+JEPA_API void jepa_qsa_gqa_fwd_win(
+    jepa_stream_t stream,
+    const float* q, const float* k, const float* v, const uint8_t* valid_mask,
+    float* out, float* lse, int B, int H_q, int H_kv, int L, int window
+);
+
+JEPA_API void jepa_qsa_gqa_bwd_win(
+    jepa_stream_t stream,
+    const float* dout, const float* out, const float* lse,
+    const float* q, const float* k, const float* v, const uint8_t* valid_mask,
+    float* dq, float* dk, float* dv, int B, int H_q, int H_kv, int L, int window
+);
+
 /* =========================================================================
  * 4. H-Net Router, Multi-Block Pooling, InfoNCE, VICReg, Grad Clip, Optimizers
  * ========================================================================= */
