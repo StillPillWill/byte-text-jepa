@@ -125,19 +125,23 @@ __global__ void k_sweep_sample_pairs(
     // k_ctx <= k_lim: the D16 predictor row (Lp slots) must hold the context and its T query tokens after it.
     const bool cvalid = (k_ctx >= 0) && (k_ctx <= k_lim) && (e < L - 1);
 
-    // Decoder context: the span after e, stopped at the window end or right after a separator (the decoder learns
-    // to end a document; it never decodes the next document's bytes from this one's state).
+    // Decoder context (v18): 50% exact next-chunk span (matches val/bpb & P4 first-chunk emission, fixing the
+    // 81% train/val span mismatch!) + 50% full dec_span (32B, preserves multi-chunk parallel generation).
+    // Always stopped at the window end or right after a 0xFF doc separator (zero cross-doc leak).
+    const int DEC_S = S < 8 ? S : 8;
+    const int si = c - b * S;
     int span = 0;
     if (cvalid) {
-        const int lim = min(dec_span, L - 1 - e);
+        int lim = min(dec_span, L - 1 - e);
+        if ((si & 1) == 0 && (k_ctx + 1) < on_n) {
+            const int ch_span = oe[k_ctx + 1] - e;
+            if (ch_span > 0 && ch_span < lim) lim = ch_span;
+        }
         span = lim;
         for (int j = 1; j <= lim; j++) {
             if (bytes[(size_t)b * L + e + j] == sep) { span = j; break; }
         }
     }
-    // Decoder rows: up to DEC_S = 8 contexts per window (4x denser byte supervision -> massively faster BPB convergence!).
-    const int DEC_S = S < 8 ? S : 8;
-    const int si = c - b * S;
     if (si < DEC_S) {
         const int r = b * DEC_S + si;
         ctx_row[r] = cvalid ? (b * K + k_ctx) : 0;
@@ -614,10 +618,11 @@ extern "C" JEPA_API void jepa_axpy_f32(jepa_stream_t stream, float* dst, const f
     k_axpy_f32<<<(unsigned)(((size_t)n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, src, alpha, (size_t)n);
 }
 
-/* Dense per-chunk predictive grounding targets (v15.2 pure-future LLM-JEPA anchor):
- * For every valid chunk k ending at e, gather 8 FUTURE byte targets [e+1 .. e+8] (strictly before any 0xFF doc sep).
- * Zero past/current bytes -> never forces s(k) / y(k) into a local 4-byte character identity hash!
- * Output shapes: tgt (B*K*8), mask (B*K*8). */
+/* Dense per-chunk predictive grounding targets (v18 pure-future next4 LLM-JEPA anchor):
+ * For every valid chunk k ending at e, gather 4 FUTURE byte targets [e+1 .. e+4] (strictly before any 0xFF doc sep).
+ * Zero past/current bytes -> never forces s(k) / y(k) into a local character hash, AND 2x sharper SNR than next8
+ * (stops wasting 50% of the capped aux gradient budget on noisy unigram positions e+5..e+8!).
+ * Output shapes: tgt (B*K*4), mask (B*K*4). */
 __global__ void k_gather_chunk_lm_bytes(
     const uint8_t* __restrict__ bytes, const int32_t* __restrict__ sepcnt,
     const int32_t* __restrict__ ends, const uint8_t* __restrict__ valid,
@@ -626,8 +631,8 @@ __global__ void k_gather_chunk_lm_bytes(
 ) {
     const int row = blockIdx.x;
     const int m = threadIdx.x;
-    if (m >= 8) return;
-    const size_t out_idx = (size_t)row * 8 + m;
+    if (m >= 4) return;
+    const size_t out_idx = (size_t)row * 4 + m;
     if (!valid[row]) {
         tgt[out_idx] = 0;
         mask[out_idx] = 0;

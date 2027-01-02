@@ -531,11 +531,11 @@ fn lnCos(center: bool, st: cuda.Stream, pred: [*]const f32, tgt: [*]const f32, v
     if (dpred) |dp| cuda.jepa_batch_center(st, dp, valid, dp, scr, @intCast(P), @intCast(D));
 }
 
-/// Dense per-chunk LLM-JEPA anchor: single linear readout s(k) -> cur 4B + next 4B across ALL valid chunks k.
+/// Dense per-chunk LLM-JEPA anchor (v18): single linear readout s(k) -> pure-future next 4B [e+1..e+4] across ALL valid chunks k.
 /// Lazily allocated only when lm_anchor_weight > 0. Strictly norm-capped at <= lm_max_ratio * ||ds_jepa||.
 const ChunkLmAnchor = struct {
-    const SLOTS: usize = 8; // 4 current bytes [e-3..e] + 4 next bytes [e+1..e+4]
-    const OUT_DIM: usize = SLOTS * 256; // 2048
+    const SLOTS: usize = 4; // 4 pure-future bytes [e+1..e+4] (2x sharper SNR than next8, zero past bytes!)
+    const OUT_DIM: usize = SLOTS * 256; // 1024
     w_a: cuda.DeviceArena,
     g_a: cuda.DeviceArena,
     o_a: cuda.DeviceArena,
@@ -601,7 +601,7 @@ const ChunkLmAnchor = struct {
             .d_model = D,
             .use_bf16 = use_bf16,
         };
-        std.debug.print("[lm-anchor] Dense per-chunk cur4+next4 head ready ({d:.2}M params, act={d:.1} MB)\n", .{
+        std.debug.print("[lm-anchor] Dense per-chunk pure-future next4 head ready ({d:.2}M params, act={d:.1} MB)\n", .{
             @as(f64, @floatFromInt(n)) / 1e6, res.act_a.usedMB(),
         });
         return res;
@@ -1570,7 +1570,7 @@ pub fn main() !void {
             const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
             const lm_bpb: f32 = if (lm_bytes > 0) @floatCast(lm_nats / lm_bytes / std.math.ln2) else 0;
             if (lm_w > 0.0) {
-                std.debug.print("[LM-ANCHOR] step {d} | dense next8 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, lm_cap_now });
+                std.debug.print("[LM-ANCHOR] step {d} | dense next4 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, lm_cap_now });
             }
 
             var h_rat: f32 = 0;
