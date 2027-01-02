@@ -66,12 +66,12 @@ def main() -> None:
     wandb.define_metric("global_step")
     wandb.define_metric("*", step_metric="global_step")
     for k in (
-        "0_key/val_bpb", "0_key/val_span_bpb", "0_key/val_jepa_loss",
+        "0_key/dec_bpb", "0_key/jepa_loss", "0_key/val_jepa_loss",
         "val/bpb", "val/span_bpb", "dec/bpb_train", "loss/jepa", "val/jepa_loss",
     ):
         wandb.define_metric(k, summary="min")
     for k in (
-        "0_key/val_forecast_gain", "0_key/val_jepa_vs_copy", "0_key/gen_avg_emit",
+        "0_key/jepa_gap_n128", "0_key/jepa_gap_n512", "0_key/val_forecast_gain",
         "val/forecast_gain", "collapse/eff_rank", "sens/ratio",
     ):
         wandb.define_metric(k, summary="max")
@@ -105,19 +105,19 @@ def main() -> None:
                             continue
                         rec.pop("stage", None)
                         rec.pop("ncm/pred_bpb", None)
-                        # Strictly 6 core decision metrics in top-level `0_key/` tab
-                        if "val/bpb" in rec:
-                            rec["0_key/val_bpb"] = rec["val/bpb"]
-                        if "val/span_bpb" in rec:
-                            rec["0_key/val_span_bpb"] = rec["val/span_bpb"]
+                        # Strictly 6 core metrics in top-level `0_key/` tab (train stats every 10 steps + blind forecast)
+                        if "dec/bpb_train" in rec:
+                            rec["0_key/dec_bpb"] = rec["dec/bpb_train"]
+                        if "loss/jepa" in rec:
+                            rec["0_key/jepa_loss"] = rec["loss/jepa"]
+                        if "diag/gap_n128" in rec:
+                            rec["0_key/jepa_gap_n128"] = rec["diag/gap_n128"]
+                        if "diag/gap_n512" in rec:
+                            rec["0_key/jepa_gap_n512"] = rec["diag/gap_n512"]
                         if "val/forecast_gain" in rec:
                             rec["0_key/val_forecast_gain"] = rec["val/forecast_gain"]
                         if "val/jepa_loss" in rec:
                             rec["0_key/val_jepa_loss"] = rec["val/jepa_loss"]
-                            if "val/copy_loss" in rec:
-                                rec["0_key/val_jepa_vs_copy"] = rec["val/copy_loss"] - rec["val/jepa_loss"]
-                        if "gen/avg_emit" in rec:
-                            rec["0_key/gen_avg_emit"] = rec["gen/avg_emit"]
 
                         rec["global_step"] = step
                         last_step = max(last_step, step)
