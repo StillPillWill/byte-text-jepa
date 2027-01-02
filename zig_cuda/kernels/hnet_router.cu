@@ -149,7 +149,8 @@ __global__ void k_pack_chunk_ending_ballot(
         }
     }
 
-    // Vectorized float4 parallel gather of h_byte[t_k] -> packed_h[k]
+    // Causal Intra-Chunk Mean+End Pooling (v17.1): 0.5 * h_byte[t_k] + 0.5 * mean(h_byte[start_t..t_k]).
+    // 100% strictly causal (only bytes <= t_k) and preserves ALL ~6 bytes per chunk instead of throwing away 5/6!
     int D4 = D >> 2;
     const float4* hb4 = reinterpret_cast<const float4*>(h_byte + (size_t)b * L * D);
     float4* dst_h4 = reinterpret_cast<float4*>(packed_h + (size_t)b * K_cap * D);
@@ -158,8 +159,23 @@ __global__ void k_pack_chunk_ending_ballot(
         int k = idx / D4;
         int d4 = idx % D4;
         if (k < K_b) {
-            int t_k = s_ends[k];
-            dst_h4[idx] = hb4[(size_t)t_k * D4 + d4];
+            int end_t = s_ends[k];
+            int start_t = (k == 0) ? 0 : (s_ends[k - 1] + 1);
+            int len = end_t - start_t + 1;
+            if (len < 1) { start_t = end_t; len = 1; }
+            float w_mean = 0.5f / (float)len;
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int t = start_t; t <= end_t; ++t) {
+                float4 v = hb4[(size_t)t * D4 + d4];
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            float4 ve = hb4[(size_t)end_t * D4 + d4];
+            dst_h4[idx] = make_float4(
+                acc.x * w_mean + 0.5f * ve.x,
+                acc.y * w_mean + 0.5f * ve.y,
+                acc.z * w_mean + 0.5f * ve.z,
+                acc.w * w_mean + 0.5f * ve.w
+            );
         } else {
             dst_h4[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -313,8 +329,23 @@ __global__ void k_pack_from_ends_f4(
         const int k = idx / D4;
         const int d4 = idx % D4;
         if (valid[k]) {
-            const int t_k = ends[k];
-            dst4[idx] = hb4[(size_t)t_k * D4 + d4];
+            const int end_t = ends[k];
+            int start_t = (k == 0) ? 0 : (ends[k - 1] + 1);
+            int len = end_t - start_t + 1;
+            if (len < 1) { start_t = end_t; len = 1; }
+            const float w_mean = 0.5f / (float)len;
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int t = start_t; t <= end_t; ++t) {
+                float4 v = hb4[(size_t)t * D4 + d4];
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            float4 ve = hb4[(size_t)end_t * D4 + d4];
+            dst4[idx] = make_float4(
+                acc.x * w_mean + 0.5f * ve.x,
+                acc.y * w_mean + 0.5f * ve.y,
+                acc.z * w_mean + 0.5f * ve.z,
+                acc.w * w_mean + 0.5f * ve.w
+            );
         } else {
             dst4[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -393,7 +424,9 @@ void jepa_router_ratio_loss_bwd(
     );
 }
 
-/* Exact backward of chunk-ending packer: scatters dpacked_h (B, K_cap, D) -> dh_byte (B, L, D) */
+/* Exact backward of Causal Intra-Chunk Mean+End Pooling (v17.1):
+ *   Chunks [start_t .. end_t] partition [0 .. ends[K_b-1]] disjointly -> zero race conditions, zero atomics!
+ *   Gives 100% of bytes in every word/chunk direct residual gradient instead of only 1/6! */
 __global__ void k_hnet_pack_bwd(
     const float* __restrict__ dpacked_h,
     const int32_t* __restrict__ chunk_ends,
@@ -406,11 +439,21 @@ __global__ void k_hnet_pack_bwd(
     int b = bk / K_cap;
     int k = bk % K_cap;
     if (!valid_mask[(size_t)b * K_cap + k]) return;
-    int t_k = chunk_ends[(size_t)b * K_cap + k];
+    int end_t = chunk_ends[(size_t)b * K_cap + k];
+    int start_t = (k == 0) ? 0 : (chunk_ends[(size_t)b * K_cap + k - 1] + 1);
+    int len = end_t - start_t + 1;
+    if (len < 1) { start_t = end_t; len = 1; }
+    float w_mean = 0.5f / (float)len;
+    float w_end = 0.5f + w_mean;
     const float* src = dpacked_h + (size_t)bk * D;
-    float* dst = dh_byte + ((size_t)b * L + t_k) * D;
+    float* hb_base = dh_byte + (size_t)b * L * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        dst[d] = src[d];
+        float g = src[d];
+        float gm = g * w_mean;
+        for (int t = start_t; t < end_t; ++t) {
+            hb_base[(size_t)t * D + d] = gm;
+        }
+        hb_base[(size_t)end_t * D + d] = g * w_end;
     }
 }
 

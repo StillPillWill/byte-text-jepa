@@ -616,6 +616,41 @@ int main() {
         cudaFree(ddp); cudaFree(dhb); cudaFree(ddprobs); cudaFree(dends); cudaFree(dval);
     }
 
+    // 14. Test v17.1 Causal Intra-Chunk Mean+End Pooling fwd/bwd exact FD check
+    {
+        const int B = 1, L = 10, D = 8, K = 4;
+        std::vector<float> hhb(B * L * D), hdp(B * K * D);
+        for (int i = 0; i < B * L * D; ++i) hhb[i] = sinf(0.19f * (float)i + 0.2f);
+        for (int i = 0; i < B * K * D; ++i) hdp[i] = cosf(0.31f * (float)i - 0.5f);
+        std::vector<int32_t> hends = { 2, 6, 9, 0 }; // chunks [0..2] len 3, [3..6] len 4, [7..9] len 3
+        std::vector<uint8_t> hval = { 1, 1, 1, 0 };
+        float *dhb = up(hhb), *ddp = up(hdp), *dpacked, *ddhb;
+        int32_t *dends = up(hends); uint8_t *dval = up(hval);
+        cudaMalloc(&dpacked, B * K * D * 4); cudaMalloc(&ddhb, B * L * D * 4);
+        jepa_hnet_pack_from_ends(0, dhb, dends, dval, dpacked, B, L, D, K);
+        jepa_hnet_pack_bwd(0, ddp, dends, dval, ddhb, B, L, D, K);
+        auto hdhb = down(ddhb, B * L * D);
+        auto eval_p = [&](const std::vector<float>& hb) {
+            cudaMemcpy(dhb, hb.data(), B * L * D * 4, cudaMemcpyHostToDevice);
+            jepa_hnet_pack_from_ends(0, dhb, dends, dval, dpacked, B, L, D, K);
+            auto hp = down(dpacked, B * K * D);
+            double acc = 0.0;
+            for (int i = 0; i < B * K * D; ++i) acc += (double)hp[i] * (double)hdp[i];
+            return acc;
+        };
+        const float eps = 1e-3f;
+        float max_err = 0.0f;
+        for (int idx : { 0, 5, 16, 25, 48, 72 }) {
+            auto hp = hhb, hm = hhb; hp[idx] += eps; hm[idx] -= eps;
+            float fd = (float)((eval_p(hp) - eval_p(hm)) / (2.0 * eps));
+            max_err = fmaxf(max_err, fabsf(hdhb[idx] - fd));
+        }
+        bool ok = (max_err < 1e-4f);
+        printf("  v17.1 hnet chunk mean+end pool FD check: max_err=%.2e %s\n", max_err, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(dhb); cudaFree(ddp); cudaFree(dpacked); cudaFree(ddhb); cudaFree(dends); cudaFree(dval);
+    }
+
     cudaError_t e = cudaDeviceSynchronize();
     printf("[test_flow] %s\n", (fails || e) ? "FAILED" : "ALL PASSED");
     return (fails || e) ? 1 : 0;

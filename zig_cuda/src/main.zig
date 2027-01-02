@@ -1119,7 +1119,7 @@ pub fn main() !void {
     const d_dec_mask = io_arena.alloc(u8, R_dec * SD.SPAN);
     const d_dsctx = io_arena.alloc(f32, R_dec * D); // decoder grad wrt s(t), used only when dec_grad_weight > 0
     const d_ds_enc = io_arena.alloc(f32, B * K_cap * D); // that gradient scattered onto the world-state rows (D16 tap)
-    const d_gen_bytes = io_arena.alloc(u8, L);
+    const d_gen_bytes = io_arena.alloc(u8, @max(L, 512 + 256));
     var cur_dec_horizon: usize = cfg.dec_horizon;
     cuda.jepa_fill_f32(compute_stream, d_n_dec, @floatFromInt(cur_dec_horizon), @intCast(R_dec));
     cuda.sync(compute_stream);
@@ -1858,7 +1858,11 @@ pub fn main() !void {
                 var kx: usize = nc - 1;
                 if (nc >= 2 and h_on_ends[nc - 2] < @as(i32, @intCast(Lc - 1)) and (Lc - 1) - @as(usize, @intCast(h_on_ends[nc - 2])) < SD.SPAN) kx = nc - 2;
                 const e: usize = @intCast(h_on_ends[kx]);
+                if (e >= Lc) break :gen;
                 const skip = (Lc - 1) - e;
+                // Guard against chunk truncation (raw_counts > K_cap) leaving skip >= SD.SPAN:
+                // otherwise h_noisy[0..skip] would overflow and rem_total = SD.SPAN - skip would wrap & loop forever!
+                if (skip >= SD.SPAN) break :gen;
                 const one_row: i32 = @intCast(kx);
                 const one_valid: u8 = 1;
                 cuda.memcpyH2D(pr.c_row, &one_row, @sizeOf(i32), compute_stream);
@@ -1938,6 +1942,7 @@ pub fn main() !void {
                     emitted += 1;
                     if (pick == DOC_SEP) break :gen;
                 }
+                if (emitted == 0 or gen_steps >= GEN_MAX) break :gen;
             }
             const gen_bytes = pos - PROMPT;
             const avg_emit = @as(f32, @floatFromInt(gen_bytes)) / @as(f32, @floatFromInt(@max(1, gen_steps)));

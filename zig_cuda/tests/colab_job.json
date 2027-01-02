@@ -1,20 +1,20 @@
 {
-  "job_id": "job_010_v17_qscale_ste_bias_fw2500",
+  "job_id": "job_011_v171_chunkpool_genfix_lr7e4_fw2500",
   "action": "run",
   "script": "zig_cuda/tests/colab_job.py",
   "metrics_path": "/content/t4_run/metrics.jsonl",
-  "description": "v17 Attention & Router Uncapping: per-head learnable q_scale (removes 5.66 logit cap -> up to ~31!) + zero-mean H-Net router STE + StateDecoder byte_bias[256] + fast 2x16 + dec_lr=2.5e-3 + next8 cap 0.45->0.20 + tgt_pool=4 + dec_h=8, 2500 steps FineWeb-Edu",
+  "description": "v17.1: Fix [GEN] skip>=SPAN infinite-loop hang + Causal Intra-Chunk Mean+End Pooling (preserves 100% of chunk bytes!) + 5x emb_table LR + encoder lr=7e-4 with balanced pred_lr_mult=2.5 (pred=1.75e-3) + next8 cap 0.45->0.12 (sweet spot for vc_jepa<0.55 AND val/bpb<3.4!), 2500 steps FineWeb-Edu",
   "env": {
     "JEPA_MODE": "fineweb",
     "JEPA_TEST_STEPS": "2500",
     "JEPA_ENC_QSA": "1",
     "JEPA_LM_W": "1.0",
     "JEPA_LM_CAP": "0.45",
-    "JEPA_LM_MIN_CAP": "0.20",
-    "JEPA_PRED_LR_MULT": "4.0",
+    "JEPA_LM_MIN_CAP": "0.12",
+    "JEPA_PRED_LR_MULT": "2.5",
     "JEPA_TGT_POOL": "4",
     "JEPA_DEC_H": "8",
-    "JEPA_LR": "0.0004",
+    "JEPA_LR": "0.0007",
     "JEPA_N_MIN": "6",
     "JEPA_N_MAX": "32"
   }
