@@ -424,6 +424,107 @@ int main() {
         cudaFree(dlg); cudaFree(dtgt); cudaFree(dlm); cudaFree(dout);
     }
 
+    // 9. Test Cautious NorMuon (RMS-matched scaling, column v_out, cautious mask, quadratic convergence, zero NaN)
+    {
+        jepa_cublas_t cublas = jepa_cublas_create();
+        const int R = 64, C = 128, N = R * C;
+        std::vector<float> hw(N), htgt(N), hg(N, 0.0f);
+        for (int i = 0; i < N; ++i) {
+            hw[i] = ((float)rand() / RAND_MAX - 0.5f) * 0.5f;
+            htgt[i] = ((float)rand() / RAND_MAX - 0.5f) * 0.5f;
+        }
+        float *dw = up(hw), *dg = up(hg), *dmom, *dvout, *dscr;
+        cudaMalloc(&dmom, N * 4); cudaMemset(dmom, 0, N * 4);
+        cudaMalloc(&dvout, C * 4); cudaMemset(dvout, 0, C * 4);
+        cudaMalloc(&dscr, (size_t)(6 * C * C + 1024) * 4);
+        auto mse_of = [&](const std::vector<float>& w) {
+            double s = 0.0;
+            for (int i = 0; i < N; ++i) { double d = w[i] - htgt[i]; s += d * d; }
+            return s / N;
+        };
+        double loss0 = mse_of(hw);
+        for (int step = 1; step <= 25; ++step) {
+            auto cur = down(dw, N);
+            for (int i = 0; i < N; ++i) hg[i] = 2.0f * (cur[i] - htgt[i]) / (float)N;
+            cudaMemcpy(dg, hg.data(), N * 4, cudaMemcpyHostToDevice);
+            jepa_muon_step(cublas, 0, dw, dg, dmom, dvout, dscr, R, C, 3e-2f, 0.9f, 0.0f, step);
+        }
+        auto w_end = down(dw, N);
+        auto v_end = down(dvout, C);
+        double loss1 = mse_of(w_end);
+        bool fin = true;
+        for (float x : w_end) if (!std::isfinite(x)) fin = false;
+        for (float x : v_end) if (!std::isfinite(x) || x <= 0.0f) fin = false;
+        bool ok = (fin && loss1 < loss0 * 0.25);
+        printf("  cautious_normuon (64x128): loss %.4f -> %.4f finite=%d %s\n", loss0, loss1, (int)fin, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(dw); cudaFree(dg); cudaFree(dmom); cudaFree(dvout); cudaFree(dscr);
+        jepa_cublas_destroy(cublas);
+    }
+
+    // 10. Test Document-Queue VICReg (VR_STD_FLOOR=1.0, live + frozen queue FD gradient check) & jepa_sample_doc_rows
+    {
+        jepa_cublas_t cublas = jepa_cublas_create();
+        const int B_live = 4, Q_hist = 28, N = B_live + Q_hist, D = 16;
+        std::vector<float> hh(N * D);
+        std::vector<uint8_t> hmask(N, 1);
+        for (int i = 0; i < N * D; ++i) hh[i] = ((float)rand() / RAND_MAX - 0.5f) * 1.2f; // std ~0.35 < 1.0 -> var hinge active!
+        float *dh = up(hh), *ddh, *dacc, *dscr;
+        uint8_t* dm = up(hmask);
+        cudaMalloc(&ddh, N * D * 4); cudaMalloc(&dacc, 16); cudaMalloc(&dscr, (N * D + D * D + D) * 4);
+        cudaMemset(ddh, 0, N * D * 4); cudaMemset(dacc, 0, 16);
+        const float vw = 0.5f, cw = 0.02f;
+        jepa_vicreg_masked(cublas, 0, dh, dm, ddh, dacc, dscr, N, D, vw, cw);
+        auto hddh = down(ddh, N * D);
+        auto hacc = down(dacc, 4);
+        float max_fd_err = 0.0f;
+        const float eps = 1e-3f;
+        for (int t = 0; t < 8; ++t) {
+            int idx = (t % B_live) * D + ((t * 5) % D);
+            std::vector<float> hp = hh, hm = hh;
+            hp[idx] += eps; hm[idx] -= eps;
+            cudaMemcpy(dh, hp.data(), N * D * 4, cudaMemcpyHostToDevice);
+            cudaMemset(dacc, 0, 16);
+            jepa_vicreg_masked(cublas, 0, dh, dm, nullptr, dacc, dscr, N, D, vw, cw);
+            auto ap = down(dacc, 4);
+            float lp = vw * ap[0] + cw * ap[1];
+            cudaMemcpy(dh, hm.data(), N * D * 4, cudaMemcpyHostToDevice);
+            cudaMemset(dacc, 0, 16);
+            jepa_vicreg_masked(cublas, 0, dh, dm, nullptr, dacc, dscr, N, D, vw, cw);
+            auto am = down(dacc, 4);
+            float lm = vw * am[0] + cw * am[1];
+            float fd = (lp - lm) / (2.0f * eps);
+            max_fd_err = fmaxf(max_fd_err, fabsf(hddh[idx] - fd));
+        }
+        bool ok = (hacc[0] > 0.3f && max_fd_err < 2e-3f);
+        printf("  doc_queue vicreg FD check: var=%.3f cov=%.3f max|g-fd|=%.2e %s\n", hacc[0], hacc[1], max_fd_err, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(dh); cudaFree(ddh); cudaFree(dacc); cudaFree(dscr); cudaFree(dm);
+        jepa_cublas_destroy(cublas);
+    }
+
+    // 11. Test jepa_axpy_f32 (Top-K EMA accumulation) & jepa_sample_doc_rows
+    {
+        std::vector<float> ha = { 1.0f, 2.0f, 3.0f, 4.0f }, hb = { 10.0f, 20.0f, 30.0f, 40.0f };
+        float *da = up(ha), *db = up(hb);
+        jepa_axpy_f32(0, da, db, 0.25f, 4);
+        auto ho = down(da, 4);
+        float err = 0.0f;
+        for (int i = 0; i < 4; ++i) err = fmaxf(err, fabsf(ho[i] - (ha[i] + 0.25f * hb[i])));
+        std::vector<int32_t> hends = { 5, 12, 20, 35,  3, 8, 15, 0 };
+        std::vector<int32_t> hcnts = { 4, 3 };
+        int32_t *dends = up(hends), *dcnts = up(hcnts), *drows;
+        uint8_t *dval;
+        cudaMalloc(&drows, 8); cudaMalloc(&dval, 2);
+        jepa_sample_doc_rows(0, dends, dcnts, 2, 4, 15, 123u, drows, dval);
+        auto hr = down(drows, 2); auto hv = down(dval, 2);
+        // doc 0: ends >= 15 are k=2 (20) or k=3 (35) -> row in {2,3}; doc 1: end >= 15 is k=2 (15) -> row = 4+2=6
+        bool ok = (err < 1e-6f && hv[0] == 1 && hv[1] == 1 && (hr[0] == 2 || hr[0] == 3) && hr[1] == 6);
+        printf("  axpy_f32 & sample_doc_rows check: err=%.2e rows=(%d,%d) %s\n", err, hr[0], hr[1], ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(da); cudaFree(db); cudaFree(dends); cudaFree(dcnts); cudaFree(drows); cudaFree(dval);
+    }
+
     cudaError_t e = cudaDeviceSynchronize();
     printf("[test_flow] %s\n", (fails || e) ? "FAILED" : "ALL PASSED");
     return (fails || e) ? 1 : 0;

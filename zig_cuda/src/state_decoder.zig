@@ -337,6 +337,16 @@ pub const StateDecoder = struct {
         return .{ .nats = @floatCast(avg_nats_per_byte * eff_bytes), .count = @floatCast(eff_bytes) };
     }
 
+    /// Score at one fixed tau, the fraction of span bytes left visible. At tau = 0.02 almost nothing is visible, so
+    /// the score can only come from the inputs (y_hat, s_ctx). Same seed -> same masks, so calls can be compared pairwise.
+    pub fn evalAtTau(self: StateDecoder, cublas: cuda.CublasHandle, s: cuda.Stream, y_hat: [*]const f32, s_ctx: [*]const f32, tgt: [*]const u8, mask: [*]const u8, R: usize, seed: u32, tau: f32) CeResult {
+        cuda.memsetZero(self.d_stats, 2 * @sizeOf(f32), s);
+        cuda.jepa_dfm_mask_span(s, tgt, mask, seed, tau, self.d_noisy_bytes, self.d_loss_mask, self.d_tau, @intCast(R), SPAN);
+        self.forward(cublas, s, y_hat, s_ctx, self.d_noisy_bytes, self.d_tau, R, false);
+        cuda.jepa_masked_byte_ce(s, self.d_logits, tgt, self.d_loss_mask, null, self.d_stats, self.d_nmask, 0.0, @intCast(R * SPAN));
+        return self.readStats(s);
+    }
+
     fn readStats(self: StateDecoder, s: cuda.Stream) CeResult {
         var st: [2]f32 = .{ 0, 0 };
         cuda.memcpyD2H(&st, self.d_stats, 2 * @sizeOf(f32), s);
@@ -363,15 +373,15 @@ pub const StateDecoder = struct {
             return false;
         }
         cuda.jepa_grad_clip_scale(s, g_ptr, self.d_norm_sq, gf, max_norm);
-        self.in_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, self.use_bf16);
-        self.s_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, self.use_bf16);
+        self.in_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, step1, self.use_bf16);
+        self.s_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, step1, self.use_bf16);
         self.slot_emb.stepAdamW(s, lr_adamw, step1);
         self.byte_pos.stepAdamW(s, lr_adamw, step1);
         self.byte_emb.stepAdamW(s, lr_adamw, step1);
         for (self.chunk_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, H_DEC, D_DEC);
         for (self.byte_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, H_DEC, D_DEC);
         self.final_norm.stepAdamW(s, lr_adamw, step1);
-        self.byte_head.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, self.use_bf16);
+        self.byte_head.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, step1, self.use_bf16);
         if (self.use_bf16) self.syncAllBf16(s);
         return true;
     }

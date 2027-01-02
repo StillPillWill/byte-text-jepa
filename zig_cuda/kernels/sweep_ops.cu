@@ -562,6 +562,182 @@ __global__ void k_vr_count(const uint8_t* __restrict__ mask, int N, float* __res
     }
 }
 
+// D13 variance floor on gain-free, unit-RMS document states x_hat. Now applied strictly across DIFFERENT documents
+// (1 sampled chunk per document + FIFO queue of Q >= 1024 past documents), NEVER across chunks of the same document:
+// within-document chunks stay 100% free to be correlated & predictable, while different documents stay full-rank isotropic!
+#define VR_STD_FLOOR 1.0f
+
+/* Sample 1 valid chunk row per document b (preferring chunks ending >= ctx_lo so the state carries document context). */
+__global__ void k_sample_doc_rows(
+    const int32_t* __restrict__ ends, const int32_t* __restrict__ counts,
+    int B, int K, int ctx_lo, uint32_t seed,
+    int32_t* __restrict__ doc_rows, uint8_t* __restrict__ doc_valid
+) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const int cnt = counts[b];
+    if (cnt <= 0) {
+        doc_rows[b] = 0;
+        doc_valid[b] = 0;
+        return;
+    }
+    const int32_t* eb = ends + (size_t)b * K;
+    const int i0 = sw_lower_bound(eb, cnt, ctx_lo);
+    int k;
+    if (i0 < cnt) {
+        k = i0 + (int)(sw_rand01(seed, (uint32_t)b, 0xD0Cu) * (float)(cnt - i0));
+        if (k >= cnt) k = cnt - 1;
+    } else {
+        k = cnt - 1;
+    }
+    doc_rows[b] = b * K + k;
+    doc_valid[b] = 1;
+}
+
+extern "C" JEPA_API void jepa_sample_doc_rows(
+    jepa_stream_t stream, const int32_t* ends, const int32_t* counts,
+    int B, int K, int ctx_lo, uint32_t seed, int32_t* doc_rows, uint8_t* doc_valid
+) {
+    if (B <= 0) return;
+    k_sample_doc_rows<<<(B + 63) / 64, 64, 0, (cudaStream_t)stream>>>(ends, counts, B, K, ctx_lo, seed, doc_rows, doc_valid);
+}
+
+/* dst[i] += alpha * src[i] (used for data2vec-style top-K LayerNormed EMA target accumulation). */
+__global__ void k_axpy_f32(float* __restrict__ dst, const float* __restrict__ src, float alpha, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += alpha * src[i];
+}
+
+extern "C" JEPA_API void jepa_axpy_f32(jepa_stream_t stream, float* dst, const float* src, float alpha, int n) {
+    if (n <= 0) return;
+    k_axpy_f32<<<(unsigned)(((size_t)n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, src, alpha, (size_t)n);
+}
+
+/* Span-pooled targets. Measured on v11 EMA states: a single chunk's state is ~99% that chunk's local content
+ * (centred same-document cosine 0.008 at 192 B), so a one-chunk target is mostly unpredictable detail. Averaging the
+ * states of W consecutive chunks of the same document shrinks the local part ~W-fold and keeps what persists.
+ * dir = +1: chunks k .. k+W-1 (targets, from the first chunk at/after t+n); dir = -1: chunks k-W+1 .. k (copy
+ * baseline, the past only). Chunks that are invalid or in another document (separator count differs) are skipped.
+ * Rows with valid[p] == 0 are zeroed. */
+__global__ void k_pool_gather(const float* __restrict__ src, const int32_t* __restrict__ row, const uint8_t* __restrict__ valid,
+                              const uint8_t* __restrict__ ch_valid, const int32_t* __restrict__ ends,
+                              const int32_t* __restrict__ sepcnt, float* __restrict__ dst, int K, int L, int D, int W, int dir) {
+    const int p = blockIdx.x;
+    float* o = dst + (size_t)p * D;
+    if (!valid[p]) { for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = 0.0f; return; }
+    const int r = row[p], b = r / K, k = r % K;
+    auto docof = [&](int rr) { int e = ends[rr]; e = e < 0 ? 0 : (e >= L ? L - 1 : e); return sepcnt[(size_t)b * L + e]; };
+    const int d0 = docof(r);
+    int cnt = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = 0.0f;
+    for (int j = 0; j < W; ++j) {
+        const int kk = k + dir * j;
+        if (kk < 0 || kk >= K) break;
+        const int rr = b * K + kk;
+        if (j > 0 && (!ch_valid[rr] || docof(rr) != d0)) break;
+        ++cnt;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] += src[(size_t)rr * D + d];
+    }
+    const float inv = 1.0f / (float)(cnt > 0 ? cnt : 1);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] *= inv;
+}
+
+extern "C" JEPA_API void jepa_pool_gather(jepa_stream_t stream, const float* src, const int32_t* row, const uint8_t* valid,
+                                          const uint8_t* ch_valid, const int32_t* ends, const int32_t* sepcnt, float* dst,
+                                          int P, int K, int L, int D, int W, int dir) {
+    if (P <= 0) return;
+    k_pool_gather<<<P, 256, 0, (cudaStream_t)stream>>>(src, row, valid, ch_valid, ends, sepcnt, dst, K, L, D, W < 1 ? 1 : W, dir);
+}
+
+/* Batch centring for the JEPA loss (BYOL/SimSiam-style batch statistics). out[p] = x[p] - mean over valid rows of x,
+ * for valid rows; invalid rows are copied. Applied to predictions and targets before 1 - cos(LN(.), LN(.)), a component
+ * every pair shares (one shared vector, the collapse seen at floor 0.2) scores nothing: only what differs between pairs
+ * can lower the loss. Backward is the same op on the gradient (d/dx of x - mean = I - 1/N over valid rows). In-place ok.
+ * scratch: D + 1 floats (column sums, valid count). */
+__global__ void k_bc_colsum(const float* __restrict__ x, const uint8_t* __restrict__ valid, float* __restrict__ sums,
+                            int P, int D) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    float acc = 0.0f, cnt = 0.0f;
+    for (int p = blockIdx.y; p < P; p += gridDim.y) {
+        if (!valid[p]) continue;
+        cnt += 1.0f;
+        if (d < D) acc += x[(size_t)p * D + d];
+    }
+    if (d < D) atomicAdd(&sums[d], acc);
+    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(&sums[D], cnt);
+}
+
+__global__ void k_bc_sub(const float* x, const uint8_t* __restrict__ valid, const float* __restrict__ sums, float* out,
+                         int P, int D) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)P * D) return;
+    const int p = (int)(i / D), d = (int)(i % D);
+    const float c = fmaxf(sums[D], 1.0f);
+    out[i] = valid[p] ? x[i] - sums[d] / c : x[i];
+}
+
+extern "C" JEPA_API void jepa_batch_center(jepa_stream_t stream, const float* x, const uint8_t* valid, float* out,
+                                           float* scratch, int P, int D) {
+    if (P <= 0) return;
+    cudaStream_t st = (cudaStream_t)stream;
+    cudaMemsetAsync(scratch, 0, (size_t)(D + 1) * sizeof(float), st);
+    dim3 g((D + 255) / 256, 64);
+    k_bc_colsum<<<g, 256, 0, st>>>(x, valid, scratch, P, D);
+    const size_t n = (size_t)P * D;
+    k_bc_sub<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, valid, scratch, out, P, D);
+}
+
+/* Shared-vector guard (replaces the isotropy demand of the 1.0 variance floor).
+ * For each chunk position k, m_k = mean over the valid documents b of x_hat[b, k, :]. A component every document shares
+ * at position k (one shared vector = the collapse seen at floor 0.2, or a position-only "clock") shows up in m_k;
+ * document-specific content averages out (random unit-RMS rows give |m_k|^2 / D ~ 1 / n_k ~ 0.03 for 32 documents).
+ *   penalty = (1 / K_active) * sum_k relu(|m_k|^2 / D - tau - 1 / n_k)   (1 / n_k = noise floor of the mean)
+ *   d penalty / d x[b,k,:] = (1 / K_active) * 2 m_k / (D n_k)   when the hinge is active
+ * acc (accumulated): [0] penalty sum, [1] sum of |m_k|^2 / D over active k, [2] active k count.
+ * Positions with fewer than 8 valid documents are skipped (m_k too noisy). K_active is estimated as K (the cap) so no
+ * host sync is needed; the penalty is then a slight underestimate when the last positions are empty. */
+__global__ void k_posmean_penalty(const float* __restrict__ x, const uint8_t* __restrict__ valid, float* __restrict__ dx,
+                                  float* __restrict__ acc, int B, int K, int D, float w, float tau) {
+    __shared__ float smem[32];
+    __shared__ float s_coef;
+    const int k = blockIdx.x;
+    int n = 0;
+    for (int b = 0; b < B; ++b) n += valid[(size_t)b * K + k] ? 1 : 0;
+    if (n < 8) return;  // whole block returns together
+    float sq = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float s = 0.0f;
+        for (int b = 0; b < B; ++b) if (valid[(size_t)b * K + k]) s += x[((size_t)b * K + k) * D + d];
+        const float m = s / (float)n;
+        sq += m * m;
+    }
+    const float msq = vr_block_sum(sq, smem) / (float)D;
+    if (threadIdx.x == 0) {
+        atomicAdd(&acc[1], msq);
+        atomicAdd(&acc[2], 1.0f);
+        // Threshold above the noise floor: n independent unit-RMS rows give E|m|^2/D = 1/n with no shared vector.
+        const float thr = tau + 1.0f / (float)n;
+        const bool on = msq > thr;
+        if (on) atomicAdd(&acc[0], (msq - thr) / (float)K);
+        s_coef = (on && dx != nullptr) ? w * 2.0f / ((float)K * (float)D * (float)n) : 0.0f;
+    }
+    __syncthreads();
+    const float coef = s_coef;
+    if (coef == 0.0f) return;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float s = 0.0f;
+        for (int b = 0; b < B; ++b) if (valid[(size_t)b * K + k]) s += x[((size_t)b * K + k) * D + d];
+        const float g = coef * (s / (float)n);
+        for (int b = 0; b < B; ++b) if (valid[(size_t)b * K + k]) dx[((size_t)b * K + k) * D + d] += g;
+    }
+}
+
+extern "C" JEPA_API void jepa_posmean_penalty(jepa_stream_t stream, const float* x, const uint8_t* valid, float* dx,
+                                              float* acc, int B, int K, int D, float w, float tau) {
+    if (B <= 0 || K <= 0) return;
+    k_posmean_penalty<<<K, 256, 0, (cudaStream_t)stream>>>(x, valid, dx, acc, B, K, D, w, tau);
+}
+
 __global__ void k_vr_center(const float* __restrict__ h, const uint8_t* __restrict__ mask, float* __restrict__ hc,
                             float* __restrict__ coeff, float* __restrict__ acc, int N, int D) {
     __shared__ float smem[32];
@@ -580,8 +756,8 @@ __global__ void k_vr_center(const float* __restrict__ h, const uint8_t* __restri
     sq = vr_block_sum(sq, smem);
     if (threadIdx.x == 0) {
         float std_d = sqrtf(sq / fmaxf(n, 1.0f) + 1e-4f);
-        if (ok && std_d < 1.0f) {
-            atomicAdd(&acc[0], (1.0f - std_d) / (float)D);
+        if (ok && std_d < VR_STD_FLOOR) {
+            atomicAdd(&acc[0], (VR_STD_FLOOR - std_d) / (float)D);
             coeff[d] = -1.0f / ((float)D * n * std_d);
         } else {
             coeff[d] = 0.0f;

@@ -294,6 +294,57 @@ __global__ void k_router_ratio_bwd(
     }
 }
 
+__global__ void k_pack_from_ends_f4(
+    const float* __restrict__ h_byte,
+    const int32_t* __restrict__ chunk_ends,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ packed_h,
+    int B, int L, int D, int K_cap
+) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int D4 = D >> 2;
+    const float4* hb4 = reinterpret_cast<const float4*>(h_byte + (size_t)b * L * D);
+    float4* dst4 = reinterpret_cast<float4*>(packed_h + (size_t)b * K_cap * D);
+    const int32_t* ends = chunk_ends + (size_t)b * K_cap;
+    const uint8_t* valid = valid_mask + (size_t)b * K_cap;
+    const int total4 = K_cap * D4;
+    for (int idx = threadIdx.x; idx < total4; idx += blockDim.x) {
+        const int k = idx / D4;
+        const int d4 = idx % D4;
+        if (valid[k]) {
+            const int t_k = ends[k];
+            dst4[idx] = hb4[(size_t)t_k * D4 + d4];
+        } else {
+            dst4[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+}
+
+void jepa_hnet_route_probs_only(
+    jepa_stream_t stream,
+    const float* router_q,
+    const float* router_k,
+    float* probs,
+    uint8_t* bmask,
+    int B, int L, int D_byte
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    int router_blocks = (B * L + 3) / 4;
+    k_cosine_router_probs_w32<<<router_blocks, 128, 0, s>>>(router_q, router_k, probs, bmask, B, L, D_byte);
+}
+
+void jepa_hnet_pack_from_ends(
+    jepa_stream_t stream,
+    const float* h_byte,
+    const int32_t* chunk_ends,
+    const uint8_t* valid_mask,
+    float* packed_h,
+    int B, int L, int D_byte, int K_cap
+) {
+    k_pack_from_ends_f4<<<B, 256, 0, (cudaStream_t)stream>>>(h_byte, chunk_ends, valid_mask, packed_h, B, L, D_byte, K_cap);
+}
+
 void jepa_hnet_route_and_pack(
     jepa_stream_t stream,
     const float* h_byte,

@@ -160,6 +160,19 @@ pub extern "c" fn jepa_qsa_gqa_bwd(
 // =========================================================================
 // 4. H-Net Router, InfoNCE, VICReg, Grad Clip, Muon (FP32 & BF16), AdamW
 // =========================================================================
+pub extern "c" fn jepa_hnet_route_probs_only(
+    stream: Stream,
+    router_q: [*]const f32, router_k: [*]const f32,
+    probs: [*]f32, bmask: [*]u8,
+    B: c_int, L: c_int, D_byte: c_int,
+) void;
+
+pub extern "c" fn jepa_hnet_pack_from_ends(
+    stream: Stream,
+    h_byte: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8,
+    packed_h: [*]f32, B: c_int, L: c_int, D_byte: c_int, K_cap: c_int,
+) void;
+
 pub extern "c" fn jepa_hnet_route_and_pack(
     stream: Stream,
     h_byte: [*]const f32, router_q: [*]const f32, router_k: [*]const f32,
@@ -205,14 +218,14 @@ pub extern "c" fn jepa_adamw_step(
 
 pub extern "c" fn jepa_muon_step(
     cublas: CublasHandle, stream: Stream,
-    param: [*]f32, grad: [*]const f32, mom_buf: [*]f32, scratch: [*]f32,
-    rows: c_int, cols: c_int, lr: f32, momentum: f32, wd: f32,
+    param: [*]f32, grad: [*]const f32, mom_buf: [*]f32, v_out: [*]f32, scratch: [*]f32,
+    rows: c_int, cols: c_int, lr: f32, momentum: f32, wd: f32, step1: c_int,
 ) void;
 
 pub extern "c" fn jepa_muon_step_bf16(
     cublas: CublasHandle, stream: Stream,
-    param: [*]f32, grad: [*]const f32, mom_buf: [*]f32, scratch: [*]f32,
-    rows: c_int, cols: c_int, lr: f32, momentum: f32, wd: f32,
+    param: [*]f32, grad: [*]const f32, mom_buf: [*]f32, v_out: [*]f32, scratch: [*]f32,
+    rows: c_int, cols: c_int, lr: f32, momentum: f32, wd: f32, step1: c_int,
 ) void;
 
 
@@ -418,7 +431,12 @@ pub extern "c" fn jepa_sweep_sample_pairs(
 pub extern "c" fn jepa_gather_rows(stream: Stream, src: [*]const f32, idx: [*]const i32, valid: ?[*]const u8, dst: [*]f32, P: c_int, D: c_int) void;
 pub extern "c" fn jepa_scatter_add_rows(stream: Stream, d_rows: [*]const f32, idx: [*]const i32, valid: ?[*]const u8, d_dst: [*]f32, P: c_int, D: c_int, scale: f32) void;
 pub extern "c" fn jepa_add_horizon_sin(stream: Stream, in: [*]const f32, n: [*]const f32, out: [*]f32, P: c_int, D: c_int, amp: f32) void;
+pub extern "c" fn jepa_pool_gather(stream: Stream, src: [*]const f32, row: [*]const i32, valid: [*]const u8, ch_valid: [*]const u8, ends: [*]const i32, sepcnt: [*]const i32, dst: [*]f32, P: c_int, K: c_int, L: c_int, D: c_int, W: c_int, dir: c_int) void;
+pub extern "c" fn jepa_batch_center(stream: Stream, x: [*]const f32, valid: [*]const u8, out: [*]f32, scratch: [*]f32, P: c_int, D: c_int) void;
+pub extern "c" fn jepa_posmean_penalty(stream: Stream, x: [*]const f32, valid: [*]const u8, dx: ?[*]f32, acc: [*]f32, B: c_int, K: c_int, D: c_int, w: f32, tau: f32) void;
 pub extern "c" fn jepa_vicreg_masked(cublas: CublasHandle, stream: Stream, h: [*]const f32, mask: [*]const u8, dh: ?[*]f32, acc: [*]f32, scratch: [*]f32, N: c_int, D: c_int, var_w: f32, cov_w: f32) void;
+pub extern "c" fn jepa_sample_doc_rows(stream: Stream, ends: [*]const i32, counts: [*]const i32, B: c_int, K: c_int, ctx_lo: c_int, seed: u32, doc_rows: [*]i32, doc_valid: [*]u8) void;
+pub extern "c" fn jepa_axpy_f32(stream: Stream, dst: [*]f32, src: [*]const f32, alpha: f32, n: c_int) void;
 pub extern "c" fn jepa_ln_cos_loss(stream: Stream, pred: [*]const f32, tgt: [*]const f32, valid: [*]const u8, n: [*]const f32, dpred: ?[*]f32, stats: [*]f32, valid_count: [*]const f32, scale: f32, P: c_int, D: c_int) void;
 pub extern "c" fn jepa_ln_rows_fwd(stream: Stream, x: [*]const f32, y: [*]f32, inv_std: [*]f32, R: c_int, D: c_int) void;
 pub extern "c" fn jepa_ln_rows_bwd(stream: Stream, y: [*]const f32, dy: [*]const f32, inv_std: [*]const f32, dx: [*]f32, R: c_int, D: c_int) void;

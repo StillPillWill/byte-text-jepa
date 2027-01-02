@@ -36,6 +36,7 @@ pub const LiveConfigWatcher = struct {
                     \\dec_grad_weight={d:.4}
                     \\recon_weight={d:.4}
                     \\n_min={d}
+                    \\n_max={d}
                     \\dec_horizon={d}
                     \\target_compression={d:.2}
                     \\max_grad_norm={d:.2}
@@ -58,6 +59,7 @@ pub const LiveConfigWatcher = struct {
                     cfg.dec_grad_weight,
                     cfg.recon_weight,
                     cfg.n_min,
+                    cfg.n_max,
                     cfg.dec_horizon,
                     cfg.target_compression,
                     cfg.max_grad_norm,
@@ -112,6 +114,18 @@ pub const LiveConfigWatcher = struct {
             } else if (std.mem.eql(u8, key, "pred_lr_mult")) {
                 cfg.pred_lr_mult = std.fmt.parseFloat(f32, val) catch cfg.pred_lr_mult;
                 res.changed = true;
+            } else if (std.mem.eql(u8, key, "posmean_weight")) {
+                cfg.posmean_weight = std.fmt.parseFloat(f32, val) catch cfg.posmean_weight;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "tgt_pool")) {
+                cfg.tgt_pool = std.fmt.parseInt(u32, val, 10) catch cfg.tgt_pool;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "loss_center")) {
+                cfg.loss_center = std.fmt.parseFloat(f32, val) catch cfg.loss_center;
+                res.changed = true;
+            } else if (std.mem.eql(u8, key, "posmean_tau")) {
+                cfg.posmean_tau = std.fmt.parseFloat(f32, val) catch cfg.posmean_tau;
+                res.changed = true;
             } else if (std.mem.eql(u8, key, "vicreg_cov_weight")) {
                 cfg.vicreg_cov_weight = std.fmt.parseFloat(f32, val) catch cfg.vicreg_cov_weight;
                 res.changed = true;
@@ -133,9 +147,15 @@ pub const LiveConfigWatcher = struct {
                     cfg.n_min = v;
                     res.changed = true;
                 }
+            } else if (std.mem.eql(u8, key, "n_max")) {
+                const v = std.fmt.parseInt(usize, val, 10) catch cfg.n_max;
+                if (v >= cfg.n_min and v <= cfg.seq_len) {
+                    cfg.n_max = v;
+                    res.changed = true;
+                }
             } else if (std.mem.eql(u8, key, "dec_horizon")) {
                 const v = std.fmt.parseInt(usize, val, 10) catch cfg.dec_horizon;
-                if (v >= 1 and v <= cfg.n_max) {
+                if (v >= 1 and v <= cfg.seq_len) {
                     cfg.dec_horizon = v;
                     res.changed = true;
                 }

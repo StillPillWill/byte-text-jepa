@@ -14,6 +14,7 @@ pub const Linear = struct {
     w: [*]f32,
     dw: [*]f32,
     mom: [*]f32,
+    v_out: [*]f32, // NorMuon per-output-neuron second moment (out_dim floats, <0.15% of mom)
     w_bf16: [*]u16,
 
     pub fn init(w_a: *cuda.DeviceArena, g_a: *cuda.DeviceArena, o_a: *cuda.DeviceArena, b_a: *cuda.DeviceArena, in_dim: usize, out_dim: usize) Linear {
@@ -24,6 +25,7 @@ pub const Linear = struct {
             .w = w_a.alloc(f32, n),
             .dw = g_a.alloc(f32, n),
             .mom = o_a.alloc(f32, n),
+            .v_out = o_a.alloc(f32, out_dim),
             .w_bf16 = b_a.alloc(u16, n),
         };
     }
@@ -136,11 +138,11 @@ pub const Linear = struct {
         self.bwdScaled(cublas, s, x, dy, dx, x_bf16, dy_bf16, rows, 1.0, use_bf16);
     }
 
-    pub fn stepMuon(self: Linear, cublas: cuda.CublasHandle, s: cuda.Stream, scratch: [*]f32, lr: f32, mom_beta: f32, wd: f32, use_bf16: bool) void {
+    pub fn stepMuon(self: Linear, cublas: cuda.CublasHandle, s: cuda.Stream, scratch: [*]f32, lr: f32, mom_beta: f32, wd: f32, step1: usize, use_bf16: bool) void {
         if (use_bf16) {
-            cuda.jepa_muon_step_bf16(cublas, s, self.w, self.dw, self.mom, scratch, @intCast(self.in_dim), @intCast(self.out_dim), lr, mom_beta, wd);
+            cuda.jepa_muon_step_bf16(cublas, s, self.w, self.dw, self.mom, self.v_out, scratch, @intCast(self.in_dim), @intCast(self.out_dim), lr, mom_beta, wd, @intCast(step1));
         } else {
-            cuda.jepa_muon_step(cublas, s, self.w, self.dw, self.mom, scratch, @intCast(self.in_dim), @intCast(self.out_dim), lr, mom_beta, wd);
+            cuda.jepa_muon_step(cublas, s, self.w, self.dw, self.mom, self.v_out, scratch, @intCast(self.in_dim), @intCast(self.out_dim), lr, mom_beta, wd, @intCast(step1));
         }
     }
 };
@@ -208,10 +210,10 @@ pub const SwiGLUBlock = struct {
         };
     }
 
-    pub fn stepMuon(self: SwiGLUBlock, cublas: cuda.CublasHandle, s: cuda.Stream, scratch: [*]f32, lr: f32, mom: f32, wd: f32, bf16: bool) void {
-        self.w_gate.stepMuon(cublas, s, scratch, lr, mom, wd, bf16);
-        self.w_up.stepMuon(cublas, s, scratch, lr, mom, wd, bf16);
-        self.w_down.stepMuon(cublas, s, scratch, lr, mom, wd, bf16);
+    pub fn stepMuon(self: SwiGLUBlock, cublas: cuda.CublasHandle, s: cuda.Stream, scratch: [*]f32, lr: f32, mom: f32, wd: f32, step1: usize, bf16: bool) void {
+        self.w_gate.stepMuon(cublas, s, scratch, lr, mom, wd, step1, bf16);
+        self.w_up.stepMuon(cublas, s, scratch, lr, mom, wd, step1, bf16);
+        self.w_down.stepMuon(cublas, s, scratch, lr, mom, wd, step1, bf16);
     }
 };
 
@@ -731,13 +733,13 @@ pub const HybridLayer = struct {
     ) void {
         self.norm1.stepAdamW(s, lr_adamw, step1);
         self.norm2.stepAdamW(s, lr_adamw, step1);
-        self.ffn.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
-        self.q_or_qkv.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
-        self.k_or_z.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
-        self.o_proj.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
-        if (self.v_proj) |vp| vp.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
-        if (self.a_proj) |ap| ap.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
-        if (self.b_proj) |bp| bp.stepMuon(cublas, s, scratch, lr_muon, mom, wd, bf16);
+        self.ffn.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        self.q_or_qkv.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        self.k_or_z.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        self.o_proj.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        if (self.v_proj) |vp| vp.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        if (self.a_proj) |ap| ap.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        if (self.b_proj) |bp| bp.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
         if (!self.is_qsa) {
             cuda.jepa_adamw_step(s, self.A_log.?, self.dA_log.?, self.m_A.?, self.v_A.?, @intCast(num_heads), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
             cuda.jepa_adamw_step(s, self.dt_bias.?, self.ddt_bias.?, self.m_dt.?, self.v_dt.?, @intCast(num_heads), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
@@ -1180,20 +1182,35 @@ pub const JepaFullModel = struct {
         cuda.jepa_pred_build_bwd(s, dh, ctx_row, pair_valid, dx_enc, self.q_emb.dw, @intCast(R), @intCast(K), @intCast(Lp), @intCast(T), @intCast(D));
     }
 
+    /// EMA target backbone: when cfg.ema_target_layers > 1 (data2vec / DESIGN T2), averages the parameter-free
+    /// LayerNormed outputs of the top K encoder layers (suppresses single-chunk last-layer recency noise).
     pub fn forwardBackboneEma(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, h_out: [*]f32, inv_rms_final: [*]f32, B: usize, K: usize) void {
         if (diag_hook) |h| h('e', 0, self.tgt_ping[0]);
+        const k_tgt = @max(@as(usize, 1), @min(self.cfg.ema_target_layers, self.cfg.enc_layers));
+        const rows = B * K;
+        const D = self.cfg.d_model;
+        if (k_tgt > 1) {
+            cuda.memsetZero(h_out, rows * D * @sizeOf(f32), s);
+        }
+        const inv_k: f32 = 1.0 / @as(f32, @floatFromInt(k_tgt));
         for (0..self.cfg.enc_layers) |l| {
             const x_in = self.tgt_ping[l & 1];
             const x_out = self.tgt_ping[(l + 1) & 1];
             self.ema_layers[l].forward(
                 cublas, s, x_in, x_out,
-                valid_mask, self.tgt_fwd_cache, self.wk, B, K, self.cfg.d_model, self.cfg.ffn_hidden,
+                valid_mask, self.tgt_fwd_cache, self.wk, B, K, D, self.cfg.ffn_hidden,
                 self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16, false,
             );
             if (diag_hook) |h| h('e', l + 1, x_out);
+            if (k_tgt > 1 and l >= self.cfg.enc_layers - k_tgt) {
+                cuda.jepa_ln_rows_fwd(s, x_out, self.wk.norm_tmp, inv_rms_final, @intCast(rows), @intCast(D));
+                cuda.jepa_axpy_f32(s, h_out, self.wk.norm_tmp, inv_k, @intCast(rows * D));
+            }
         }
-        const final_in = self.tgt_ping[self.cfg.enc_layers & 1];
-        cuda.jepa_rmsnorm_fwd(s, final_in, self.ema_enc_norm.w, h_out, inv_rms_final, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
+        if (k_tgt <= 1) {
+            const final_in = self.tgt_ping[self.cfg.enc_layers & 1];
+            cuda.jepa_rmsnorm_fwd(s, final_in, self.ema_enc_norm.w, h_out, inv_rms_final, @intCast(rows), @intCast(D), 1e-6);
+        }
     }
 
     /// Gain-free normalized world state x_hat = x_enc * inv_rms (enc_norm without its weight), for VICReg.
@@ -1255,9 +1272,9 @@ pub const JepaFullModel = struct {
         for (self.byte_layers) |ly| {
             ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16, self.cfg.byte_heads, self.cfg.d_byte);
         }
-        self.router_q.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
-        self.router_k.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
-        self.chunk_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
+        self.router_q.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16);
+        self.router_k.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16);
+        self.chunk_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16);
 
         // D16: the predictor (layers >= enc_layers, final_norm, q_emb) trains at pred_lr_mult x the base LR.
         for (self.layers, 0..) |ly, l| {

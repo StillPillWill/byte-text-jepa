@@ -35,27 +35,36 @@ pub const ModelConfig = struct {
     batch_size: usize = 32, // 32 x 4 grad_accum = 128 docs/step (262 KB/step)
     grad_accum: usize = 4,
     ratio_loss_weight: f32 = 0.30,
-    // D13 (revised 2027-01-01): VICReg on the online states s(t), all valid chunks of the micro-batch.
-    // The diag run showed the online encoder collapsing first (predictor -> average target); this rules it out.
-    // VICReg paper ratios (inv : var : cov = 25 : 25 : 1), with the ln-cos loss as the invariance term.
+    // D13 (revised 2027-01-02): Document-Queue VICReg on gain-free online states x_hat (1 sampled chunk per document
+    // + stop-grad FIFO queue of Q >= 1024 past documents). Variance/covariance are enforced strictly across DIFFERENT
+    // documents, so within-document chunks remain 100% free to be correlated & predictable while preventing collapse!
     vicreg_var_weight: f32 = 0.50,
-    vicreg_cov_weight: f32 = 0.01, // light: consecutive chunks of one document are legitimately correlated
-    // Predictor (horizon_gate/up/down) learning rate = base LR x this. BYOL/DirectPred-style JEPAs train the
-    // predictor faster than the encoder so it tracks the current encoder; hot-swappable, set from the live run.
-    pred_lr_mult: f32 = 1.0, // D16: proven stable for pure blind 1-cos JEPA (hot-swappable)
-    ema_decay: f32 = 0.997, // reached after cosine ramp 0.990 -> ema_decay over 5k steps
+    vicreg_cov_weight: f32 = 0.005,
+    // Batch-centred JEPA loss: subtract the batch mean of predictions and targets before cosine (1 = on, hot-swappable).
+    loss_center: f32 = 1.0,
+    // Span-pooled targets: 1 = single chunk (no smearing). Hot-swappable.
+    tgt_pool: u32 = 1,
+    // Light shared-vector guard across documents at each chunk position (belt-and-suspenders against clock vectors).
+    posmean_weight: f32 = 0.25,
+    posmean_tau: f32 = 0.10,
+    // Top-K LayerNormed EMA encoder layers averaged for the target y(t+n) (data2vec / DESIGN T2; 1 = final layer only).
+    ema_target_layers: usize = 4,
+    // Predictor runs faster than encoder (BYOL/DirectPred) so it stays converged to the EMA target; hot-swappable.
+    pred_lr_mult: f32 = 4.0,
+    ema_decay: f32 = 0.999, // slow EMA target: cosine ramp 0.996 -> 0.999 over 5k steps after startup warmup
     // D11: scales the decoder's gradient into the JEPA (predictor + encoder). 0 = stop-gradient (default).
     dec_grad_weight: f32 = 0.0,
     recon_weight: f32 = 0.0, // T3: weight of the reconstruction head's s(t) gradient (rebuild the SPAN bytes just read); 0 = off
 
-    // D8/D9/P5 swept targets (phase 1: horizon capped inside the window).
+    // D8/D9/P5 swept targets: short-horizon bootstrap curriculum (n_min=6..n_max=32 bytes = ~1..5 chunks, minimal
+    // byte-offset phase drift!). Both n_min and n_max are hot-swappable in live_config.kv to widen 32->128->512->1024.
     ctx_lo: usize = 256, // contexts are router chunk ends in [ctx_lo, ctx_hi] (bytes)
     ctx_hi: usize = 1024,
-    n_min: usize = 32, // horizon floor (bytes): matches SD.SPAN=32 for exact bookend + short-to-long curriculum
-    n_max: usize = 1024, // horizon cap (bytes)
+    n_min: usize = 6, // horizon floor (bytes): ~1 chunk ahead
+    n_max: usize = 32, // horizon cap (bytes): short-horizon bootstrap (~5 chunks), widen live via live_config.kv!
     ctx_per_row: usize = 2, // D16: context cutoffs t per window; each is one predictor row of K_cap/ctx_per_row slots
     tgt_per_ctx: usize = 16, // D16: query tokens per cutoff (branched, each sees only s_1..s_k), horizons log-uniform in [n_min, n_max]
-    horizon_amp: f32 = 0.35, // scaled sinusoidal amp so z_tau keeps high SNR into Layer 12 RMSNorm
+    horizon_amp: f32 = 0.35, // scaled sinusoidal amp
 
     // D5/D12 Block-Masked Discrete Flow Matching state decoder.
     dec_span: usize = 32, // bytes decoded after t via 8-step Block-Masked DFM
@@ -65,7 +74,7 @@ pub const ModelConfig = struct {
     // =========================================================================
     // Full Training Run Schedule, Stability & Persistence
     // =========================================================================
-    muon_lr: f32 = 0.006, // slightly tuned for d=768 16L
+    muon_lr: f32 = 3e-4, // RMS-matched Cautious NorMuon (0.2 * sqrt(max(in, out)) * lr -> AdamW-equivalent scale!)
     adamw_lr: f32 = 3e-4,
     weight_decay: f32 = 0.01,
     max_grad_norm: f32 = 1.0,
@@ -134,7 +143,7 @@ pub const ModelConfig = struct {
         return c;
     }
 
-    /// Fast smoke-test preset (8L d=256 JEPA)
+    /// Fast smoke-test preset (8L d=256 JEPA, fits easily on local GTX 1080)
     pub fn smallSmoke() ModelConfig {
         return .{
             .d_byte = 128,
@@ -143,18 +152,23 @@ pub const ModelConfig = struct {
             .d_model = 256,
             .num_layers = 8,
             .enc_layers = 4, // D16: one world-building block, one predictor block
+            .ema_target_layers = 2, // top 2 of 4 encoder layers averaged
             .num_heads = 8,
             .qsa_kv_heads = 2,
             .ffn_hidden = 688,
             .seq_len = 512,
             .ctx_lo = 128,
             .ctx_hi = 256,
-            .n_max = 256,
+            .n_min = 6,
+            .n_max = 32,
             .batch_size = 32,
             .grad_accum = 2,
             .steps = 3000,
             .warmup_steps = 100,
-            .muon_lr = 0.008,
+            .muon_lr = 4e-4,
+            .adamw_lr = 4e-4,
+            .pred_lr_mult = 4.0,
+            .ema_decay = 0.999,
         };
     }
 };

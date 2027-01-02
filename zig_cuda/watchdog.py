@@ -120,6 +120,21 @@ class Limits:
     gpu_util_warn: float = 20.0
     gpu_temp_warn: float = 88.0
     alert_repeat_sec: float = 1800.0
+    # ---- VICReg variance floor 1.0 -> 0.2 (step 2171): one rule per side effect the owner was warned about ----
+    floor_change_step: int = 2171
+    floor_std_near: float = 0.30        # SE1: target std_min approaching the 0.2 floor (floor about to engage)
+    se2_margin_warn: float = 0.03       # SE2: copy - JEPA margin shrinking toward 0 (copy/stale shortcut)
+    se2_sens_warn: float = 0.50         # SE2: new-text sensitivity ratio falling (pre-change ~0.99)
+    se2_docswap_warn: float = 0.04      # SE2: predictor needs its document less (pre-change ~0.085)
+    se3_rank_frac: float = 0.50         # SE3: eff_rank below this fraction of its pre-change value (~287)
+    se3_xwin_warn: float = 0.50         # SE3: states of different documents converging (pre-change ~0.001)
+    se4_cov_raw: float = 0.50           # SE4: raw vic_cov above this (pre-change ~0.25-0.33): cov term pushing back
+    se5_val_jepa: float = 0.95          # SE5: val JEPA loss above this (pre-change ~0.89)
+    se5_dec_bpb: float = 4.80           # SE5: train decoder bpb above this (pre-change ~4.45)
+    se6_trunc: float = 0.05             # SE6: router truncation (pre-change ~0.01-0.04)
+    se6_unscored: int = 1500            # SE6: val bytes in chunks > 32 B (pre-change ~500-1250)
+    se6_comp: tuple = (5.0, 7.0)        # SE6: compression ratio band (pre-change ~6.0)
+    se9_dec_ckpt_lag_sec: float = 900.0  # SE9: decoder checkpoint older than the JEPA one by more than this
 
 
 TRAIN_REQUIRED = [
@@ -155,6 +170,7 @@ class Facts:
     gpu_util: list = field(default_factory=list)   # recent utilisation samples (%)
     gpu_temp: float = 0.0
     last_ckpt_step: int = -1
+    dec_ckpt_lag_sec: float = 0.0       # jepa_latest.bin mtime - dfm_dec_latest.bin mtime
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -424,6 +440,83 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
         if f.last_ckpt_step >= 0 and step - f.last_ckpt_step > 2 * lim.ckpt_interval + lim.log_interval:
             add("no_checkpoint", WARN, f"newest checkpoint is step {f.last_ckpt_step}, training is at {step}")
 
+    # ---- VICReg floor 1.0 -> 0.2 side effects (SE1-SE9) ---------------------------------------------------------
+    fc = lim.floor_change_step
+    tr_post = [r for r in train if num(r, "step", 0) > fc]
+    va_post = [r for r in val if num(r, "step", 0) > fc]
+    va_pre = [r for r in val if num(r, "step", 0) <= fc]
+    if len(tr_post) >= 10:
+        # SE1: the variance term is off until a dimension nears the floor; say when it engages.
+        vv = mean(last_n_vals(tr_post, "loss/vic_var", 10))
+        if vv is not None and vv > 0:
+            add("se1_floor_engaged", WARN, f"variance floor engaged: loss/vic_var {vv:.5f} > 0 (some dimension std < 0.2)")
+        # Covariance weight may be 0 (live test from step 3040): raw correlation growth is the rank-collapse warning.
+        vc_raw = mean(last_n_vals(tr_post, "loss/vic_cov", 10))
+        if vc_raw is not None and vc_raw > 15.0:
+            add("cov_blowup", WARN, f"raw covariance loss {vc_raw:.1f} > 15: dimensions are becoming redundant (rank collapse risk)")
+        # Shared-vector guard: the component common to every document must stay small (collapse seen at 0.95).
+        pm = mean(last_n_vals(tr_post, "diag/posmean_msq", 10))
+        if pm is not None and pm > 0.20:
+            add("shared_vector_growing", WARN, f"shared vector |m_k|^2/D = {pm:.3f} > 0.20 despite the guard (tau 0.10; collapse was ~0.95)")
+        # SE2: copy / stale-state shortcut (train side).
+        jl2 = mean(last_n_vals(tr_post, "loss/jepa", 10))
+        cl2 = mean(last_n_vals(tr_post, "diag/copy_loss", 10))
+        if jl2 is not None and cl2 is not None and cl2 - jl2 < lim.se2_margin_warn:
+            add("se2_copy_shortcut", WARN, f"margin copy - JEPA = {cl2 - jl2:.4f} < {lim.se2_margin_warn} (copy {cl2:.4f}, JEPA {jl2:.4f}): predicting 'same as y(t)' is nearly as good")
+        # SE4: covariance term pushing back.
+        vc = mean(last_n_vals(tr_post, "loss/vic_cov", 10))
+        if vc is not None and vc > lim.se4_cov_raw:
+            add("se4_cov_pushback", WARN, f"raw vic_cov {vc:.3f} > {lim.se4_cov_raw} (pre-change ~0.25-0.33): the covariance term is fighting the new structure")
+        # SE5: decoder readapting badly.
+        db = mean(last_n_vals(tr_post, "dec/bpb_train", 10))
+        if db is not None and db > lim.se5_dec_bpb:
+            add("se5_decoder_worse", WARN, f"train decoder bpb {db:.3f} > {lim.se5_dec_bpb} (pre-change ~4.45)")
+        # SE6: router drift (train side).
+        tf2 = mean(last_n_vals(tr_post, "router/trunc_frac_online", 10))
+        if tf2 is not None and tf2 > lim.se6_trunc:
+            add("se6_router_trunc", WARN, f"router truncation {tf2:.3f} > {lim.se6_trunc}: chunk lengths spreading")
+        cr2 = mean(last_n_vals(tr_post, "router/compression_ratio", 10))
+        if cr2 is not None and not (lim.se6_comp[0] <= cr2 <= lim.se6_comp[1]):
+            add("se6_router_comp", WARN, f"compression {cr2:.2f} B/chunk outside {lim.se6_comp}")
+    if va_post:
+        lv2 = va_post[-1]
+        vs = num(lv2, "step", 0)
+        jv, cv, swv = num(lv2, "val/jepa_loss"), num(lv2, "val/copy_loss"), num(lv2, "val/jepa_docswap")
+        # SE2 (val side)
+        if finite(jv) and finite(cv) and cv - jv < lim.se2_margin_warn:
+            add("se2_val_copy_shortcut", WARN, f"val margin copy - JEPA = {cv - jv:.4f} at step {vs}")
+        sr = num(lv2, "sens/ratio")
+        if finite(sr) and sr < lim.se2_sens_warn:
+            add("se2_stale_state", WARN, f"new-text sensitivity {sr:.3f} < {lim.se2_sens_warn} at step {vs} (pre-change ~0.99): states respond less to new text")
+        if finite(swv) and finite(jv) and swv - jv < lim.se2_docswap_warn:
+            add("se2_docswap", WARN, f"docSwap - loss {swv - jv:.4f} < {lim.se2_docswap_warn} at step {vs}: predictor reads its document less")
+        # SE3: collapse-ish drift (the watchdog only alerts now; these say when to look).
+        pre_rank = num(va_pre[-1], "collapse/eff_rank") if va_pre else None
+        er2 = num(lv2, "collapse/eff_rank")
+        if finite(er2) and finite(pre_rank) and er2 < lim.se3_rank_frac * pre_rank:
+            add("se3_rank_falling", WARN, f"eff_rank {er2:.1f} < {lim.se3_rank_frac:.0%} of pre-change {pre_rank:.1f} at step {vs}")
+        xw2 = num(lv2, "collapse/xwin_cos")
+        if finite(xw2) and xw2 > lim.se3_xwin_warn:
+            add("se3_docs_converging", WARN, f"xwin_cos {xw2:.3f} > {lim.se3_xwin_warn} at step {vs}: different documents look alike")
+        # SE5 (val side)
+        if finite(jv) and jv > lim.se5_val_jepa:
+            add("se5_jepa_worse", WARN, f"val JEPA loss {jv:.4f} > {lim.se5_val_jepa} at step {vs} (pre-change ~0.89)")
+        # SE6 (val side)
+        us = num(lv2, "val/bytes_unscored")
+        if finite(us) and us > lim.se6_unscored:
+            add("se6_router_unscored", WARN, f"{us:.0f} val bytes in chunks > 32 B at step {vs}")
+        # Centred loss (shared component removed): the document-specific signal the run now trains on.
+        cj, csw = num(lv2, "valc/jepa_loss"), num(lv2, "valc/jepa_docswap")
+        if finite(cj) and finite(csw) and csw - cj < 0.01:
+            add("centred_ignores_document", WARN, f"centred docSwap - loss {csw - cj:.4f} < 0.01 at step {vs}: predictions carry no document-specific content")
+        # SE8: the ablation eval must be present; report the s(t) gain each eval (the success signal).
+        a00, as0 = num(lv2, "abl/zero_zero"), num(lv2, "abl/s_zero")
+        if not (finite(a00) and finite(as0)):
+            add("se8_abl_missing", WARN, f"val row at step {vs} has no abl/* fields: the ablation eval is not running")
+    # SE9: decoder checkpoint falling behind the JEPA checkpoint (restart would lose decoder steps).
+    if f.dec_ckpt_lag_sec > lim.se9_dec_ckpt_lag_sec:
+        add("se9_dec_ckpt_stale", WARN, f"dfm_dec_latest.bin is {f.dec_ckpt_lag_sec / 60:.0f} min older than jepa_latest.bin")
+
     # ---- machine ---------------------------------------------------------------------------------------------
     if f.disk_free_gb < lim.disk_stop_gb:
         add("disk_full", STOP, f"{f.disk_free_gb:.1f} GB free: checkpoints will fail")
@@ -573,6 +666,10 @@ class Watchdog:
                 except ValueError:
                     pass
         f.last_ckpt_step = best
+        try:
+            f.dec_ckpt_lag_sec = (self.ckpt_dir / "jepa_latest.bin").stat().st_mtime - (self.ckpt_dir / "dfm_dec_latest.bin").stat().st_mtime
+        except OSError:
+            pass
         return f
 
     def launch(self) -> None:
@@ -600,18 +697,17 @@ class Watchdog:
         self.sh("tmux kill-session -t jepa 2>/dev/null || true")
 
     def halt(self, fd: Finding) -> None:
-        self.alert(fd, force=True)
-        self.stop_trainer(fd.msg)
-        if not self.dry:
-            self.stop_file.write_text(json.dumps({"time": time.time(), **asdict(fd)}, indent=2))
-        self.log(f"run STOPPED by rule '{fd.rule}'. Delete {self.stop_file.name} to let the watchdog restart it.")
+        # Owner rule: the GPU is billed per hour, so the watchdog never stops a run. A STOP-level finding is a loud
+        # alert only (re-sent at most every rate-limit window); the owner / Claude decides what to do.
+        self.alert(fd)
+        self.log(f"STOP-level finding '{fd.rule}' -- alert only, the run keeps going (watchdog never stops a run)")
 
     def restart(self, fd: Finding) -> None:
         now = time.time()
         self.restarts = [t for t in self.restarts if now - t < self.lim.restart_window_sec]
         if len(self.restarts) >= self.lim.max_restarts:
-            self.halt(Finding(fd.rule, STOP, f"{fd.msg} -- and {len(self.restarts)} restarts in the last {self.lim.restart_window_sec / 3600:.0f} h did not fix it"))
-            return
+            # Never give up: keep relaunching, but say loudly that restarts are not fixing it.
+            self.alert(Finding(fd.rule + "_repeated", STOP, f"{fd.msg} -- {len(self.restarts)} restarts in the last {self.lim.restart_window_sec / 3600:.0f} h; relaunching again"), force=True)
         self.restarts.append(now)
         self.alert(fd, force=True)
         self.stop_trainer(fd.msg)
@@ -641,16 +737,17 @@ class Watchdog:
                 findings = evaluate(train, val, f, self.lim)
                 self.save_state(findings, train, val)
                 if self.stop_file.is_file():
-                    if f.alive:
-                        self.halt(Finding("stopped_but_running", STOP, "trainer is running although the run was stopped"))
+                    # Manual off-switch only (the watchdog never writes this file): no relaunches, trainer untouched.
+                    for x in findings:
+                        self.alert(x)
                 else:
                     stops = [x for x in findings if x.severity == STOP]
                     restarts = [x for x in findings if x.severity == RESTART]
                     if stops:
                         for x in stops[1:]:
-                            self.alert(x, force=True)
+                            self.alert(x)  # rate-limited: the run keeps going, so STOP findings repeat every poll
                         self.halt(stops[0])
-                    elif restarts:
+                    if restarts:  # STOP findings are alert-only now, so they must never block a relaunch
                         self.restart(restarts[0])
                     for x in findings:
                         if x.severity in (WARN, INFO):
@@ -688,6 +785,7 @@ def synth(n_steps=20000, **over):
                 "val/span_bpb": 2.55 - 1.2 * p, "val/jepa_loss": 0.31 - 0.15 * p, "val/jepa_docswap": 0.45, "val/copy_loss": 0.46,
                 "collapse/tgt_std_mean": 0.9, "collapse/eff_rank": 60.0, "collapse/xwin_cos": 0.2,
                 "sens/ratio": 0.6, "sens/pre_splice_maxdiff": 0.0,
+                "abl/zero_zero": 4.64, "abl/s_zero": 4.40,
             }
             for k, fn in over.items():
                 if k.startswith(("val/", "collapse/", "sens/")):

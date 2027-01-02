@@ -366,20 +366,130 @@ __global__ void k_muon_apply_f4(
     }
 }
 
-__global__ void k_muon_apply_bf16(
-    float* __restrict__ p, const uint16_t* __restrict__ orth_bf16, int n, float lr_scale, float wd_factor
+/* Cautious NorMuon: column-wise (output-neuron) second moment v_out[cols] + Frobenius preservation +
+ * Moonlight/Kimi K2 RMS-matched scaling 0.2*sqrt(max(rows, cols)) + Cautious masking (orth * grad > 0). */
+__global__ void k_normuon_col_stats_f32(
+    const float* __restrict__ O, const float* __restrict__ grad,
+    float* __restrict__ v_out, float* __restrict__ col_scale, float* __restrict__ norms,
+    int rows, int cols, float beta2, float inv_bc2
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float ov = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&orth_bf16[i]));
-        p[i] = p[i] * wd_factor - lr_scale * ov;
+    __shared__ float s_sq[8];
+    __shared__ float s_pos[8];
+    const int j = blockIdx.x;
+    if (j >= cols) return;
+    float sq = 0.0f, pos = 0.0f;
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        const size_t idx = (size_t)i * cols + j;
+        const float ov = O[idx];
+        const float g = grad[idx];
+        sq += ov * ov;
+        if (ov * g > 0.0f) pos += 1.0f;
     }
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    sq = warp_sum(sq);
+    pos = warp_sum(pos);
+    if (lane == 0) { s_sq[wid] = sq; s_pos[wid] = pos; }
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    if (wid == 0) {
+        float t1 = (lane < nw) ? s_sq[lane] : 0.0f;
+        float t2 = (lane < nw) ? s_pos[lane] : 0.0f;
+        t1 = warp_sum(t1);
+        t2 = warp_sum(t2);
+        if (lane == 0) {
+            const float ms = t1 / (float)rows;
+            const float v = beta2 * v_out[j] + (1.0f - beta2) * ms;
+            v_out[j] = v;
+            const float inv_s = rsqrtf(v * inv_bc2 + 1e-8f);
+            col_scale[j] = inv_s;
+            atomicAdd(&norms[0], t1);
+            atomicAdd(&norms[1], t1 * inv_s * inv_s);
+            atomicAdd(&norms[2], t2);
+        }
+    }
+}
+
+__global__ void k_normuon_col_stats_bf16(
+    const uint16_t* __restrict__ O_bf16, const float* __restrict__ grad,
+    float* __restrict__ v_out, float* __restrict__ col_scale, float* __restrict__ norms,
+    int rows, int cols, float beta2, float inv_bc2
+) {
+    __shared__ float s_sq[8];
+    __shared__ float s_pos[8];
+    const int j = blockIdx.x;
+    if (j >= cols) return;
+    float sq = 0.0f, pos = 0.0f;
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        const size_t idx = (size_t)i * cols + j;
+        const float ov = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&O_bf16[idx]));
+        const float g = grad[idx];
+        sq += ov * ov;
+        if (ov * g > 0.0f) pos += 1.0f;
+    }
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    sq = warp_sum(sq);
+    pos = warp_sum(pos);
+    if (lane == 0) { s_sq[wid] = sq; s_pos[wid] = pos; }
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    if (wid == 0) {
+        float t1 = (lane < nw) ? s_sq[lane] : 0.0f;
+        float t2 = (lane < nw) ? s_pos[lane] : 0.0f;
+        t1 = warp_sum(t1);
+        t2 = warp_sum(t2);
+        if (lane == 0) {
+            const float ms = t1 / (float)rows;
+            const float v = beta2 * v_out[j] + (1.0f - beta2) * ms;
+            v_out[j] = v;
+            const float inv_s = rsqrtf(v * inv_bc2 + 1e-8f);
+            col_scale[j] = inv_s;
+            atomicAdd(&norms[0], t1);
+            atomicAdd(&norms[1], t1 * inv_s * inv_s);
+            atomicAdd(&norms[2], t2);
+        }
+    }
+}
+
+__global__ void k_normuon_cautious_apply_f32(
+    float* __restrict__ p, const float* __restrict__ O, const float* __restrict__ grad,
+    const float* __restrict__ col_scale, const float* __restrict__ norms,
+    int n, int cols, float lr_rms, float wd_factor
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float n0 = norms[0];
+    const float n1 = norms[1];
+    const float frob = (n0 > 0.0f && n1 > 1e-12f) ? sqrtf(n0 / n1) : 0.0f;
+    const float active_frac = fmaxf(norms[2] / (float)n, 0.1f);
+    const float step_scale = lr_rms * frob / active_frac;
+    const float ov = O[idx];
+    const float g = grad[idx];
+    const float u = (ov * g > 0.0f) ? (ov * col_scale[idx % cols]) : 0.0f;
+    p[idx] = p[idx] * wd_factor - step_scale * u;
+}
+
+__global__ void k_normuon_cautious_apply_bf16(
+    float* __restrict__ p, const uint16_t* __restrict__ O_bf16, const float* __restrict__ grad,
+    const float* __restrict__ col_scale, const float* __restrict__ norms,
+    int n, int cols, float lr_rms, float wd_factor
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float n0 = norms[0];
+    const float n1 = norms[1];
+    const float frob = (n0 > 0.0f && n1 > 1e-12f) ? sqrtf(n0 / n1) : 0.0f;
+    const float active_frac = fmaxf(norms[2] / (float)n, 0.1f);
+    const float step_scale = lr_rms * frob / active_frac;
+    const float ov = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&O_bf16[idx]));
+    const float g = grad[idx];
+    const float u = (ov * g > 0.0f) ? (ov * col_scale[idx % cols]) : 0.0f;
+    p[idx] = p[idx] * wd_factor - step_scale * u;
 }
 
 void jepa_muon_step(
     jepa_cublas_t cublas, jepa_stream_t stream,
-    float* param, const float* grad, float* mom_buf, float* scratch,
-    int rows, int cols, float lr, float momentum, float wd
+    float* param, const float* grad, float* mom_buf, float* v_out, float* scratch,
+    int rows, int cols, float lr, float momentum, float wd, int step1
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     int n = rows * cols;
@@ -393,6 +503,8 @@ void jepa_muon_step(
     float* A2 = A + r * r;
     float* Bmat = A2 + r * r;
     float* norm_sq = Bmat + r * r;
+    float* norms = norm_sq + 16;
+    float* col_scale = norms + 16;
 
     int blocks_n4 = ((n >> 2) + 255) / 256;
     if (blocks_n4 < 1) blocks_n4 = 1;
@@ -418,15 +530,19 @@ void jepa_muon_step(
         float* tmp = X_in; X_in = X_out; X_out = tmp;
     }
 
-    float aspect = sqrtf(fmaxf(1.0f, (float)rows / (float)cols));
-    k_muon_apply_f4<<<blocks_n4, 256, 0, s>>>(param, X_in, n, lr * aspect, 1.0f - lr * wd);
+    const float beta2 = 0.95f;
+    const float inv_bc2 = 1.0f / fmaxf(1.0f - powf(beta2, (float)(step1 > 0 ? step1 : 1)), 1e-6f);
+    cudaMemsetAsync(norms, 0, 3 * sizeof(float), s);
+    k_normuon_col_stats_f32<<<cols, 256, 0, s>>>(X_in, grad, v_out, col_scale, norms, rows, cols, beta2, inv_bc2);
+    const float rms_scale = 0.2f * sqrtf((float)(rows > cols ? rows : cols));
+    k_normuon_cautious_apply_f32<<<(n + 255) / 256, 256, 0, s>>>(param, X_in, grad, col_scale, norms, n, cols, lr * rms_scale, 1.0f - lr * wd);
 }
 
-/* RTX 3090 (sm_86) 142-TFLOPS BF16 Tensor Core Newton-Schulz Muon (FP32 master weights & momentum) */
+/* RTX 3090 (sm_86) 142-TFLOPS BF16 Tensor Core Newton-Schulz Cautious NorMuon */
 void jepa_muon_step_bf16(
     jepa_cublas_t cublas, jepa_stream_t stream,
-    float* param, const float* grad, float* mom_buf, float* scratch,
-    int rows, int cols, float lr, float momentum, float wd
+    float* param, const float* grad, float* mom_buf, float* v_out, float* scratch,
+    int rows, int cols, float lr, float momentum, float wd, int step1
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     int n = rows * cols;
@@ -436,9 +552,12 @@ void jepa_muon_step_bf16(
 
     float* X_f32 = scratch;
     float* norm_sq = X_f32 + n;
+    float* norms = norm_sq + 16;
+    float* col_scale = norms + 16;
+    int col_al = (cols + 31) & ~31;
     int n_al = (n + 31) & ~31;
     int rr_al = (r * r + 31) & ~31;
-    uint16_t* X_in = reinterpret_cast<uint16_t*>(norm_sq + 64);
+    uint16_t* X_in = reinterpret_cast<uint16_t*>(col_scale + col_al);
     uint16_t* X_out = X_in + n_al;
     uint16_t* A_bf = X_out + n_al;
     uint16_t* A2_bf = A_bf + rr_al;
@@ -468,6 +587,10 @@ void jepa_muon_step_bf16(
         uint16_t* tmp = X_in; X_in = X_out; X_out = tmp;
     }
 
-    float aspect = sqrtf(fmaxf(1.0f, (float)rows / (float)cols));
-    k_muon_apply_bf16<<<(n + 255) / 256, 256, 0, s>>>(param, X_in, n, lr * aspect, 1.0f - lr * wd);
+    const float beta2 = 0.95f;
+    const float inv_bc2 = 1.0f / fmaxf(1.0f - powf(beta2, (float)(step1 > 0 ? step1 : 1)), 1e-6f);
+    cudaMemsetAsync(norms, 0, 3 * sizeof(float), s);
+    k_normuon_col_stats_bf16<<<cols, 256, 0, s>>>(X_in, grad, v_out, col_scale, norms, rows, cols, beta2, inv_bc2);
+    const float rms_scale = 0.2f * sqrtf((float)(rows > cols ? rows : cols));
+    k_normuon_cautious_apply_bf16<<<(n + 255) / 256, 256, 0, s>>>(param, X_in, grad, col_scale, norms, n, cols, lr * rms_scale, 1.0f - lr * wd);
 }
