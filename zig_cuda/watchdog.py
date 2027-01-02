@@ -55,6 +55,10 @@ class Limits:
     pre_splice_maxdiff: float = 1e-3    # states before the splice point must be identical
     bpb_too_good: float = 0.35          # val bpb below this on natural text means a leak
     bpb_zero_too_good: float = 2.0      # decoder with a zero input cannot know the text: below this is a leak
+    init_leak_max_step: int = 20        # fresh blind cosine JEPA starts ~1.0; <0.70 while copy>0.80 is a target leak
+    init_leak_loss: float = 0.70
+    init_leak_copy_min: float = 0.80
+    train_val_jepa_gap_stop: float = 0.15  # val/jepa_loss - train loss/jepa > 0.15 => train target shortcut/leak!
     # collapse (D13)
     collapse_min_step: int = 1000
     eff_rank_stop: float = 4.0
@@ -66,17 +70,24 @@ class Limits:
     sens_ratio_stop: float = 0.05
     trivial_loss: float = 0.005         # both the JEPA loss and the copy loss this small: targets carry nothing
     # forecasting
-    copy_warn_step: int = 3000          # predictor no better than copying y(t)
-    copy_stop_step: int = 8000
+    copy_warn_step: int = 1000          # predictor no better than copying y(t)
+    copy_stop_step: int = 4000
     # learning regression (v9: gap below copy 0.051 at step 690 -> 0.000 at 940 while the loss rose 0.94 -> 0.98)
     regress_min_step: int = 300         # skip the warm-up
     regress_window: int = 10            # rolling mean over this many train logs (100 steps at log_interval 10)
     gap_regress_min_best: float = 0.02  # only once the predictor has really beaten the copy baseline
     gap_regress_frac: float = 0.5       # smoothed gap fell below this fraction of its best
     margin_drop_abs: float = 0.02       # smoothed (copy - JEPA) loss margin this far below its smoothed best
-    docswap_min_step: int = 1000        # prefix from another document must hurt the val loss by at least:
+    jepa_flatline_min_step: int = 750   # flag if JEPA stops moving early
+    jepa_flatline_logs: int = 30        # 300 steps at log_interval=10
+    jepa_flatline_delta: float = 0.005
+    jepa_flatline_loss_floor: float = 0.25
+    docswap_min_step: int = 500         # warn early if predictor ignores the document
+    docswap_stop_step: int = 1500       # stop if 2 consecutive evals ignore the document
     docswap_margin: float = 0.005
-    forecast_min_step: int = 6000
+    forecast_warn_step: int = 1500      # warn early if forecast_gain stays near zero
+    forecast_gain_warn: float = 0.02
+    forecast_min_step: int = 4000
     forecast_gain_stop: float = 0.05    # bits per byte
     switch_min_step: int = 20000        # DESIGN §3 decoder-input switch rule
     switch_gain: float = 0.30
@@ -95,6 +106,14 @@ class Limits:
     pairs_grace_steps: int = 200        # router warm-up: every window overflows K_cap and pairs cannot be valid yet
     overfit_bits: float = 0.50
     grad_warn: float = 50.0
+    grad_starved_min_step: int = 200    # catch encoder gradient starvation (v12 leak had gn ~ 0.08-0.12)
+    grad_starved_thresh: float = 0.15
+    grad_starved_loss_min: float = 0.30
+    sel_bpb_inv_min_step: int = 500     # selective BPB should never be worse than full BPB once warmed
+    sel_bpb_inv_margin: float = 0.15
+    throughput_drop_ratio: float = 1.25 # warn if recent gpu_ms_total > 1.25x run median
+    bytes_per_step: int = 32 * 4 * 2048 # 262,144 B/step -> warn at 80% of streamed train file so we stream more before repeating!
+    data_epoch_warn_frac: float = 0.80
     vram_warn_gb: float = 23.3
     disk_warn_gb: float = 10.0
     disk_stop_gb: float = 3.0
@@ -246,6 +265,8 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
         # ---- forecasting and the goal (§5, D15) ---------------------------------------------------------------
         if vstep >= lim.forecast_min_step and consecutive(val, "val/forecast_gain", lambda v: v < lim.forecast_gain_stop, 3):
             add("no_forecast_gain", STOP, f"forecast gain {num(lv, 'val/forecast_gain'):.3f} bits < {lim.forecast_gain_stop} on 3 evals: the decoder does not use the JEPA state")
+        elif vstep >= lim.forecast_warn_step and consecutive(val, "val/forecast_gain", lambda v: v < lim.forecast_gain_warn, 2):
+            add("low_forecast_gain", WARN, f"forecast gain {num(lv, 'val/forecast_gain'):.4f} bits < {lim.forecast_gain_warn} on 2 evals at step {vstep}")
         if vstep >= lim.switch_min_step and consecutive(val, "val/forecast_gain", lambda v: v >= lim.switch_gain, 3) \
                 and consecutive(val, "val/bpb", lambda v: v > lim.switch_bpb, 3):
             add("switch_rule", INFO, f"DESIGN §3 switch rule met: forecast gain {num(lv, 'val/forecast_gain'):.3f} but bpb {vb:.3f} > {lim.switch_bpb}; consider decoder input y_hat + s(t)")
@@ -262,8 +283,22 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
                 if recent > before * (1 - lim.plateau_rel):
                     add("plateau", STOP, f"val bpb best {recent:.4f} over the last {lim.plateau_evals} evals vs {before:.4f} before: <{lim.plateau_rel:.1%} better")
         sw, jl_v = num(lv, "val/jepa_docswap"), num(lv, "val/jepa_loss")
-        if vstep >= lim.docswap_min_step and finite(sw) and finite(jl_v) and sw - jl_v < lim.docswap_margin:
-            add("ignores_document", WARN, f"val loss with another document's prefix {sw:.4f} vs own {jl_v:.4f}: the predictor barely reads the document")
+        # Train-vs-val JEPA shortcut/leak detector (catches z_tau-style target leaks on the very first eval!)
+        if finite(jl_v) and train:
+            near_tr = [num(r, "loss/jepa") for r in train if abs(num(r, "step", -99999) - vstep) <= 20 and finite(num(r, "loss/jepa"))]
+            if near_tr:
+                tr_at_v = sum(near_tr) / len(near_tr)
+                if jl_v - tr_at_v > lim.train_val_jepa_gap_stop:
+                    add("train_val_jepa_leak", STOP, f"val/jepa_loss {jl_v:.4f} >> train loss/jepa {tr_at_v:.4f} (gap {jl_v - tr_at_v:+.4f} > {lim.train_val_jepa_gap_stop}) at step {vstep}: training target shortcut/leak!")
+        if vstep >= lim.docswap_min_step and finite(sw) and finite(jl_v):
+            if vstep >= lim.docswap_stop_step and len(val) >= 2 and all(
+                finite(num(r, "val/jepa_docswap")) and finite(num(r, "val/jepa_loss"))
+                and num(r, "val/jepa_docswap") - num(r, "val/jepa_loss") < lim.docswap_margin
+                for r in val[-2:]
+            ):
+                add("ignores_document", STOP, f"val docSwap {sw:.4f} vs own {jl_v:.4f} (<{lim.docswap_margin} on 2 evals at step {vstep}): predictor ignores the document!")
+            elif sw - jl_v < lim.docswap_margin:
+                add("ignores_document", WARN, f"val loss with another document's prefix {sw:.4f} vs own {jl_v:.4f}: the predictor barely reads the document")
         span = num(lv, "val/span_bpb")
         tr = mean(last_n_vals(train, "dec/bpb_train", 20))
         if finite(span) and tr is not None and tr < span - lim.overfit_bits:
@@ -271,6 +306,13 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
 
     # ---- training-side checks ----------------------------------------------------------------------------------
     if train:
+        # Step 1..20 target-leak guard: a blind fresh cosine JEPA starts near 1.0, never <0.70 while copy > 0.80
+        early = [r for r in train if num(r, "step", 99999) <= lim.init_leak_max_step]
+        if early and first_step <= lim.init_leak_max_step:
+            ejl = mean([num(r, "loss/jepa") for r in early])
+            ecl = mean([num(r, "diag/copy_loss") for r in early])
+            if ejl is not None and ecl is not None and ejl < lim.init_leak_loss and ecl > lim.init_leak_copy_min:
+                add("init_target_leak", STOP, f"initial train loss/jepa {ejl:.4f} < {lim.init_leak_loss} (copy {ecl:.4f}) at step <= {lim.init_leak_max_step}: target shortcut/leak!")
         jl = mean(last_n_vals(train, "loss/jepa", 20))
         cl = mean(last_n_vals(train, "diag/copy_loss", 20))
         if jl is not None and cl is not None and jl < lim.trivial_loss and cl < lim.trivial_loss and step >= lim.collapse_min_step:
@@ -323,6 +365,47 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
         gn = last_n_vals(train, "opt/grad_norm", 10)
         if sum(1 for g in gn if g > lim.grad_warn) >= 5:
             add("grad_spikes", WARN, f"grad norm > {lim.grad_warn} in {sum(1 for g in gn if g > lim.grad_warn)} of the last 10 logs")
+        if step >= lim.grad_starved_min_step and len(gn) >= 10:
+            gn_m = sum(gn) / len(gn)
+            if gn_m < lim.grad_starved_thresh and jl is not None and jl > lim.grad_starved_loss_min:
+                add("grad_starved", WARN, f"mean grad norm {gn_m:.3f} < {lim.grad_starved_thresh} while loss/jepa={jl:.4f}: encoder may be starved of gradient")
+        # Early JEPA flatline detector (catches stalled loss within 300 steps after warmup, immune to EMA target drift!)
+        if step >= lim.jepa_flatline_min_step and len(late) >= lim.jepa_flatline_logs:
+            wrows = late[-lim.jepa_flatline_logs:]
+            win = [num(r, "loss/jepa") for r in wrows if finite(num(r, "loss/jepa"))]
+            mwin = [num(r, "diag/copy_loss") - num(r, "loss/jepa") for r in wrows if finite(num(r, "diag/copy_loss")) and finite(num(r, "loss/jepa"))]
+            if len(win) >= 10:
+                head_m = sum(win[:5]) / 5.0
+                tail_m = sum(win[-5:]) / 5.0
+                margin_stalled = (len(mwin) < 10) or ((sum(mwin[-5:]) / 5.0) - (sum(mwin[:5]) / 5.0) < lim.jepa_flatline_delta)
+                val_stalled = (len(val) < 2) or (
+                    finite(num(val[-2], "val/jepa_loss")) and finite(num(val[-1], "val/jepa_loss"))
+                    and num(val[-2], "val/jepa_loss") - num(val[-1], "val/jepa_loss") < lim.jepa_flatline_delta
+                )
+                val_still_high = (not val) or (num(val[-1], "val/jepa_loss", 1.0) > lim.jepa_flatline_loss_floor)
+                if tail_m > lim.jepa_flatline_loss_floor and val_still_high and (head_m - tail_m) < lim.jepa_flatline_delta and margin_stalled and val_stalled:
+                    add("jepa_flatline", WARN, f"JEPA loss flatlined over last {lim.jepa_flatline_logs * lim.log_interval} steps ({head_m:.4f} -> {tail_m:.4f})")
+        # Selective BPB calibration check: sel_bpb should not be worse than full dec_bpb once warmed
+        if step >= lim.sel_bpb_inv_min_step:
+            sb = last_n_vals(train, "dec/sel_bpb_train", 10)
+            fb = last_n_vals(train, "dec/bpb_train", 10)
+            if len(sb) >= 10 and len(fb) >= 10:
+                sbm, fbm = sum(sb) / len(sb), sum(fb) / len(fb)
+                if sbm > fbm + lim.sel_bpb_inv_margin:
+                    add("sel_bpb_inverted", WARN, f"selective BPB {sbm:.3f} > full dec BPB {fbm:.3f} (+{sbm - fbm:.3f}): confidence calibration inverted")
+        # Throughput regression detector (thermal throttle / power drop / kernel slowdown)
+        gms = [num(r, "perf/gpu_ms_total") for r in train if finite(num(r, "perf/gpu_ms_total")) and num(r, "perf/gpu_ms_total") > 0]
+        if len(gms) >= 15:
+            med_ms = sorted(gms)[len(gms) // 2]
+            rec_ms = sum(gms[-5:]) / 5.0
+            if rec_ms > med_ms * lim.throughput_drop_ratio:
+                add("throughput_drop", WARN, f"recent gpu_ms_total {rec_ms:.0f} ms > {lim.throughput_drop_ratio:.2f}x median {med_ms:.0f} ms")
+        # Dataset exhaustion alert: warn at 80% of streamed train file so we stream more before repeating data!
+        smb = num(train[-1], "data/stream_mb")
+        if finite(smb) and smb > 0:
+            consumed_mb = (step * lim.bytes_per_step) / (1024.0 * 1024.0)
+            if consumed_mb >= smb * lim.data_epoch_warn_frac:
+                add("stream_more_data", WARN, f"consumed ~{consumed_mb:.0f} MB / {smb:.0f} MB ({consumed_mb / smb:.0%}) of train_bin: stream more FineWeb data before repeating!")
         if num(train[-1], "opt/lr_muon", 1.0) == 0 or num(train[-1], "cfg/lr_mult", 1.0) == 0:
             add("lr_zero", WARN, "learning rate is 0")
         vr = num(train[-1], "sys/vram_used_gb")
@@ -590,6 +673,7 @@ def synth(n_steps=20000, **over):
         r = {
             "step": s, "loss/jepa": 0.30 - 0.15 * p, "diag/copy_loss": 0.45, "diag/gap_n128": 0.10 + 0.05 * p,
             "diag/gap_n512": 0.12, "diag/pairs_valid_frac": 0.85, "dec/bpb_train": 2.5 - 1.2 * p,
+            "dec/sel_bpb_train": 2.3 - 1.2 * p, "perf/gpu_ms_total": 2000.0, "data/stream_mb": 8192.0,
             "router/compression_ratio": 6.0, "router/trunc_frac_online": 0.0, "opt/grad_norm": 1.5, "opt/nonfinite": 0,
             "opt/jepa_step_ok": 1, "opt/dec_step_ok": 1, "opt/lr_muon": 0.01, "sys/vram_used_gb": 20.0,
             "cfg/dec_grad_weight": 0.0, "cfg/lr_mult": 1.0, "cfg/ema_decay": 0.992,
@@ -645,6 +729,13 @@ def selftest() -> int:
         ("target_drift_ok", {"loss/jepa": lambda s: 0.30 - 0.15 * s / 20000 if s < 19000 else 0.30,
                              "diag/copy_loss": lambda s: 0.45 if s < 19000 else 0.45 + 0.30 - (0.30 - 0.15 * 19000 / 20000)}, None, None),
         ("dec_grad_nonzero", {"cfg/dec_grad_weight": lambda s: 0.1}, "dec_grad_nonzero", None),
+        ("init_target_leak", {"loss/jepa": lambda s: 0.35, "diag/copy_loss": lambda s: 0.98}, "init_target_leak", None),
+        ("train_val_jepa_leak", {"loss/jepa": lambda s: 0.35, "val/jepa_loss": lambda s: 0.98}, "train_val_jepa_leak", None),
+        ("grad_starved", {"opt/grad_norm": lambda s: 0.08, "loss/jepa": lambda s: 0.60, "diag/copy_loss": lambda s: 0.75}, "grad_starved", None),
+        ("jepa_flatline", {"loss/jepa": lambda s: 0.60, "val/jepa_loss": lambda s: 0.61, "diag/copy_loss": lambda s: 0.75}, "jepa_flatline", None),
+        ("sel_bpb_inverted", {"dec/sel_bpb_train": lambda s: 3.0}, "sel_bpb_inverted", None),
+        ("throughput_drop", {"perf/gpu_ms_total": lambda s: 2000.0 if s < 19950 else 2800.0}, "throughput_drop", None),
+        ("stream_more_data", {"data/stream_mb": lambda s: 4096.0}, "stream_more_data", None),
         ("dead", {}, "dead", {"alive": False}),
         ("hung", {}, "hung", {"last_metric_time": 0.0, "now": 5000.0}),
         ("guard_skips", {}, "guard_skips", {"guard_hits": 7}),
