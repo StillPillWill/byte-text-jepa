@@ -11,6 +11,7 @@ Runs:
 """
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -147,7 +148,46 @@ def ensure_data():
     return tr, va
 
 
-def print_summary(metrics_path: Path):
+def make_deterministic_synth():
+    """Generate 100% deterministic, zero-entropy in-context byte sequences (0xFF doc separated).
+    Each document has a unique random cycle of 12 distinct 6-byte tokens (~72 bytes) repeated ~10x (~720 bytes).
+    - Train: 2,000 documents; Val: 500 UNSEEN documents (distinct random cycles).
+    - After ctx_lo=128 bytes (>1.7 cycles), every byte at t+6..32 is 100% uniquely determined by the prefix,
+      while consecutive chunks differ (copying fails!) and different docs differ (collapsing fails!).
+    """
+    sdir = DATA_DIR / "synth_det"
+    sdir.mkdir(parents=True, exist_ok=True)
+    tr = sdir / "synth_train.bin"
+    va = sdir / "synth_val.bin"
+    rng = random.Random(20270102)
+    # 256 distinct readable 6-byte tokens (5 letters + space)
+    alpha = "bcdfghjklmnpqrstvwxyz"
+    vowels = "aeiou"
+    vocab = []
+    seen = set()
+    while len(vocab) < 256:
+        w = (
+            rng.choice(alpha) + rng.choice(vowels) + rng.choice(alpha)
+            + rng.choice(vowels) + rng.choice(alpha) + " "
+        )
+        if w not in seen:
+            seen.add(w)
+            vocab.append(w.encode("ascii"))
+
+    def write_docs(path: Path, n_docs: int):
+        with path.open("wb") as f:
+            for _ in range(n_docs):
+                cycle = rng.sample(vocab, 12)  # 72 bytes per cycle, all 12 words distinct
+                doc = b"".join(cycle) * 10     # 720 bytes (> seq_len 512)
+                f.write(doc + b"\xff")
+
+    write_docs(tr, 2000)
+    write_docs(va, 500)
+    log(f"[SYNTH] Wrote deterministic in-context cycle data: train={tr.stat().st_size/1e6:.2f} MB (2000 docs), val={va.stat().st_size/1e6:.2f} MB (500 unseen docs)")
+    return tr, va
+
+
+def print_summary(metrics_path: Path, title: str = "JEPA PROOF-OF-LIFE SUMMARY (val evals)"):
     if not metrics_path.is_file():
         print("[SUMMARY] No metrics.jsonl produced!")
         return
@@ -167,7 +207,7 @@ def print_summary(metrics_path: Path):
             trains.append(d)
 
     print("\n" + "=" * 108)
-    print("  JEPA PROOF-OF-LIFE SUMMARY (val evals)")
+    print(f"  {title}")
     print("=" * 108)
     hdr = f"{'step':>5} | {'vc_jepa':>7} {'vc_copy':>7} {'vc_swap':>7} {'swapGap':>8} | {'rank':>5} {'xcos':>6} {'std':>5} {'sens':>5} | {'bpb':>5} {'fg':>6} {'abl_yh':>6} {'abl_yt':>6} {'abl_00':>6}"
     print(hdr)
@@ -253,21 +293,50 @@ def main():
         bt_cmd.append("--fp32")
     run(bt_cmd, cwd=str(ZIG_DIR), env=env)
 
-    # 4. Prepare FineWeb-Edu stream
-    print("\n=== [4/5] FineWeb-Edu stream (24 MB train + 4 MB val) ===", flush=True)
-    tr_bin, va_bin = ensure_data()
+    # 4. Step 1 Diagnostic: 400-step 100% deterministic synthetic in-context cycle check (proves internal JEPA health!)
+    mode = os.environ.get("JEPA_MODE", "diag")  # "diag" = fast 400-step synth + 400-step fineweb; "fineweb" = full fineweb
+    if mode in ("diag", "synth"):
+        synth_steps = int(os.environ.get("JEPA_SYNTH_STEPS", "400"))
+        log(f"=== [4/5] Deterministic Synthetic Sanity Check ({synth_steps} steps, unseen 72B-cycle docs) ===")
+        s_tr, s_va = make_deterministic_synth()
+        s_run = Path("/content/t4_synth_run")
+        if s_run.exists():
+            shutil.rmtree(s_run)
+        s_run.mkdir(parents=True, exist_ok=True)
+        s_kv = s_run / "live_config.kv"
+        s_kv.write_text("eval_interval=100\nlog_interval=25\nckpt_interval=999999\nmuon_lr=0.0004\nadamw_lr=0.0004\n")
+        s_metrics = s_run / "metrics.jsonl"
+        s_cmd = [
+            exe, "--preset", "small",
+            "--train-bin", str(s_tr), "--val-bin", str(s_va),
+            "--live-cfg", str(s_kv), "--metrics", str(s_metrics),
+            "--ckpt-dir", str(s_run / "ckpts"),
+            "--steps", str(synth_steps), "--no-gdrive", "--no-auto-resume",
+        ]
+        if not use_bf16:
+            s_cmd.append("--fp32")
+        run_train_live(s_cmd, s_metrics, cwd=str(ZIG_DIR), env=env)
+        print_summary(s_metrics, "DETERMINISTIC SYNTHETIC SANITY CHECK (100% predictable unseen 72B cycles)")
 
-    # 5. 1,500-step --preset small JEPA proof-of-life run
-    steps = int(os.environ.get("JEPA_TEST_STEPS", "1500"))
-    print(f"\n=== [5/5] {steps}-step --preset small JEPA proof-of-life run ===", flush=True)
+    if mode == "synth":
+        log(f"[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min")
+        return
+
+    # 5. FineWeb-Edu run
+    log("=== [5/5] FineWeb-Edu check (with [GNORM] breakdown) ===")
+    tr_bin, va_bin = ensure_data()
+    steps = int(os.environ.get("JEPA_TEST_STEPS", "400" if mode == "diag" else "1500"))
+    log(f"=== Running {steps}-step --preset small on FineWeb-Edu ===")
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     live_kv = RUN_DIR / "live_config.kv"
     live_kv.write_text(
         "eval_interval=100\n"
-        "log_interval=10\n"
+        "log_interval=25\n"
         "ckpt_interval=999999\n"
+        "muon_lr=0.0004\n"
+        "adamw_lr=0.0004\n"
     )
     metrics = RUN_DIR / "metrics.jsonl"
     cmd = [
@@ -286,7 +355,7 @@ def main():
         cmd.append("--fp32")
     run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env)
 
-    print_summary(metrics)
+    print_summary(metrics, "FINEWEB-EDU CHECK (val evals)")
     print(f"\n[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min", flush=True)
 
 

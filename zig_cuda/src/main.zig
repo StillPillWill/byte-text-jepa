@@ -528,6 +528,16 @@ fn lnCos(center: bool, st: cuda.Stream, pred: [*]const f32, tgt: [*]const f32, v
     if (dpred) |dp| cuda.jepa_batch_center(st, dp, valid, dp, scr, @intCast(P), @intCast(D));
 }
 
+fn bufL2Norm(s: cuda.Stream, ptr: [*]const f32, n: usize, d_tmp: [*]f32) f32 {
+    if (n == 0) return 0.0;
+    cuda.memsetZero(d_tmp, @sizeOf(f32), s);
+    cuda.jepa_grad_norm_sq_accum(s, ptr, d_tmp, null, @intCast(n));
+    var h_sq: f32 = 0.0;
+    cuda.memcpyD2H(&h_sq, d_tmp, @sizeOf(f32), s);
+    cuda.sync(s);
+    return @sqrt(@max(0.0, h_sq));
+}
+
 /// Loss statistics layout written by jepa_ln_cos_loss: [sum, count, bucket sums x4, bucket counts x4].
 const LossStats = struct {
     mean: f32 = 0,
@@ -1126,6 +1136,10 @@ pub fn main() !void {
         var trunc_online: usize = 0;
         var trunc_target: usize = 0;
         var router_micro: usize = 0;
+        var gnorm_dpred: f32 = 0.0;
+        var gnorm_ds_jepa: f32 = 0.0;
+        var gnorm_xhat_vic: f32 = 0.0;
+        var gnorm_xhat_tot: f32 = 0.0;
 
         const collect_metrics = ((step + 1) == 1 or (step + 1) % cfg.log_interval == 0 or (step + 1) == total_steps);
 
@@ -1198,6 +1212,10 @@ pub fn main() !void {
             // in backwardEncoderOnline, together with the decoder's s(t) tap.
             cuda.memsetZero(d_ds_enc, B * K_cap * D * @sizeOf(f32), compute_stream);
             model.backwardPredictor(cublas, compute_stream, d_hp, d_pred_inv, pr.ctx_row, pr.valid, R_pred, K_cap, Lp, T_tgt, d_ds_enc);
+            if (collect_metrics and micro_i == 0) {
+                gnorm_dpred = bufL2Norm(compute_stream, d_dpred, P * D, d_grad_norm_sq);
+                gnorm_ds_jepa = bufL2Norm(compute_stream, d_ds_enc, B * K_cap * D, d_grad_norm_sq);
+            }
             // D13 (revised 2027-01-02): Document-Queue VICReg on gain-free online states x_hat.
             // Samples 1 chunk per document (B live rows) + stop-grad FIFO queue of Q_DOC past documents so variance
             // & covariance are enforced strictly across DIFFERENT documents (zero within-document noise tax!).
@@ -1214,6 +1232,9 @@ pub fn main() !void {
             // (avoids the 33x whitening blowup of linear N/B that overpowered JEPA after step 500!).
             const live_scale: f32 = @sqrt(@as(f32, @floatFromInt(n_doc_total)) / @as(f32, @floatFromInt(B)));
             cuda.jepa_scatter_add_rows(compute_stream, d_doc_grad, d_doc_rows, d_doc_valid, d_xhat_grad, @intCast(B), @intCast(D), live_scale);
+            if (collect_metrics and micro_i == 0) {
+                gnorm_xhat_vic = bufL2Norm(compute_stream, d_xhat_grad, B * K_cap * D, d_grad_norm_sq);
+            }
             // Push current batch's B document states into the stop-grad FIFO ring buffer (exact multiple of B).
             cuda.memcpyD2D(d_doc_buf + (B + doc_q_head) * D, d_doc_buf, B * D * @sizeOf(f32), compute_stream);
             cuda.memcpyD2D(d_doc_mask + (B + doc_q_head), d_doc_valid, B, compute_stream);
@@ -1222,6 +1243,9 @@ pub fn main() !void {
             // Light shared-vector guard across documents at each chunk position (belt-and-suspenders against clocks).
             if (cfg.posmean_weight > 0.0) {
                 cuda.jepa_posmean_penalty(compute_stream, d_xhat, ob.valid, d_xhat_grad, d_pm, @intCast(B), @intCast(K_cap), @intCast(D), cfg.posmean_weight * micro_scale, cfg.posmean_tau);
+            }
+            if (collect_metrics and micro_i == 0) {
+                gnorm_xhat_tot = bufL2Norm(compute_stream, d_xhat_grad, B * K_cap * D, d_grad_norm_sq);
             }
 
             if (timed) cuda.eventRecord(ph_ev[micro_i][3], compute_stream);
@@ -1290,6 +1314,18 @@ pub fn main() !void {
         const ema_lo: f32 = @min(0.996, cfg.ema_decay);
         const ema_sched: f32 = ema_lo + (cfg.ema_decay - ema_lo) * (0.5 * (1.0 - @cos(std.math.pi * ema_prog)));
         const ema_decay_now: f32 = @min(ema_sched, (8.0 + s_f) / (10.0 + s_f));
+        var gnorm_w_enc: f32 = 0.0;
+        var gnorm_w_pred: f32 = 0.0;
+        if (collect_metrics) {
+            const g_base: [*]const f32 = @ptrCast(@alignCast(model.g_arena.base));
+            const enc_end_floats = if (cfg.enc_layers < cfg.num_layers)
+                (@intFromPtr(model.layers[cfg.enc_layers].norm1.dw) - @intFromPtr(model.g_arena.base)) / @sizeOf(f32)
+            else
+                model.weightFloats();
+            const tot_floats = model.weightFloats();
+            gnorm_w_enc = bufL2Norm(compute_stream, g_base, enc_end_floats, d_grad_norm_sq);
+            gnorm_w_pred = if (tot_floats > enc_end_floats) bufL2Norm(compute_stream, g_base + enc_end_floats, tot_floats - enc_end_floats, d_grad_norm_sq) else 0.0;
+        }
         const jepa_ok = model.clipAndStepAll(cublas, compute_stream, d_grad_norm_sq, d_nonfinite, d_scratch, lr_muon, lr_adamw, mom, step1, ema_decay_now, cfg.pred_lr_mult);
         // Decoder uses RMS-matched Cautious NorMuon (lr=1e-3 -> ~2e-4 RMS update, matching old Muon 0.005).
         const dec_lr_m = SD.scheduledLr(dec_age, 1e-3);
@@ -1344,6 +1380,10 @@ pub fn main() !void {
             const pm_pen = h_pm[0] / @as(f32, @floatFromInt(cfg.grad_accum));
             const pm_msq: f32 = if (h_pm[2] > 0) h_pm[1] / h_pm[2] else 0;
             std.debug.print("[SHVEC] step {d} | shared-vector |m_k|^2/D={d:.4} (tau {d:.2}) penalty={d:.5} w={d:.2}\n", .{ step + 1, pm_msq, cfg.posmean_tau, pm_pen, cfg.posmean_weight });
+            const vic_over_jepa = if (gnorm_ds_jepa > 1e-12) gnorm_xhat_tot / gnorm_ds_jepa else 0.0;
+            std.debug.print("[GNORM] step {d} | dpred={e:.2} ds_jepa={e:.2} xhat_vic={e:.2} xhat_tot={e:.2} (reg/jepa={d:.2}x) | w_enc={e:.2} w_pred={e:.2}\n", .{
+                step + 1, gnorm_dpred, gnorm_ds_jepa, gnorm_xhat_vic, gnorm_xhat_tot, vic_over_jepa, gnorm_w_enc, gnorm_w_pred,
+            });
             const dec_bpb: f32 = if (dec_bytes > 0) @floatCast(dec_nats / dec_bytes / std.math.ln2) else 0;
             const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
 
