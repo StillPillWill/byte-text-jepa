@@ -1,9 +1,9 @@
 {
-  "job_id": "job_013_v18_gate4_multihorizon_n160_fw2500",
+  "job_id": "job_014_v181_multiscale_pool_n160_fw2500",
   "action": "run",
   "script": "zig_cuda/tests/colab_job.py",
   "metrics_path": "/content/t4_run/metrics.jsonl",
-  "description": "Gate 4 Multi-Horizon Scaling verification on winning v18 architecture: widen n_max 5x (6..160 bytes, testing BOTH n128 and n256 buckets!), next4 cap 0.45->0.28, lr=7e-4, pred_lr_mult=3.0, tgt_pool=4, dec_h=8, 2500 steps FineWeb-Edu",
+  "description": "v18.1 Gate 4 Multi-Horizon Scaling: Horizon-Proportional Target Pooling W(n)=clamp(round(n/8),4,32) on n=6..160B (near=4c phrase, far=8..20c sentence/paragraph; copy matches backward <= t!), next4 cap 0.45->0.28, lr=7e-4, pred=3.0x, 2500 steps FineWeb-Edu",
   "env": {
     "JEPA_MODE": "fineweb",
     "JEPA_TEST_STEPS": "2500",

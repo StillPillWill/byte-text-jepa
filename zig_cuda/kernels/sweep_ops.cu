@@ -688,24 +688,31 @@ extern "C" JEPA_API void jepa_add_bias_bwd(jepa_stream_t stream, const float* do
     k_add_bias_bwd<<<(C + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dout, dbias, R, C);
 }
 
-/* Span-pooled targets. Measured on v11 EMA states: a single chunk's state is ~99% that chunk's local content
- * (centred same-document cosine 0.008 at 192 B), so a one-chunk target is mostly unpredictable detail. Averaging the
- * states of W consecutive chunks of the same document shrinks the local part ~W-fold and keeps what persists.
- * dir = +1: chunks k .. k+W-1 (targets, from the first chunk at/after t+n); dir = -1: chunks k-W+1 .. k (copy
- * baseline, the past only). Chunks that are invalid or in another document (separator count differs) are skipped.
- * Rows with valid[p] == 0 are zeroed. */
+/* Span-pooled targets (v18.1: Horizon-Proportional Multi-Scale Pooling).
+ * Near horizons (n <= 32B) pool W = tgt_pool (4 chunks ~24B, phrase-scale).
+ * Far horizons (n = 64..256+B) smoothly widen W_eff = clamp(round(n / 8), W, 32) chunks so distant targets
+ * average out unpredictable word-order phase jitter while preserving sentence/paragraph semantics!
+ * dir = +1: chunks k .. k+W_eff-1 (targets, strictly >= t+n); dir = -1: chunks k-W_eff+1 .. k (copy baseline, <= t).
+ * Chunks that are invalid or in another document (separator count differs) are skipped. */
 __global__ void k_pool_gather(const float* __restrict__ src, const int32_t* __restrict__ row, const uint8_t* __restrict__ valid,
                               const uint8_t* __restrict__ ch_valid, const int32_t* __restrict__ ends,
-                              const int32_t* __restrict__ sepcnt, float* __restrict__ dst, int K, int L, int D, int W, int dir) {
+                              const int32_t* __restrict__ sepcnt, const float* __restrict__ pair_n,
+                              float* __restrict__ dst, int K, int L, int D, int W, int dir) {
     const int p = blockIdx.x;
     float* o = dst + (size_t)p * D;
     if (!valid[p]) { for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = 0.0f; return; }
     const int r = row[p], b = r / K, k = r % K;
     auto docof = [&](int rr) { int e = ends[rr]; e = e < 0 ? 0 : (e >= L ? L - 1 : e); return sepcnt[(size_t)b * L + e]; };
     const int d0 = docof(r);
+    int W_eff = W;
+    if (pair_n != nullptr) {
+        int wn = (int)lrintf(pair_n[p] * 0.125f);
+        if (wn > W_eff) W_eff = wn;
+        if (W_eff > 32) W_eff = 32;
+    }
     int cnt = 0;
     for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = 0.0f;
-    for (int j = 0; j < W; ++j) {
+    for (int j = 0; j < W_eff; ++j) {
         const int kk = k + dir * j;
         if (kk < 0 || kk >= K) break;
         const int rr = b * K + kk;
@@ -718,10 +725,10 @@ __global__ void k_pool_gather(const float* __restrict__ src, const int32_t* __re
 }
 
 extern "C" JEPA_API void jepa_pool_gather(jepa_stream_t stream, const float* src, const int32_t* row, const uint8_t* valid,
-                                          const uint8_t* ch_valid, const int32_t* ends, const int32_t* sepcnt, float* dst,
-                                          int P, int K, int L, int D, int W, int dir) {
+                                          const uint8_t* ch_valid, const int32_t* ends, const int32_t* sepcnt, const float* pair_n,
+                                          float* dst, int P, int K, int L, int D, int W, int dir) {
     if (P <= 0) return;
-    k_pool_gather<<<P, 256, 0, (cudaStream_t)stream>>>(src, row, valid, ch_valid, ends, sepcnt, dst, K, L, D, W < 1 ? 1 : W, dir);
+    k_pool_gather<<<P, 256, 0, (cudaStream_t)stream>>>(src, row, valid, ch_valid, ends, sepcnt, pair_n, dst, K, L, D, W < 1 ? 1 : W, dir);
 }
 
 /* Batch centring for the JEPA loss (BYOL/SimSiam-style batch statistics). out[p] = x[p] - mean over valid rows of x,

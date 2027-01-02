@@ -651,6 +651,26 @@ int main() {
         cudaFree(dhb); cudaFree(ddp); cudaFree(dpacked); cudaFree(ddhb); cudaFree(dends); cudaFree(dval);
     }
 
+    // 15. Test v18.1 Horizon-Proportional Multi-Scale Target Pooling (jepa_pool_gather with pair_n)
+    {
+        const int B = 1, K = 10, L = 10, D = 2, P = 2;
+        std::vector<float> hsrc(K * D);
+        for (int k = 0; k < K; ++k) { hsrc[k * D + 0] = (float)k; hsrc[k * D + 1] = 1.0f; }
+        std::vector<int32_t> hends = { 0,1,2,3,4,5,6,7,8,9 }, hsep(L, 0), hrow = { 0, 0 };
+        std::vector<uint8_t> hchv(K, 1), hv(P, 1);
+        std::vector<float> hn = { 16.0f, 64.0f }; // n=16 -> W_eff=4 (mean 0..3 = 1.5); n=64 -> W_eff=8 (mean 0..7 = 3.5)
+        float *dsrc = up(hsrc), *dn = up(hn), *ddst;
+        int32_t *dends = up(hends), *dsep = up(hsep), *drow = up(hrow);
+        uint8_t *dchv = up(hchv), *dv = up(hv);
+        cudaMalloc(&ddst, P * D * 4);
+        jepa_pool_gather(0, dsrc, drow, dv, dchv, dends, dsep, dn, ddst, P, K, L, D, 4, 1);
+        auto hdst = down(ddst, P * D);
+        bool ok = (fabsf(hdst[0] - 1.5f) < 1e-5f && fabsf(hdst[2] - 3.5f) < 1e-5f);
+        printf("  v18.1 horizon-proportional pool check: n16=%.2f(exp 1.50) n64=%.2f(exp 3.50) %s\n", hdst[0], hdst[2], ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(dsrc); cudaFree(dn); cudaFree(ddst); cudaFree(dends); cudaFree(dsep); cudaFree(drow); cudaFree(dchv); cudaFree(dv);
+    }
+
     cudaError_t e = cudaDeviceSynchronize();
     printf("[test_flow] %s\n", (fails || e) ? "FAILED" : "ALL PASSED");
     return (fails || e) ? 1 : 0;

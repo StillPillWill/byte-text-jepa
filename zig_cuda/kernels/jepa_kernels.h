@@ -341,7 +341,7 @@ JEPA_API void jepa_sweep_sample_pairs(
 JEPA_API void jepa_gather_rows(jepa_stream_t stream, const float* src, const int32_t* idx, const uint8_t* valid, float* dst, int P, int D);
 JEPA_API void jepa_scatter_add_rows(jepa_stream_t stream, const float* d_rows, const int32_t* idx, const uint8_t* valid, float* d_dst, int P, int D, float scale);
 JEPA_API void jepa_add_horizon_sin(jepa_stream_t stream, const float* in, const float* n, float* out, int P, int D, float amp);
-JEPA_API void jepa_pool_gather(jepa_stream_t stream, const float* src, const int32_t* row, const uint8_t* valid, const uint8_t* ch_valid, const int32_t* ends, const int32_t* sepcnt, float* dst, int P, int K, int L, int D, int W, int dir);
+JEPA_API void jepa_pool_gather(jepa_stream_t stream, const float* src, const int32_t* row, const uint8_t* valid, const uint8_t* ch_valid, const int32_t* ends, const int32_t* sepcnt, const float* pair_n, float* dst, int P, int K, int L, int D, int W, int dir);
 JEPA_API void jepa_batch_center(jepa_stream_t stream, const float* x, const uint8_t* valid, float* out, float* scratch, int P, int D);
 JEPA_API void jepa_posmean_penalty(jepa_stream_t stream, const float* x, const uint8_t* valid, float* dx,
                                    float* acc, int B, int K, int D, float w, float tau);

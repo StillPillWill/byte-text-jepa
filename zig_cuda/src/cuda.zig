@@ -450,7 +450,7 @@ pub extern "c" fn jepa_sweep_sample_pairs(
 pub extern "c" fn jepa_gather_rows(stream: Stream, src: [*]const f32, idx: [*]const i32, valid: ?[*]const u8, dst: [*]f32, P: c_int, D: c_int) void;
 pub extern "c" fn jepa_scatter_add_rows(stream: Stream, d_rows: [*]const f32, idx: [*]const i32, valid: ?[*]const u8, d_dst: [*]f32, P: c_int, D: c_int, scale: f32) void;
 pub extern "c" fn jepa_add_horizon_sin(stream: Stream, in: [*]const f32, n: [*]const f32, out: [*]f32, P: c_int, D: c_int, amp: f32) void;
-pub extern "c" fn jepa_pool_gather(stream: Stream, src: [*]const f32, row: [*]const i32, valid: [*]const u8, ch_valid: [*]const u8, ends: [*]const i32, sepcnt: [*]const i32, dst: [*]f32, P: c_int, K: c_int, L: c_int, D: c_int, W: c_int, dir: c_int) void;
+pub extern "c" fn jepa_pool_gather(stream: Stream, src: [*]const f32, row: [*]const i32, valid: [*]const u8, ch_valid: [*]const u8, ends: [*]const i32, sepcnt: [*]const i32, pair_n: ?[*]const f32, dst: [*]f32, P: c_int, K: c_int, L: c_int, D: c_int, W: c_int, dir: c_int) void;
 pub extern "c" fn jepa_batch_center(stream: Stream, x: [*]const f32, valid: [*]const u8, out: [*]f32, scratch: [*]f32, P: c_int, D: c_int) void;
 pub extern "c" fn jepa_posmean_penalty(stream: Stream, x: [*]const f32, valid: [*]const u8, dx: ?[*]f32, acc: [*]f32, B: c_int, K: c_int, D: c_int, w: f32, tau: f32) void;
 pub extern "c" fn jepa_vicreg_masked(cublas: CublasHandle, stream: Stream, h: [*]const f32, mask: [*]const u8, dh: ?[*]f32, acc: [*]f32, scratch: [*]f32, N: c_int, D: c_int, var_w: f32, cov_w: f32) void;

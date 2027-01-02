@@ -513,9 +513,9 @@ fn samplePairs(s: cuda.Stream, cfg: cfg_mod.ModelConfig, bytes: [*]const u8, sep
     );
 }
 
-/// Target / copy rows: span-pooled over cfg.tgt_pool chunks (dir +1 forward from the target chunk, -1 backward from t).
-fn gatherPooled(s: cuda.Stream, cfg: cfg_mod.ModelConfig, eb: EncBufs, sepcnt: [*]const i32, row: [*]const i32, valid: [*]const u8, dst: [*]f32, P: usize, K: usize, L: usize, D: usize, dir: c_int) void {
-    cuda.jepa_pool_gather(s, eb.h_out, row, valid, eb.valid, eb.ends, sepcnt, dst, @intCast(P), @intCast(K), @intCast(L), @intCast(D), @intCast(cfg.tgt_pool), dir);
+/// Target / copy rows: horizon-proportional span-pooling over clamp(round(n/8), tgt_pool, 32) chunks (dir +1 forward, -1 backward).
+fn gatherPooled(s: cuda.Stream, cfg: cfg_mod.ModelConfig, eb: EncBufs, sepcnt: [*]const i32, row: [*]const i32, valid: [*]const u8, pair_n: ?[*]const f32, dst: [*]f32, P: usize, K: usize, L: usize, D: usize, dir: c_int) void {
+    cuda.jepa_pool_gather(s, eb.h_out, row, valid, eb.valid, eb.ends, sepcnt, pair_n, dst, @intCast(P), @intCast(K), @intCast(L), @intCast(D), @intCast(cfg.tgt_pool), dir);
 }
 
 /// 1 - cos(LN(pred), LN(tgt)), optionally batch-centred: pred and tgt minus their mean over valid pairs, and the
@@ -1326,13 +1326,13 @@ pub fn main() !void {
 
             // --- C. Swept pairs (D8/P5/D10) + Pure Blind JEPA 1 - cos(LN(y_hat), LN(y)) regression (ZERO z_tau!) ---
             samplePairs(compute_stream, cfg, d_bytes[cur], d_sepcnt, ob, eb, pr, B, K_cap, L, rand.int(u32));
-            gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.valid, d_y_tgt, P, K_cap, L, D, 1);
+            gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.valid, pr.n, d_y_tgt, P, K_cap, L, D, 1);
             // D16: predictor sees ONLY prefix states s_1..s_k and blank horizon query q(n). ZERO target info!
             model.predictorForward(cublas, compute_stream, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, null, null, R_pred, K_cap, Lp, T_tgt, true, d_pred_h, d_pred_inv, d_qrow, d_qvalid, pb_main.out);
             lnCos(cfg.loss_center > 0.5, compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, d_dpred, d_jstats, pr.valid_count, micro_scale, P, D, d_pc, d_tc, d_bc_scr);
             if (collect_metrics) {
                 // Copy baseline: how well y(t) itself would score as the prediction of y(t+n). Metrics only.
-                gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.copy_row, pr.copy_valid, d_y_copy, P, K_cap, L, D, -1);
+                gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.copy_row, pr.copy_valid, pr.n, d_y_copy, P, K_cap, L, D, -1);
                 lnCos(cfg.loss_center > 0.5, compute_stream, d_y_copy, d_y_tgt, pr.copy_valid, pr.n, null, d_cstats, pr.valid_count, 0.0, P, D, d_pc, d_tc, d_bc_scr);
             }
             if (diag_now) {
@@ -1685,9 +1685,9 @@ pub fn main() !void {
             cuda.memsetZero(d_cstats, 10 * @sizeOf(f32), compute_stream);
             samplePairs(compute_stream, cfg, d_val_bytes, d_sepcnt, ob, eb, pr, B, K_cap, L, 0x5EED5EED);
             predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, R_pred, T_tgt, Lp, B, K_cap, pb_main.out);
-            gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.valid, d_y_tgt, P, K_cap, L, D, 1);
+            gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.valid, pr.n, d_y_tgt, P, K_cap, L, D, 1);
             cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, null, d_jstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
-            gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.copy_row, pr.copy_valid, d_y_copy, P, K_cap, L, D, -1);
+            gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.copy_row, pr.copy_valid, pr.n, d_y_copy, P, K_cap, L, D, -1);
             cuda.jepa_ln_cos_loss(compute_stream, d_y_copy, d_y_tgt, pr.copy_valid, pr.n, null, d_cstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
             const vjs = LossStats.fromRaw(readStats10(d_jstats, compute_stream));
             const vcs = LossStats.fromRaw(readStats10(d_cstats, compute_stream));
@@ -1800,7 +1800,7 @@ pub fn main() !void {
                 if (off < n_dg) {
                     cuda.memcpyH2D(pr.tgt_row, h_dg_row.ptr + off, nr * @sizeOf(i32), compute_stream);
                     cuda.memcpyH2D(pr.copy_valid, h_dg_valid.ptr + off, nr, compute_stream);
-                    gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.copy_valid, pb_main.out, nr, K_cap, L, D, 1);
+                    gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.copy_valid, null, pb_main.out, nr, K_cap, L, D, 1);
                     cuda.jepa_gather_span_bytes(compute_stream, d_val_bytes, pr.c_b, pr.c_end, pr.c_span, pr.copy_valid, d_dec_tgt, d_dec_mask, @intCast(nr), @intCast(L), @intCast(SD.SPAN));
                     const sd: u32 = 0xD1A60001 ^ @as(u32, @intCast(off));
                     const ins = [5][2][*]const f32{
