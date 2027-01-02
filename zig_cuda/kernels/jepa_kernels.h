@@ -125,6 +125,7 @@ JEPA_API void jepa_swiglu_bwd_bf16(jepa_stream_t stream, const float* dout, cons
 JEPA_API void jepa_qkv_split_l2norm_bhl(jepa_stream_t stream, const float* qkv, float* q_raw, float* k_raw, float* q_norm, float* k_norm, float* v_bhl, int B, int L, int H, float eps);
 JEPA_API void jepa_l2norm_qkv_merge_bhl(jepa_stream_t stream, const float* dq_norm, const float* dk_norm, const float* dv_bhl, const float* q_raw, const float* k_raw, float* dqkv, int B, int L, int H, float eps);
 JEPA_API void jepa_count_gt_i32(jepa_stream_t stream, const int32_t* arr, int n, int32_t thresh, int32_t* acc);
+JEPA_API void jepa_dfm_sel_bpb(jepa_stream_t stream, const float* logits, const uint8_t* tgt, const uint8_t* loss_mask, float emit_eps, float* out_2f, int R, int span);
 JEPA_API void jepa_head_rmsnorm_silu_fwd_bf16out(jepa_stream_t stream, const float* o_bhl, const float* z_blh, const float* nw, uint16_t* out_blh, int B, int L, int H, float eps);
 JEPA_API void jepa_ema_update(jepa_stream_t stream, float* ema, const float* src, int n, float decay);
 JEPA_API void jepa_qkv_split_bhl(jepa_stream_t stream, const float* qkv, float* q, float* k, float* v, int B, int L, int H);

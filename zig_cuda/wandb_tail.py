@@ -98,12 +98,12 @@ def main() -> None:
                         # Strictly 6 core metrics in top-level `0_key/` tab (train stats every 10 steps + blind forecast)
                         if "dec/bpb_train" in rec:
                             rec["0_key/dec_bpb"] = rec["dec/bpb_train"]
+                        if "dec/sel_bpb_train" in rec:
+                            rec["0_key/sel_bpb"] = rec["dec/sel_bpb_train"]
                         if "loss/jepa" in rec:
                             rec["0_key/jepa_loss"] = rec["loss/jepa"]
                         if "diag/gap_n128" in rec:
                             rec["0_key/jepa_gap_n128"] = rec["diag/gap_n128"]
-                        if "diag/gap_n512" in rec:
-                            rec["0_key/jepa_gap_n512"] = rec["diag/gap_n512"]
                         if "val/forecast_gain" in rec:
                             rec["0_key/val_forecast_gain"] = rec["val/forecast_gain"]
                         if "val/jepa_loss" in rec:

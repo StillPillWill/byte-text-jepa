@@ -112,6 +112,7 @@ pub extern "c" fn jepa_swiglu_bwd_bf16(stream: Stream, dout: [*]const f32, gate:
 pub extern "c" fn jepa_qkv_split_l2norm_bhl(stream: Stream, qkv: [*]const f32, q_raw: [*]f32, k_raw: [*]f32, q_norm: [*]f32, k_norm: [*]f32, v_bhl: [*]f32, B: c_int, L: c_int, H: c_int, eps: f32) void;
 pub extern "c" fn jepa_l2norm_qkv_merge_bhl(stream: Stream, dq_norm: [*]const f32, dk_norm: [*]const f32, dv_bhl: [*]const f32, q_raw: [*]const f32, k_raw: [*]const f32, dqkv: [*]f32, B: c_int, L: c_int, H: c_int, eps: f32) void;
 pub extern "c" fn jepa_count_gt_i32(stream: Stream, arr: [*]const i32, n: c_int, thresh: i32, acc: [*]i32) void;
+pub extern "c" fn jepa_dfm_sel_bpb(stream: Stream, logits: [*]const f32, tgt: [*]const u8, loss_mask: [*]const u8, emit_eps: f32, out_2f: [*]f32, R: c_int, span: c_int) void;
 pub extern "c" fn jepa_head_rmsnorm_silu_fwd_bf16out(stream: Stream, o_bhl: [*]const f32, z_blh: [*]const f32, nw: [*]const f32, out_blh: [*]u16, B: c_int, L: c_int, H: c_int, eps: f32) void;
 pub extern "c" fn jepa_ema_update(stream: Stream, ema: [*]f32, src: [*]const f32, n: c_int, decay: f32) void;
 pub extern "c" fn jepa_qkv_split_bhl(stream: Stream, qkv: [*]const f32, q: [*]f32, k: [*]f32, v: [*]f32, B: c_int, L: c_int, H: c_int) void;

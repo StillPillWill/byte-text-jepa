@@ -959,3 +959,75 @@ extern "C" JEPA_API void jepa_count_gt_i32(jepa_stream_t stream, const int32_t* 
     if (n <= 0) return;
     k_count_gt_i32<<<1, 64, 0, (cudaStream_t)stream>>>(arr, n, thresh, acc);
 }
+
+/* P4 Selective BPB over strictly masked ([MASK]=256) bytes: emits longest masked prefix with sum(1 - p_max) <= emit_eps */
+__global__ void k_dfm_sel_bpb(
+    const float* __restrict__ logits, const uint8_t* __restrict__ tgt,
+    const uint8_t* __restrict__ loss_mask, float emit_eps,
+    float* __restrict__ out_2f, int span
+) {
+    __shared__ float s_buf[8];
+    __shared__ int s_stop;
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    float doubt = 0.0f, nats = 0.0f;
+    int emitted = 0;
+    if (tid == 0) s_stop = 0;
+    __syncthreads();
+    for (int j = 0; j < span; ++j) {
+        const int pos = r * span + j;
+        if (loss_mask[pos] == 0) continue;
+        const float* lg = logits + (size_t)pos * 256;
+        const float v = lg[tid];
+        float vm = sw_warp_max(v);
+        if (lane == 0) s_buf[wid] = vm;
+        __syncthreads();
+        if (wid == 0) {
+            float m = (lane < 8) ? s_buf[lane] : -1e30f;
+            m = sw_warp_max(m);
+            if (lane == 0) s_buf[0] = m;
+        }
+        __syncthreads();
+        const float mx = s_buf[0];
+        __syncthreads();
+        const float ex = expf(v - mx);
+        float es = sw_warp_sum(ex);
+        if (lane == 0) s_buf[wid] = es;
+        __syncthreads();
+        if (wid == 0) {
+            float s = (lane < 8) ? s_buf[lane] : 0.0f;
+            s = sw_warp_sum(s);
+            if (lane == 0) s_buf[0] = s;
+        }
+        __syncthreads();
+        const float sum_exp = fmaxf(s_buf[0], 1e-12f);
+        if (tid == 0) {
+            const float p_max = 1.0f / sum_exp;
+            const float d_j = 1.0f - p_max;
+            if (emitted > 0 && doubt + d_j > emit_eps) {
+                s_stop = 1;
+            } else {
+                const int tb = (int)tgt[pos];
+                const float ce = logf(sum_exp) - (lg[tb] - mx);
+                doubt += d_j;
+                nats += ce;
+                emitted += 1;
+            }
+        }
+        __syncthreads();
+        if (s_stop) break;
+    }
+    if (tid == 0 && emitted > 0) {
+        atomicAdd(&out_2f[0], nats);
+        atomicAdd(&out_2f[1], (float)emitted);
+    }
+}
+
+extern "C" JEPA_API void jepa_dfm_sel_bpb(
+    jepa_stream_t stream, const float* logits, const uint8_t* tgt,
+    const uint8_t* loss_mask, float emit_eps, float* out_2f, int R, int span
+) {
+    if (R <= 0) return;
+    k_dfm_sel_bpb<<<R, 256, 0, (cudaStream_t)stream>>>(logits, tgt, loss_mask, emit_eps, out_2f, span);
+}

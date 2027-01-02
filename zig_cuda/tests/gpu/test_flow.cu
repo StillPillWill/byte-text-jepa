@@ -399,6 +399,31 @@ int main() {
         cudaFree(darr); cudaFree(dacc);
     }
 
+    // 8. Test jepa_dfm_sel_bpb exact P4 selective emission BPB
+    {
+        const int R = 2, SPAN = 4;
+        // Row 0: pos 0 unmasked (skip), pos 1 confident (p_max~0.99 -> doubt 0.01), pos 2 confident (p_max~0.99 -> doubt 0.02), pos 3 uniform (p_max=1/256 -> doubt ~0.996 > 0.5 -> stop!)
+        std::vector<float> hlg(R * SPAN * 256, 0.0f);
+        std::vector<uint8_t> htgt(R * SPAN, 7), hlmask(R * SPAN, 1);
+        hlmask[0] = 0; // unmasked: must be skipped
+        hlg[(0 * SPAN + 1) * 256 + 7] = 10.0f; // very confident & right -> CE ~ 0.011
+        hlg[(0 * SPAN + 2) * 256 + 7] = 10.0f; // very confident & right -> CE ~ 0.011
+        // pos 3 stays uniform (all 0) -> p_max = 1/256 -> doubt = 0.996 -> skipped by emit_eps=0.5!
+        // Row 1: all uniform -> must still emit at least 1 byte (pos 0, CE = ln(256) = 5.545)
+        float *dlg = up(hlg), *dout;
+        uint8_t *dtgt = up(htgt), *dlm = up(hlmask);
+        cudaMalloc(&dout, 8); cudaMemset(dout, 0, 8);
+        jepa_dfm_sel_bpb(0, dlg, dtgt, dlm, 0.5f, dout, R, SPAN);
+        auto ho = down(dout, 2);
+        // Expected: row 0 emits 2 bytes (pos 1,2, each CE = log(255 + exp(10)) - 10 = 0.0115), row 1 emits 1 byte (CE = log(256) = 5.5452)
+        float exp_emitted = 3.0f;
+        float exp_nats = 2.0f * (logf(255.0f + expf(10.0f)) - 10.0f) + logf(256.0f);
+        bool ok = (fabsf(ho[1] - exp_emitted) < 1e-4f && fabsf(ho[0] - exp_nats) < 1e-4f);
+        printf("  dfm_sel_bpb check: emitted=%.0f (exp 3) nats=%.4f (exp %.4f) %s\n", ho[1], ho[0], exp_nats, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(dlg); cudaFree(dtgt); cudaFree(dlm); cudaFree(dout);
+    }
+
     cudaError_t e = cudaDeviceSynchronize();
     printf("[test_flow] %s\n", (fails || e) ? "FAILED" : "ALL PASSED");
     return (fails || e) ? 1 : 0;

@@ -960,6 +960,7 @@ pub fn main() !void {
     const d_grad_norm_sq = io_arena.alloc(f32, 1);
     const d_nonfinite = io_arena.alloc(i32, 1);
     const d_trunc_acc = io_arena.alloc(i32, 2); // [online, target] truncation count accumulated async on GPU
+    const d_sel_bpb = io_arena.alloc(f32, 2); // [nats, emitted_bytes] for P4 selective BPB on metric steps
 
     const max_dim = @max(3 * D, d_ff);
     const muon_scratch_len = 6 * max_dim * max_dim + 1024;
@@ -1083,6 +1084,7 @@ pub fn main() !void {
         cuda.memsetZero(d_vic, 4 * @sizeOf(f32), compute_stream);
         cuda.memsetZero(d_cstats, 10 * @sizeOf(f32), compute_stream);
         cuda.memsetZero(d_trunc_acc, 2 * @sizeOf(i32), compute_stream);
+        cuda.memsetZero(d_sel_bpb, 2 * @sizeOf(f32), compute_stream);
         const micro_scale: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum));
         const dec_age = dec_start_step + (step - start_step);
         const dec_gw = cfg.dec_grad_weight; // D11: no ramp, no clamp
@@ -1185,6 +1187,7 @@ pub fn main() !void {
             if (collect_metrics) {
                 dec_nats += dres.nats;
                 dec_bytes += dres.count;
+                cuda.jepa_dfm_sel_bpb(compute_stream, sdec.d_logits, d_dec_tgt, sdec.d_loss_mask, cfg.emit_eps, d_sel_bpb, @intCast(R_train), @intCast(SD.SPAN));
             }
             if (want_dy) {
                 // D11: the decoder's gradient reaches the predictor and encoder only through this knob.
@@ -1288,15 +1291,18 @@ pub fn main() !void {
             var gn2: f32 = 0;
             var nf: i32 = 0;
             var h_trunc: [2]i32 = .{ 0, 0 };
+            var h_sel: [2]f32 = .{ 0, 0 };
             cuda.memcpyD2H(&h_rat, d_ratio_loss, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&gn2, d_grad_norm_sq, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&nf, d_nonfinite, @sizeOf(i32), compute_stream);
             cuda.memcpyD2H(&h_trunc, d_trunc_acc, 2 * @sizeOf(i32), compute_stream);
+            cuda.memcpyD2H(&h_sel, d_sel_bpb, 2 * @sizeOf(f32), compute_stream);
             // raw_counts: chunks the router emitted before the K_cap clamp (counts is clamped -> hid overflow).
             cuda.memcpyD2H(h_counts.ptr, ob.raw_counts, B * @sizeOf(i32), compute_stream);
             cuda.sync(compute_stream);
             trunc_online = @intCast(@max(0, h_trunc[0]));
             trunc_target = @intCast(@max(0, h_trunc[1]));
+            const sel_bpb: f32 = if (h_sel[1] > 0) @floatCast(h_sel[0] / h_sel[1] / std.math.ln2) else 0;
 
             var sum_c: f64 = 0.0;
             for (h_counts) |c| sum_c += @floatFromInt(c);
@@ -1327,16 +1333,16 @@ pub fn main() !void {
             const trunc_frac_target = @as(f32, @floatFromInt(trunc_target)) / @as(f32, @floatFromInt(n_micro * B));
 
             std.debug.print(
-                "[JEPA] step {d:5}/{d} | loss={d:.4} (n128 {d:.3} n256 {d:.3} n512 {d:.3} n1k {d:.3}) copy={d:.4} gap(n128/n512)={d:.3}/{d:.3} pairs={d:.2} vic(var/cov)={d:.3}/{d:.4} | decBpb={d:.3} gw={d:.2} recBpb={d:.3} rw={d:.2} | comp={d:.2}B/c trunc(on/tg)={d:.3}/{d:.3} | gn={d:.2} nf={d} lr={d:.5} | {d:.0}ms/st VRAM={d:.2}GB\n",
-                .{ step1, total_steps, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, gap[0], gap[2], pairs_valid_frac, vic_var, vic_cov, dec_bpb, used_cfg.dec_grad_weight, rec_bpb, used_cfg.recon_weight, comp_ratio, trunc_frac_online, trunc_frac_target, @sqrt(gn2), nf, lr_muon, ms_step, mi.used_gb },
+                "[JEPA] step {d:5}/{d} | loss={d:.4} (n128 {d:.3} n256 {d:.3} n512 {d:.3} n1k {d:.3}) copy={d:.4} gap(n128/n512)={d:.3}/{d:.3} pairs={d:.2} vic(var/cov)={d:.3}/{d:.4} | decBpb={d:.3} selBpb={d:.3} gw={d:.2} recBpb={d:.3} rw={d:.2} | comp={d:.2}B/c trunc(on/tg)={d:.3}/{d:.3} | gn={d:.2} nf={d} lr={d:.5} | {d:.0}ms/st VRAM={d:.2}GB\n",
+                .{ step1, total_steps, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, gap[0], gap[2], pairs_valid_frac, vic_var, vic_cov, dec_bpb, sel_bpb, used_cfg.dec_grad_weight, rec_bpb, used_cfg.recon_weight, comp_ratio, trunc_frac_online, trunc_frac_target, @sqrt(gn2), nf, lr_muon, ms_step, mi.used_gb },
             );
 
             // std.fmt allows at most 32 arguments per call: the line is written in three parts.
             var len: usize = 0;
             const p1 = std.fmt.bufPrint(
                 log_buf[len..],
-                "{{\"step\":{d},\"loss/jepa\":{d:.6},\"loss/jepa_n128\":{d:.6},\"loss/jepa_n256\":{d:.6},\"loss/jepa_n512\":{d:.6},\"loss/jepa_n1024\":{d:.6},\"diag/copy_loss\":{d:.6},\"diag/copy_n128\":{d:.6},\"diag/copy_n256\":{d:.6},\"diag/copy_n512\":{d:.6},\"diag/copy_n1024\":{d:.6},\"diag/gap_n128\":{d:.6},\"diag/gap_n256\":{d:.6},\"diag/gap_n512\":{d:.6},\"diag/gap_n1024\":{d:.6},\"diag/pairs_valid_frac\":{d:.4},\"dec/bpb_train\":{d:.4},\"dec/recon_bpb\":{d:.4},\"cfg/recon_weight\":{d:.4}",
-                .{ step1, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, cs.bucket[0], cs.bucket[1], cs.bucket[2], cs.bucket[3], gap[0], gap[1], gap[2], gap[3], pairs_valid_frac, dec_bpb, rec_bpb, used_cfg.recon_weight },
+                "{{\"step\":{d},\"loss/jepa\":{d:.6},\"loss/jepa_n128\":{d:.6},\"loss/jepa_n256\":{d:.6},\"loss/jepa_n512\":{d:.6},\"loss/jepa_n1024\":{d:.6},\"diag/copy_loss\":{d:.6},\"diag/copy_n128\":{d:.6},\"diag/copy_n256\":{d:.6},\"diag/copy_n512\":{d:.6},\"diag/copy_n1024\":{d:.6},\"diag/gap_n128\":{d:.6},\"diag/gap_n256\":{d:.6},\"diag/gap_n512\":{d:.6},\"diag/gap_n1024\":{d:.6},\"diag/pairs_valid_frac\":{d:.4},\"dec/bpb_train\":{d:.4},\"dec/sel_bpb_train\":{d:.4},\"dec/recon_bpb\":{d:.4},\"cfg/recon_weight\":{d:.4}",
+                .{ step1, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, cs.bucket[0], cs.bucket[1], cs.bucket[2], cs.bucket[3], gap[0], gap[1], gap[2], gap[3], pairs_valid_frac, dec_bpb, sel_bpb, rec_bpb, used_cfg.recon_weight },
             ) catch "";
             len += p1.len;
             const p2 = std.fmt.bufPrint(
