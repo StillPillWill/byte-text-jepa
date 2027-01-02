@@ -1,0 +1,11 @@
+{
+  "job_id": "job_001_v144_fw2000",
+  "action": "run",
+  "script": "zig_cuda/tests/colab_job.py",
+  "metrics_path": "/content/t4_run/metrics.jsonl",
+  "description": "v14.4 Hybrid [1QSA+3DN] enc + 4L All-QSA pred, pure JEPA (dec_grad=0), 2000 steps FineWeb-Edu",
+  "env": {
+    "JEPA_MODE": "fineweb",
+    "JEPA_TEST_STEPS": "2000"
+  }
+}
