@@ -233,18 +233,21 @@ def print_summary(metrics_path: Path, title: str = "JEPA PROOF-OF-LIFE SUMMARY (
         first, last = evals[0], evals[-1]
         vj0 = float(first.get("valc/jepa_loss", first.get("val/jepa_loss", 1.0)))
         vj1 = float(last.get("valc/jepa_loss", last.get("val/jepa_loss", 1.0)))
+        vc1 = float(last.get("valc/copy_loss", last.get("val/copy_loss", 1.0)))
         vs1 = float(last.get("valc/jepa_docswap", last.get("val/jepa_docswap", 1.0)))
         gap1 = vs1 - vj1
+        margin1 = vc1 - vj1
         xc1 = float(last.get("collapse/xwin_cos", 1.0))
         sr1 = float(last.get("sens/ratio", 0.0))
         rk1 = float(last.get("collapse/eff_rank", 0.0))
         print("-" * len(hdr))
         checks = [
             ("JEPA loss drops below 0.70 (breaks old 0.86 wall!)", vj1 < 0.70, f"{vj0:.4f} -> {vj1:.4f}"),
+            ("Beats copy baseline (copy - jepa > +0.05, no prefix freeze!)", margin1 > 0.05, f"{margin1:+.4f}"),
             ("Document discrimination (swapGap > +0.15)", gap1 > 0.15, f"{gap1:+.4f}"),
             ("No shared-vector collapse (|xwin_cos| < 0.35)", abs(xc1) < 0.35, f"{xc1:+.3f}"),
             ("Healthy rank (eff_rank > 25)", rk1 > 25.0, f"{rk1:.1f}"),
-            ("Responds to new text (sens/ratio > 0.25)", sr1 > 0.25, f"{sr1:.2f}"),
+            ("Responds to new text (sens/ratio > 0.35)", sr1 > 0.35, f"{sr1:.2f}"),
         ]
         all_ok = True
         for label, ok, val in checks:
@@ -304,7 +307,15 @@ def main():
             shutil.rmtree(s_run)
         s_run.mkdir(parents=True, exist_ok=True)
         s_kv = s_run / "live_config.kv"
-        s_kv.write_text("eval_interval=100\nlog_interval=25\nckpt_interval=999999\nmuon_lr=0.0004\nadamw_lr=0.0004\n")
+        s_kv.write_text(
+            "eval_interval=100\n"
+            "log_interval=25\n"
+            "ckpt_interval=999999\n"
+            "muon_lr=0.0004\n"
+            "adamw_lr=0.0004\n"
+            "dec_grad_weight=0.25\n"
+            "recon_weight=0.25\n"
+        )
         s_metrics = s_run / "metrics.jsonl"
         s_cmd = [
             exe, "--preset", "small",
@@ -337,6 +348,8 @@ def main():
         "ckpt_interval=999999\n"
         "muon_lr=0.0004\n"
         "adamw_lr=0.0004\n"
+        "dec_grad_weight=0.25\n"
+        "recon_weight=0.25\n"
     )
     metrics = RUN_DIR / "metrics.jsonl"
     cmd = [

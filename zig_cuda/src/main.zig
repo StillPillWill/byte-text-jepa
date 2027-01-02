@@ -1138,6 +1138,7 @@ pub fn main() !void {
         var router_micro: usize = 0;
         var gnorm_dpred: f32 = 0.0;
         var gnorm_ds_jepa: f32 = 0.0;
+        var gnorm_ds_aux: f32 = 0.0;
         var gnorm_xhat_vic: f32 = 0.0;
         var gnorm_xhat_tot: f32 = 0.0;
 
@@ -1212,9 +1213,11 @@ pub fn main() !void {
             // in backwardEncoderOnline, together with the decoder's s(t) tap.
             cuda.memsetZero(d_ds_enc, B * K_cap * D * @sizeOf(f32), compute_stream);
             model.backwardPredictor(cublas, compute_stream, d_hp, d_pred_inv, pr.ctx_row, pr.valid, R_pred, K_cap, Lp, T_tgt, d_ds_enc);
+            const need_jnorm = (dec_gw > 0.0 or rec_w > 0.0 or (collect_metrics and micro_i == 0));
+            const j_norm_cur: f32 = if (need_jnorm) bufL2Norm(compute_stream, d_ds_enc, B * K_cap * D, d_grad_norm_sq) else 0.0;
             if (collect_metrics and micro_i == 0) {
                 gnorm_dpred = bufL2Norm(compute_stream, d_dpred, P * D, d_grad_norm_sq);
-                gnorm_ds_jepa = bufL2Norm(compute_stream, d_ds_enc, B * K_cap * D, d_grad_norm_sq);
+                gnorm_ds_jepa = j_norm_cur;
             }
             // D13 (revised 2027-01-02): Document-Queue VICReg on gain-free online states x_hat.
             // Samples 1 chunk per document (B live rows) + stop-grad FIFO queue of Q_DOC past documents so variance
@@ -1262,12 +1265,17 @@ pub fn main() !void {
                 cuda.jepa_dfm_sel_bpb(compute_stream, sdec.d_logits, d_dec_tgt, sdec.d_loss_mask, cfg.emit_eps, d_sel_bpb, @intCast(R_train), @intCast(SD.SPAN));
             }
             if (want_dy) {
-                // D11: the decoder's gradient reaches the predictor and encoder only through this knob.
-                // D11 + D16: y_hat(t+32) comes from a forward-only pass, so only the decoder's s(t) gradient flows.
-                cuda.jepa_scatter_add_rows(compute_stream, d_dsctx, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), dec_gw);
+                // D11 + JEPA-dominance guard: decoder gradient into s(t) is capped at <= 0.35 * ||ds_jepa|| so JEPA
+                // ALWAYS stays strictly bigger than the decoder signal inside the encoder!
+                const dn = bufL2Norm(compute_stream, d_dsctx, R_train * D, d_grad_norm_sq);
+                const eff_dec: f32 = if (dn > 1e-12 and j_norm_cur > 1e-12) @min(dec_gw, 0.35 * j_norm_cur / dn) else 0.0;
+                if (collect_metrics and micro_i == 0) gnorm_ds_aux += eff_dec * dn;
+                if (eff_dec > 0.0) {
+                    cuda.jepa_scatter_add_rows(compute_stream, d_dsctx, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), eff_dec);
+                }
             }
             if (rec_w > 0.0) {
-                // T3: rebuild the SPAN bytes ending at t from s(t) alone; gradient into s(t) times recon_weight.
+                // T3 + JEPA-dominance guard: rebuild the SPAN bytes ending at t from s(t) alone, capped at <= 0.35 * ||ds_jepa||.
                 cuda.jepa_recon_span(compute_stream, pr.c_end, pr.c_valid, d_rec_end, d_rec_span, @intCast(R_train), @intCast(SD.SPAN));
                 cuda.jepa_gather_span_bytes(compute_stream, d_bytes[cur], pr.c_b, d_rec_end, d_rec_span, pr.c_valid, d_rec_tgt, d_rec_mask, @intCast(R_train), @intCast(L), @intCast(SD.SPAN));
                 const rres = rdec.?.trainStep(cublas, compute_stream, d_rec_zero, pb_dec.ctx, d_rec_tgt, d_rec_mask, R_train, micro_scale, rand.int(u32), collect_metrics, null, d_rec_ds);
@@ -1275,7 +1283,12 @@ pub fn main() !void {
                     rec_nats += rres.nats;
                     rec_bytes += rres.count;
                 }
-                cuda.jepa_scatter_add_rows(compute_stream, d_rec_ds, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), rec_w);
+                const rn = bufL2Norm(compute_stream, d_rec_ds, R_train * D, d_grad_norm_sq);
+                const eff_rec: f32 = if (rn > 1e-12 and j_norm_cur > 1e-12) @min(rec_w, 0.35 * j_norm_cur / rn) else 0.0;
+                if (collect_metrics and micro_i == 0) gnorm_ds_aux += eff_rec * rn;
+                if (eff_rec > 0.0) {
+                    cuda.jepa_scatter_add_rows(compute_stream, d_rec_ds, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), eff_rec);
+                }
             }
 
             if (timed) cuda.eventRecord(ph_ev[micro_i][4], compute_stream);
@@ -1381,8 +1394,9 @@ pub fn main() !void {
             const pm_msq: f32 = if (h_pm[2] > 0) h_pm[1] / h_pm[2] else 0;
             std.debug.print("[SHVEC] step {d} | shared-vector |m_k|^2/D={d:.4} (tau {d:.2}) penalty={d:.5} w={d:.2}\n", .{ step + 1, pm_msq, cfg.posmean_tau, pm_pen, cfg.posmean_weight });
             const vic_over_jepa = if (gnorm_ds_jepa > 1e-12) gnorm_xhat_tot / gnorm_ds_jepa else 0.0;
-            std.debug.print("[GNORM] step {d} | dpred={e:.2} ds_jepa={e:.2} xhat_vic={e:.2} xhat_tot={e:.2} (reg/jepa={d:.2}x) | w_enc={e:.2} w_pred={e:.2}\n", .{
-                step + 1, gnorm_dpred, gnorm_ds_jepa, gnorm_xhat_vic, gnorm_xhat_tot, vic_over_jepa, gnorm_w_enc, gnorm_w_pred,
+            const aux_over_jepa = if (gnorm_ds_jepa > 1e-12) gnorm_ds_aux / gnorm_ds_jepa else 0.0;
+            std.debug.print("[GNORM] step {d} | dpred={e:.2} ds_jepa={e:.2} aux={e:.2} ({d:.2}x) xhat={e:.2} ({d:.2}x) | w_enc={e:.2} w_pred={e:.2}\n", .{
+                step + 1, gnorm_dpred, gnorm_ds_jepa, gnorm_ds_aux, aux_over_jepa, gnorm_xhat_tot, vic_over_jepa, gnorm_w_enc, gnorm_w_pred,
             });
             const dec_bpb: f32 = if (dec_bytes > 0) @floatCast(dec_nats / dec_bytes / std.math.ln2) else 0;
             const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
