@@ -55,9 +55,11 @@ def run(cmd, cwd=None, env=None, check=True):
     return rc
 
 
-def run_train_live(cmd, metrics_path: Path, cwd=None, env=None):
-    """Run jepa_train streaming every output line immediately + printing a live status line on every eval."""
-    print(f"\n$ {' '.join(cmd)}", flush=True)
+def run_train_live(cmd, metrics_path: Path, cwd=None, env=None, early_cutoff_loss: float = 0.30):
+    """Run jepa_train streaming every output line immediately + printing a live status line on every eval.
+    Aborts early if collapse is detected (e.g. vc_jepa < early_cutoff_loss, frozen prefix sens<0.25, or xcos>0.50).
+    """
+    log(f"$ {' '.join(cmd)}")
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -69,11 +71,11 @@ def run_train_live(cmd, metrics_path: Path, cwd=None, env=None):
     )
     assert proc.stdout is not None
     seen_evals = 0
+    aborted_reason = None
     for line in proc.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
-        if "[CENTRED]" in line or "[ABL]" in line:
-            # Also surface a compact live health banner once metrics.jsonl flushes the eval row.
+        if "[VAL]" in line or "[CENTRED]" in line or "[ABL]" in line:
             if metrics_path.is_file():
                 ev_rows = []
                 for ml in metrics_path.read_text().splitlines():
@@ -87,6 +89,7 @@ def run_train_live(cmd, metrics_path: Path, cwd=None, env=None):
                     e = ev_rows[-1]
                     st = int(e.get("step", 0))
                     vj = float(e.get("valc/jepa_loss", e.get("val/jepa_loss", float("nan"))))
+                    vc = float(e.get("valc/copy_loss", e.get("val/copy_loss", float("nan"))))
                     vs = float(e.get("valc/jepa_docswap", e.get("val/jepa_docswap", float("nan"))))
                     rk = float(e.get("collapse/eff_rank", float("nan")))
                     xc = float(e.get("collapse/xwin_cos", float("nan")))
@@ -94,12 +97,23 @@ def run_train_live(cmd, metrics_path: Path, cwd=None, env=None):
                     bpb = float(e.get("val/bpb", float("nan")))
                     fg = float(e.get("val/forecast_gain", float("nan")))
                     print(
-                        f"  >>> [LIVE EVAL step {st}] vc_jepa={vj:.4f} swapGap={vs - vj:+.4f} "
-                        f"rank={rk:.1f} xcos={xc:+.3f} sens={sr:.2f} bpb={bpb:.3f} fg={fg:+.3f}",
+                        f"  >>> [LIVE EVAL step {st}] vc_jepa={vj:.4f} vc_copy={vc:.4f} margin={vc - vj:+.4f} "
+                        f"swapGap={vs - vj:+.4f} rank={rk:.1f} xcos={xc:+.3f} sens={sr:.2f} bpb={bpb:.3f} fg={fg:+.3f}",
                         flush=True,
                     )
+                    if st >= 50:
+                        if vj < early_cutoff_loss and (vc <= vj + 0.05 or sr < 0.30 or early_cutoff_loss >= 0.29):
+                            aborted_reason = f"COLLAPSE/FREEZE at step {st}: vc_jepa={vj:.4f} < {early_cutoff_loss:.2f} (copy={vc:.4f}, sens={sr:.2f})"
+                        elif sr < 0.20:
+                            aborted_reason = f"FROZEN PREFIX at step {st}: sens/ratio={sr:.2f} < 0.20 (copy={vc:.4f})"
+                        elif abs(xc) > 0.50 or rk < 8.0:
+                            aborted_reason = f"SHARED-VECTOR/RANK COLLAPSE at step {st}: xcos={xc:+.3f} rank={rk:.1f}"
+                        if aborted_reason:
+                            log(f"[EARLY CUTOFF] {aborted_reason} — stopping run immediately!")
+                            proc.terminate()
+                            break
     rc = proc.wait()
-    if rc != 0:
+    if rc != 0 and not aborted_reason:
         sys.exit(rc)
 
 
@@ -326,7 +340,7 @@ def main():
         ]
         if not use_bf16:
             s_cmd.append("--fp32")
-        run_train_live(s_cmd, s_metrics, cwd=str(ZIG_DIR), env=env)
+        run_train_live(s_cmd, s_metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30)
         print_summary(s_metrics, "DETERMINISTIC SYNTHETIC SANITY CHECK (100% predictable unseen 72B cycles)")
 
     if mode == "synth":
@@ -366,7 +380,7 @@ def main():
     ]
     if not use_bf16:
         cmd.append("--fp32")
-    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env)
+    run_train_live(cmd, metrics, cwd=str(ZIG_DIR), env=env, early_cutoff_loss=0.30)
 
     print_summary(metrics, "FINEWEB-EDU CHECK (val evals)")
     print(f"\n[DONE] Total elapsed: {(time.time() - t0)/60.0:.1f} min", flush=True)
