@@ -34,7 +34,7 @@ pub const ModelConfig = struct {
     seq_len: usize = 2048,
     batch_size: usize = 32, // 32 x 4 grad_accum = 128 docs/step (262 KB/step)
     grad_accum: usize = 4,
-    ratio_loss_weight: f32 = 0.30,
+    ratio_loss_weight: f32 = 0.05,
     // D13 (revised 2027-01-02): Document-Queue VICReg on gain-free online states x_hat (1 sampled chunk per document
     // + stop-grad FIFO queue of Q >= 1024 past documents, VR_STD_FLOOR=0.6). Variance/covariance are enforced strictly
     // across DIFFERENT documents so within-document chunks stay predictable and semantic dims can grow above std 1.0.
@@ -165,8 +165,8 @@ pub const ModelConfig = struct {
             .grad_accum = 2,
             .steps = 3000,
             .warmup_steps = 100,
-            .muon_lr = 6e-4,
-            .adamw_lr = 6e-4,
+            .muon_lr = 4e-4,
+            .adamw_lr = 4e-4,
             .pred_lr_mult = 4.0,
             .ema_decay = 0.999,
         };

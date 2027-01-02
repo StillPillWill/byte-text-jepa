@@ -858,7 +858,9 @@ pub const JepaFullModel = struct {
         const layers = try allocator.alloc(HybridLayer, cfg.num_layers);
         const online_caches = try allocator.alloc(LayerFwdCache, cfg.num_layers);
         for (0..cfg.num_layers) |l| {
-            const is_qsa = (l % 4 == 0); // owner: attention precedes the DeltaNets in every [1 QSA + 3 DeltaNet] block
+            // Encoder layers [0, enc_layers): [1 QSA + 3 DeltaNet] hybrid; Predictor layers [enc_layers, num_layers):
+            // ALL-QSA multi-hop attention (like I-JEPA/V-JEPA) so query tokens seeded with s_k can do multi-hop retrieval!
+            const is_qsa = (l >= cfg.enc_layers) or (l % 4 == 0);
             layers[l] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa);
             online_caches[l] = if (cfg.use_bf16)
                 LayerFwdCache.initBf16Ffn(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true)
