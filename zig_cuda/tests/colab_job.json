@@ -1,21 +1,8 @@
 {
-  "job_id": "job_015_v182_multiscale_n160_cap015_fw2500",
-  "action": "run",
+  "job_id": "idle_ready_for_3090_70m",
+  "action": "idle",
   "script": "zig_cuda/tests/colab_job.py",
   "metrics_path": "/content/t4_run/metrics.jsonl",
-  "description": "v18.2 Gate 4 Multi-Horizon Scaling (n=6..160B): Horizon-Proportional Target Pooling + lm_min_ratio=0.15 (unpins sens from 1.00 -> ~0.88 so persistent multi-sentence context survives across n=6..160B!), also GPU-verifies configurable StateDecoder + --preset 70m codebase, 2500 steps FineWeb-Edu",
-  "env": {
-    "JEPA_MODE": "fineweb",
-    "JEPA_TEST_STEPS": "2500",
-    "JEPA_ENC_QSA": "1",
-    "JEPA_LM_W": "1.0",
-    "JEPA_LM_CAP": "0.45",
-    "JEPA_LM_MIN_CAP": "0.15",
-    "JEPA_PRED_LR_MULT": "3.0",
-    "JEPA_TGT_POOL": "4",
-    "JEPA_DEC_H": "8",
-    "JEPA_LR": "0.0007",
-    "JEPA_N_MIN": "6",
-    "JEPA_N_MAX": "160"
-  }
+  "description": "T4 verification complete (v18/v18.2 ready for RTX 3090 --preset 70m FineWeb-Edu launch); worker idling cleanly.",
+  "env": {}
 }

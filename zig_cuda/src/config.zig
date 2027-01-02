@@ -176,7 +176,7 @@ pub const ModelConfig = struct {
         c.ctx_per_row = 4;
         c.tgt_per_ctx = 8; // 4 x 8 = 32 pairs/doc -> 4,096 JEPA pairs/step + 512 decoder spans/step!
         c.n_min = 6;
-        c.n_max = 160;
+        c.n_max = 32; // start with winning job_012 horizon (vc_jepa=0.496, margin=+0.177, swapGap=+0.485); hot-swap n_max -> 64/128/256 live in live_config.kv!
         c.tgt_pool = 4;
         c.dec_horizon = 8;
         c.batch_size = 32; // ~8.5 GB / 24 GB VRAM (or --bs 64 --grad-accum 2 for ~14.5 GB)
