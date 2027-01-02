@@ -145,7 +145,7 @@ def ensure_data():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     tr = DATA_DIR / "fw_train.bin"
     va = DATA_DIR / "fw_val.bin"
-    if tr.is_file() and tr.stat().st_size >= 32 * 1024 * 1024 and va.is_file() and va.stat().st_size >= 256 * 1024:
+    if tr.is_file() and tr.stat().st_size >= 128 * 1024 * 1024 and va.is_file() and va.stat().st_size >= 256 * 1024:
         print(f"[DATA] Reusing cached {tr} ({tr.stat().st_size/1e6:.1f} MB) & {va} ({va.stat().st_size/1e6:.2f} MB)", flush=True)
         return tr, va
     try:
@@ -157,9 +157,9 @@ def ensure_data():
         "--dataset", "fineweb_edu",
         "--train-out", str(tr),
         "--val-out", str(va),
-        "--max-mb", "40",
+        "--max-mb", "140",
         "--val-mb", "4",
-        "--ready-mb", "8",
+        "--ready-mb", "16",
     ])
     return tr, va
 
@@ -353,6 +353,8 @@ def main():
     enc_qsa = os.environ.get("JEPA_ENC_QSA", "0") == "1"
     lm_w = os.environ.get("JEPA_LM_W", "0.0")
     lm_cap = os.environ.get("JEPA_LM_CAP", "0.50")
+    lm_min_cap = os.environ.get("JEPA_LM_MIN_CAP", "0.0")
+    pred_mult = os.environ.get("JEPA_PRED_LR_MULT", "4.0")
     tgt_pool = os.environ.get("JEPA_TGT_POOL", "1")
     dec_h = os.environ.get("JEPA_DEC_H", "32")
     dec_gw = os.environ.get("JEPA_DEC_GW", "0.0")
@@ -360,7 +362,7 @@ def main():
     lr_val = os.environ.get("JEPA_LR", "0.0004")
     n_min = os.environ.get("JEPA_N_MIN", "6")
     n_max = os.environ.get("JEPA_N_MAX", "32")
-    log(f"=== [5/5] FineWeb-Edu check (enc_qsa={enc_qsa}, lm_w={lm_w} cap={lm_cap}, pool={tgt_pool} dec_h={dec_h}, dec_gw={dec_gw}, lr={lr_val}, n=[{n_min},{n_max}]) ===")
+    log(f"=== [5/5] FineWeb-Edu check (enc_qsa={enc_qsa}, lm_w={lm_w} cap={lm_cap}->{lm_min_cap}, pred_mult={pred_mult}, pool={tgt_pool} dec_h={dec_h}, dec_gw={dec_gw}, lr={lr_val}, n=[{n_min},{n_max}]) ===")
     tr_bin, va_bin = ensure_data()
     steps = int(os.environ.get("JEPA_TEST_STEPS", "400" if mode == "diag" else "1500"))
     log(f"=== Running {steps}-step --preset small on FineWeb-Edu ===")
@@ -374,10 +376,12 @@ def main():
         "ckpt_interval=999999\n"
         f"muon_lr={lr_val}\n"
         f"adamw_lr={lr_val}\n"
+        f"pred_lr_mult={pred_mult}\n"
         f"dec_grad_weight={dec_gw}\n"
         f"recon_weight={rec_w}\n"
         f"lm_anchor_weight={lm_w}\n"
         f"lm_max_ratio={lm_cap}\n"
+        f"lm_min_ratio={lm_min_cap}\n"
         f"tgt_pool={tgt_pool}\n"
         f"dec_horizon={dec_h}\n"
         f"n_min={n_min}\n"

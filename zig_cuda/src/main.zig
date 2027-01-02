@@ -1274,6 +1274,12 @@ pub fn main() !void {
         var lm_nats: f64 = 0.0;
         var lm_bytes: f64 = 0.0;
         const lm_w = cfg.lm_anchor_weight;
+        const lm_cap_now: f32 = if (cfg.lm_min_ratio > 0.0 and cfg.lm_min_ratio < cfg.lm_max_ratio) blk: {
+            if (step <= 500) break :blk cfg.lm_max_ratio;
+            const p: f32 = @min(1.0, @as(f32, @floatFromInt(step - 500)) / 1000.0);
+            const c: f32 = 0.5 * (1.0 + @cos(std.math.pi * p));
+            break :blk cfg.lm_min_ratio + (cfg.lm_max_ratio - cfg.lm_min_ratio) * c;
+        } else cfg.lm_max_ratio;
         var trunc_online: usize = 0;
         var trunc_target: usize = 0;
         var router_micro: usize = 0;
@@ -1439,7 +1445,7 @@ pub fn main() !void {
                     lm_bytes += lres[1];
                 }
                 const ln = bufL2Norm(compute_stream, lm_anchor.?.d_ds, B * K_cap * D, d_grad_norm_sq);
-                const eff_lm: f32 = if (ln > 1e-12 and j_norm_cur > 1e-12) @min(lm_w, cfg.lm_max_ratio * j_norm_cur / ln) else 0.0;
+                const eff_lm: f32 = if (ln > 1e-12 and j_norm_cur > 1e-12) @min(lm_w, lm_cap_now * j_norm_cur / ln) else 0.0;
                 if (collect_metrics and micro_i == 0) gnorm_ds_aux += eff_lm * ln;
                 if (eff_lm > 0.0) {
                     cuda.jepa_axpy_f32(compute_stream, d_ds_enc, lm_anchor.?.d_ds, eff_lm, @intCast(B * K_cap * D));
@@ -1560,7 +1566,7 @@ pub fn main() !void {
             const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
             const lm_bpb: f32 = if (lm_bytes > 0) @floatCast(lm_nats / lm_bytes / std.math.ln2) else 0;
             if (lm_w > 0.0) {
-                std.debug.print("[LM-ANCHOR] step {d} | dense next8 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, cfg.lm_max_ratio });
+                std.debug.print("[LM-ANCHOR] step {d} | dense next8 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, lm_cap_now });
             }
 
             var h_rat: f32 = 0;
