@@ -407,6 +407,7 @@ pub const HybridLayer = struct {
     A_log: ?[*]f32, dA_log: ?[*]f32, m_A: ?[*]f32, v_A: ?[*]f32,
     dt_bias: ?[*]f32, ddt_bias: ?[*]f32, m_dt: ?[*]f32, v_dt: ?[*]f32,
     head_nw: ?RmsNormParam,
+    q_scale: ?RmsNormParam, // per-head learnable Q sharpness scale (v17: removes 5.66 logit cap -> up to ~31!)
     conv_w: ?[*]f32, dconv_w: ?[*]f32, m_cw: ?[*]f32, v_cw: ?[*]f32,
     conv_b: ?[*]f32, dconv_b: ?[*]f32, m_cb: ?[*]f32, v_cb: ?[*]f32,
 
@@ -429,6 +430,7 @@ pub const HybridLayer = struct {
                 .A_log = null, .dA_log = null, .m_A = null, .v_A = null,
                 .dt_bias = null, .ddt_bias = null, .m_dt = null, .v_dt = null,
                 .head_nw = null,
+                .q_scale = RmsNormParam.init(w_a, g_a, o_a, num_heads),
                 .conv_w = null, .dconv_w = null, .m_cw = null, .v_cw = null,
                 .conv_b = null, .dconv_b = null, .m_cb = null, .v_cb = null,
             };
@@ -448,6 +450,7 @@ pub const HybridLayer = struct {
                 .A_log = w_a.alloc(f32, num_heads), .dA_log = g_a.alloc(f32, num_heads), .m_A = o_a.alloc(f32, num_heads), .v_A = o_a.alloc(f32, num_heads),
                 .dt_bias = w_a.alloc(f32, num_heads), .ddt_bias = g_a.alloc(f32, num_heads), .m_dt = o_a.alloc(f32, num_heads), .v_dt = o_a.alloc(f32, num_heads),
                 .head_nw = RmsNormParam.init(w_a, g_a, o_a, 32),
+                .q_scale = null,
                 .conv_w = w_a.alloc(f32, c3 * 4), .dconv_w = g_a.alloc(f32, c3 * 4), .m_cw = o_a.alloc(f32, c3 * 4), .v_cw = o_a.alloc(f32, c3 * 4),
                 .conv_b = w_a.alloc(f32, c3), .dconv_b = g_a.alloc(f32, c3), .m_cb = o_a.alloc(f32, c3), .v_cb = o_a.alloc(f32, c3),
             };
@@ -470,6 +473,7 @@ pub const HybridLayer = struct {
         dst.A_log = remapOptF32(self.A_log, wb, eb);
         dst.dt_bias = remapOptF32(self.dt_bias, wb, eb);
         if (self.head_nw) |hn| dst.head_nw = remapNorm(hn, wb, eb);
+        if (self.q_scale) |qs| dst.q_scale = remapNorm(qs, wb, eb);
         dst.conv_w = remapOptF32(self.conv_w, wb, eb);
         dst.conv_b = remapOptF32(self.conv_b, wb, eb);
         return dst;
@@ -545,7 +549,7 @@ pub const HybridLayer = struct {
             cuda.jepa_transpose_blhd_to_bhld(s, c.qkv_raw, c.k_raw, @intCast(B), @intCast(L), @intCast(H_kv));
             cuda.jepa_transpose_blhd_to_bhld(s, sc.qkv_conv, c.v_bhl, @intCast(B), @intCast(L), @intCast(H_kv));
 
-            cuda.jepa_l2norm_hd32_fwd(s, c.q_raw, c.q_norm, @intCast(B * H * L), 1e-6);
+            cuda.jepa_l2norm_scale_hd32_fwd(s, c.q_raw, self.q_scale.?.w, c.q_norm, @intCast(B), @intCast(H), @intCast(L), 1e-6);
             cuda.jepa_l2norm_hd32_fwd(s, c.k_raw, c.k_norm, @intCast(B * H_kv * L), 1e-6);
             cuda.jepa_rope_fwd(s, c.q_norm, c.k_norm, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), 32, 10000.0);
 
@@ -710,7 +714,7 @@ pub const HybridLayer = struct {
                 );
             }
             cuda.jepa_rope_bwd(s, sc.d_q_norm, sc.d_k_norm, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), 32, 10000.0);
-            cuda.jepa_l2norm_hd32_bwd(s, sc.d_q_norm, c.q_raw, sc.d_q_raw, @intCast(B * H * L), 1e-6);
+            cuda.jepa_l2norm_scale_hd32_bwd(s, sc.d_q_norm, c.q_raw, self.q_scale.?.w, sc.d_q_raw, self.q_scale.?.dw, @intCast(B), @intCast(H), @intCast(L), 1e-6);
             cuda.jepa_l2norm_hd32_bwd(s, sc.d_k_norm, c.k_raw, sc.d_k_raw, @intCast(B * H_kv * L), 1e-6);
 
             cuda.jepa_transpose_bhld_to_blhd(s, sc.d_q_raw, sc.d_z_blh, @intCast(B), @intCast(L), @intCast(H));
@@ -748,6 +752,7 @@ pub const HybridLayer = struct {
         if (self.v_proj) |vp| vp.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
         if (self.a_proj) |ap| ap.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
         if (self.b_proj) |bp| bp.stepMuon(cublas, s, scratch, lr_muon, mom, wd, step1, bf16);
+        if (self.q_scale) |qs| qs.stepAdamW(s, lr_adamw * 5.0, step1);
         if (!self.is_qsa) {
             cuda.jepa_adamw_step(s, self.A_log.?, self.dA_log.?, self.m_A.?, self.v_A.?, @intCast(num_heads), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
             cuda.jepa_adamw_step(s, self.dt_bias.?, self.ddt_bias.?, self.m_dt.?, self.v_dt.?, @intCast(num_heads), lr_adamw, 0.9, 0.95, 1e-8, 0.0, @intCast(step1));
@@ -960,6 +965,9 @@ pub const JepaFullModel = struct {
         const ones = try allocator.alloc(f32, cfg.d_model);
         defer allocator.free(ones);
         for (ones) |*v| v.* = 1.0;
+        const qscale_init = try allocator.alloc(f32, @max(cfg.num_heads, cfg.byte_heads));
+        defer allocator.free(qscale_init);
+        for (qscale_init) |*v| v.* = 1.5;
         const dt_init = try allocator.alloc(f32, @max(cfg.num_heads, cfg.byte_heads));
         defer allocator.free(dt_init);
         for (dt_init) |*v| v.* = -3.0;
@@ -969,6 +977,7 @@ pub const JepaFullModel = struct {
         for (byte_layers) |ly| {
             cuda.memcpyH2D(ly.norm1.w, ones.ptr, cfg.d_byte * @sizeOf(f32), stream);
             cuda.memcpyH2D(ly.norm2.w, ones.ptr, cfg.d_byte * @sizeOf(f32), stream);
+            if (ly.q_scale) |qs| cuda.memcpyH2D(qs.w, qscale_init.ptr, cfg.byte_heads * @sizeOf(f32), stream);
             if (!ly.is_qsa) {
                 cuda.memcpyH2D(ly.head_nw.?.w, ones.ptr, 32 * @sizeOf(f32), stream);
                 cuda.memcpyH2D(ly.A_log.?, ones.ptr, cfg.byte_heads * @sizeOf(f32), stream);
@@ -978,6 +987,7 @@ pub const JepaFullModel = struct {
         for (layers) |ly| {
             cuda.memcpyH2D(ly.norm1.w, ones.ptr, cfg.d_model * @sizeOf(f32), stream);
             cuda.memcpyH2D(ly.norm2.w, ones.ptr, cfg.d_model * @sizeOf(f32), stream);
+            if (ly.q_scale) |qs| cuda.memcpyH2D(qs.w, qscale_init.ptr, cfg.num_heads * @sizeOf(f32), stream);
             fillGaussianLike(h_tmp[0 .. cfg.d_model * cfg.d_model], resid_std, rand);
             cuda.memcpyH2D(ly.o_proj.w, h_tmp.ptr, cfg.d_model * cfg.d_model * @sizeOf(f32), stream);
             fillGaussianLike(h_tmp[0 .. cfg.ffn_hidden * cfg.d_model], resid_std, rand);

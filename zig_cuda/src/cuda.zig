@@ -119,6 +119,8 @@ pub extern "c" fn jepa_qkv_split_bhl(stream: Stream, qkv: [*]const f32, q: [*]f3
 pub extern "c" fn jepa_qkv_merge_bhl(stream: Stream, dq: [*]const f32, dk: [*]const f32, dv: [*]const f32, dqkv: [*]f32, B: c_int, L: c_int, H: c_int) void;
 pub extern "c" fn jepa_l2norm_hd32_fwd(stream: Stream, x: [*]const f32, y: [*]f32, N_vecs: c_int, eps: f32) void;
 pub extern "c" fn jepa_l2norm_hd32_bwd(stream: Stream, dy: [*]const f32, x: [*]const f32, dx: [*]f32, N_vecs: c_int, eps: f32) void;
+pub extern "c" fn jepa_l2norm_scale_hd32_fwd(stream: Stream, x: [*]const f32, scale_h: [*]const f32, y: [*]f32, B: c_int, H: c_int, L: c_int, eps: f32) void;
+pub extern "c" fn jepa_l2norm_scale_hd32_bwd(stream: Stream, dy: [*]const f32, x: [*]const f32, scale_h: [*]const f32, dx: [*]f32, dscale_h: [*]f32, B: c_int, H: c_int, L: c_int, eps: f32) void;
 pub extern "c" fn jepa_deltanet_gate_fwd(stream: Stream, a_blh: [*]const f32, b_blh: [*]const f32, A_log: [*]const f32, dt_bias: [*]const f32, g_bhl: [*]f32, beta_bhl: [*]f32, B: c_int, L: c_int, H: c_int) void;
 pub extern "c" fn jepa_deltanet_gate_bwd(stream: Stream, dg_bhl: [*]const f32, dbeta_bhl: [*]const f32, a_blh: [*]const f32, b_blh: [*]const f32, A_log: [*]const f32, dt_bias: [*]const f32, da_blh: [*]f32, db_blh: [*]f32, dA_log: [*]f32, ddt_bias: [*]f32, B: c_int, L: c_int, H: c_int) void;
 pub extern "c" fn jepa_head_rmsnorm_silu_fwd(stream: Stream, o_bhl: [*]const f32, z_blh: [*]const f32, nw: [*]const f32, out_blh: [*]f32, B: c_int, L: c_int, H: c_int, eps: f32) void;
@@ -199,6 +201,11 @@ pub extern "c" fn jepa_hnet_route_and_pack(
 pub extern "c" fn jepa_hnet_pack_bwd(
     stream: Stream, dpacked_h: [*]const f32, chunk_ends: [*]const i32, valid_mask: [*]const u8,
     dh_byte: [*]f32, B: c_int, L: c_int, D: c_int, K_cap: c_int,
+) void;
+pub extern "c" fn jepa_hnet_ste_bwd(
+    stream: Stream, dpacked_h: [*]const f32, h_byte: [*]const f32,
+    chunk_ends: [*]const i32, valid_mask: [*]const u8,
+    dprobs: [*]f32, B: c_int, L: c_int, D: c_int, K_cap: c_int, ste_scale: f32,
 ) void;
 
 pub extern "c" fn jepa_cosine_router_bwd(

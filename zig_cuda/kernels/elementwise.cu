@@ -755,6 +755,68 @@ void jepa_l2norm_hd32_bwd(jepa_stream_t stream, const float* dy, const float* x,
     k_l2norm_hd32_bwd<<<(N_vecs + 3) / 4, 128, 0, (cudaStream_t)stream>>>(dy, x, dx, N_vecs, eps);
 }
 
+/* Warp-parallel L2-normalize + per-head learnable sharpness scale (HD == 32, layout [B, H, L, 32]).
+ * Removes the hard 5.66 attention logit ceiling so heads freely sharpen up to logit ~31 (clamp [0.25, 5.5]). */
+__global__ void k_l2norm_scale_hd32_fwd(
+    const float* __restrict__ x, const float* __restrict__ scale_h, float* __restrict__ y,
+    int N_vecs, int H, int L, float eps
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int vec = blockIdx.x * 4 + wid;
+    if (vec >= N_vecs) return;
+    int h = (vec / L) % H;
+    float g = fminf(fmaxf(scale_h[h], 0.25f), 5.5f);
+    size_t off = (size_t)vec * 32 + lane;
+    float v = x[off];
+    float sq = v * v;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    float inv = 1.0f / fmaxf(sqrtf(sq), eps);
+    y[off] = (v * inv) * g;
+}
+
+__global__ void k_l2norm_scale_hd32_bwd(
+    const float* __restrict__ dy, const float* __restrict__ x, const float* __restrict__ scale_h,
+    float* __restrict__ dx, float* __restrict__ dscale_h,
+    int N_vecs, int H, int L, float eps
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int vec = blockIdx.x * 4 + wid;
+    if (vec >= N_vecs) return;
+    int h = (vec / L) % H;
+    float s_raw = scale_h[h];
+    float g = fminf(fmaxf(s_raw, 0.25f), 5.5f);
+    size_t off = (size_t)vec * 32 + lane;
+    float xv = x[off];
+    float dyv = dy[off];
+    float sq = xv * xv;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    float inv = 1.0f / fmaxf(sqrtf(sq), eps);
+    float u = xv * inv;
+    float dot = dyv * u;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    dx[off] = (g * inv) * (dyv - u * dot);
+    if (lane == 0 && dscale_h != nullptr && s_raw > 0.25f && s_raw < 5.5f) {
+        atomicAdd(&dscale_h[h], dot);
+    }
+}
+
+void jepa_l2norm_scale_hd32_fwd(jepa_stream_t stream, const float* x, const float* scale_h, float* y, int B, int H, int L, float eps) {
+    int N_vecs = B * H * L;
+    if (N_vecs <= 0) return;
+    k_l2norm_scale_hd32_fwd<<<(N_vecs + 3) / 4, 128, 0, (cudaStream_t)stream>>>(x, scale_h, y, N_vecs, H, L, eps);
+}
+
+void jepa_l2norm_scale_hd32_bwd(jepa_stream_t stream, const float* dy, const float* x, const float* scale_h, float* dx, float* dscale_h, int B, int H, int L, float eps) {
+    int N_vecs = B * H * L;
+    if (N_vecs <= 0) return;
+    k_l2norm_scale_hd32_bwd<<<(N_vecs + 3) / 4, 128, 0, (cudaStream_t)stream>>>(dy, x, scale_h, dx, dscale_h, N_vecs, H, L, eps);
+}
+
 /* Exact DeltaNet Gate Discretization FWD & BWD:
  *   g = clamp(-exp(A_log[h]) * softplus(a + dt_bias[h]), -10.0)
  *   beta = sigmoid(b) */

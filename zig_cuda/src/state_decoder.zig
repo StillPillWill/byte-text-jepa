@@ -50,6 +50,7 @@ pub const StateDecoder = struct {
     sc: tape.LayerScratch,
     final_norm: tape.RmsNormParam,
     byte_head: tape.Linear, // D_DEC -> 256
+    byte_bias: tape.RmsNormParam, // 256-float learnable unigram byte bias (v17)
 
     d_x_ln: [*]f32, // (R, d_jepa)
     d_inv_std: [*]f32, // (R)
@@ -117,6 +118,7 @@ pub const StateDecoder = struct {
         }
         const final_norm = tape.RmsNormParam.init(&w_a, &g_a, &o_a, D_DEC);
         const byte_head = tape.Linear.init(&w_a, &g_a, &o_a, &b_a, D_DEC, 256);
+        const byte_bias = tape.RmsNormParam.init(&w_a, &g_a, &o_a, 256);
 
         const chunk_inputs = try allocator.alloc([*]f32, N_CHUNK_LAYERS + 1);
         for (0..N_CHUNK_LAYERS + 1) |l| chunk_inputs[l] = act_a.alloc(f32, rows_c * D_DEC);
@@ -133,7 +135,7 @@ pub const StateDecoder = struct {
             .chunk_layers = chunk_layers, .byte_layers = byte_layers,
             .chunk_caches = chunk_caches, .byte_caches = byte_caches,
             .chunk_inputs = chunk_inputs, .byte_inputs = byte_inputs, .sc = sc,
-            .final_norm = final_norm, .byte_head = byte_head,
+            .final_norm = final_norm, .byte_head = byte_head, .byte_bias = byte_bias,
             .d_x_ln = act_a.alloc(f32, R_max * d_jepa),
             .d_inv_std = act_a.alloc(f32, R_max),
             .d_dx_ln = act_a.alloc(f32, R_max * d_jepa),
@@ -173,13 +175,17 @@ pub const StateDecoder = struct {
         const ones = try allocator.alloc(f32, D_DEC);
         defer allocator.free(ones);
         for (ones) |*v| v.* = 1.0;
+        var qscale_init: [H_DEC]f32 = undefined;
+        for (&qscale_init) |*v| v.* = 1.5;
         var dt_init: [H_DEC]f32 = undefined;
         for (&dt_init) |*v| v.* = -3.0;
         cuda.memcpyH2D(final_norm.w, ones.ptr, D_DEC * @sizeOf(f32), stream);
+        cuda.memsetZero(byte_bias.w, 256 * @sizeOf(f32), stream);
         for ([_][]tape.HybridLayer{ chunk_layers, byte_layers }) |group| {
             for (group) |ly| {
                 cuda.memcpyH2D(ly.norm1.w, ones.ptr, D_DEC * @sizeOf(f32), stream);
                 cuda.memcpyH2D(ly.norm2.w, ones.ptr, D_DEC * @sizeOf(f32), stream);
+                if (ly.q_scale) |qs| cuda.memcpyH2D(qs.w, &qscale_init, H_DEC * @sizeOf(f32), stream);
                 if (!ly.is_qsa) {
                     cuda.memcpyH2D(ly.head_nw.?.w, ones.ptr, 32 * @sizeOf(f32), stream);
                     cuda.memcpyH2D(ly.A_log.?, ones.ptr, H_DEC * @sizeOf(f32), stream);
@@ -267,6 +273,7 @@ pub const StateDecoder = struct {
         const rows = R * SPAN;
         cuda.jepa_rmsnorm_fwd(s, self.byte_inputs[N_BYTE_LAYERS], self.final_norm.w, self.d_h_final, self.d_inv_rms_f, @intCast(rows), D_DEC, 1e-6);
         self.byte_head.fwd(cublas, s, self.d_h_final, self.d_logits, self.sc.x_bf16, rows, self.use_bf16);
+        cuda.jepa_add_bias_fwd(s, self.d_logits, self.byte_bias.w, @intCast(rows), 256);
     }
 
     /// Backward from `d_dlogits`. Writes d(loss)/d(y_hat) to `dy_hat` and d(loss)/d(s(t)) to `ds_ctx` when given.
@@ -274,6 +281,7 @@ pub const StateDecoder = struct {
         cuda.jepa_set_attn_bidirectional(1);
         defer cuda.jepa_set_attn_bidirectional(0);
         const rows = R * SPAN;
+        cuda.jepa_add_bias_bwd(s, self.d_dlogits, self.byte_bias.dw, @intCast(rows), 256);
         self.byte_head.bwd(cublas, s, self.d_h_final, self.d_dlogits, self.d_dh, self.sc.x_bf16, self.sc.dy_bf16, rows, self.use_bf16);
         cuda.jepa_rmsnorm_bwd(s, self.d_dh, self.byte_inputs[N_BYTE_LAYERS], self.final_norm.w, self.d_inv_rms_f, self.d_dh_tmp, self.final_norm.dw, @intCast(rows), D_DEC);
         cuda.memcpyD2D(self.d_dh, self.d_dh_tmp, rows * D_DEC * @sizeOf(f32), s);
@@ -382,6 +390,7 @@ pub const StateDecoder = struct {
         for (self.byte_layers) |ly| ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, wd, step1, self.use_bf16, H_DEC, D_DEC);
         self.final_norm.stepAdamW(s, lr_adamw, step1);
         self.byte_head.stepMuon(cublas, s, d_scratch, lr_muon, mom, wd, step1, self.use_bf16);
+        self.byte_bias.stepAdamW(s, 0.01, step1);
         if (self.use_bf16) self.syncAllBf16(s);
         return true;
     }

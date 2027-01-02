@@ -562,6 +562,60 @@ int main() {
         cudaFree(dout); cudaFree(dbias); cudaFree(ddout); cudaFree(ddbias);
     }
 
+    // 13. Test jepa_l2norm_scale_hd32_fwd/bwd (FD check on dx & dscale_h) + jepa_hnet_ste_bwd (zero-mean per doc)
+    {
+        const int B = 2, H = 3, L = 4, N = B * H * L;
+        std::vector<float> hx(N * 32), hdy(N * 32), hs = { 1.2f, 2.3f, 0.8f };
+        for (int i = 0; i < N * 32; ++i) {
+            hx[i] = sinf(0.17f * (float)i + 0.3f) + 0.25f * cosf(0.41f * (float)i);
+            hdy[i] = cosf(0.23f * (float)i - 0.1f);
+        }
+        float *dx_in = up(hx), *ddy = up(hdy), *ds = up(hs), *dy_out, *ddx, *dds;
+        cudaMalloc(&dy_out, N * 32 * 4); cudaMalloc(&ddx, N * 32 * 4);
+        cudaMalloc(&dds, H * 4); cudaMemset(dds, 0, H * 4);
+        jepa_l2norm_scale_hd32_fwd(0, dx_in, ds, dy_out, B, H, L, 1e-6f);
+        jepa_l2norm_scale_hd32_bwd(0, ddy, dx_in, ds, ddx, dds, B, H, L, 1e-6f);
+        auto hddx = down(ddx, N * 32), hdds = down(dds, H);
+        auto eval_q = [&](const std::vector<float>& xv, const std::vector<float>& sv) {
+            cudaMemcpy(dx_in, xv.data(), N * 32 * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ds, sv.data(), H * 4, cudaMemcpyHostToDevice);
+            jepa_l2norm_scale_hd32_fwd(0, dx_in, ds, dy_out, B, H, L, 1e-6f);
+            auto yo = down(dy_out, N * 32);
+            double acc = 0.0;
+            for (int i = 0; i < N * 32; ++i) acc += (double)yo[i] * (double)hdy[i];
+            return acc;
+        };
+        const float eps = 1e-3f;
+        float err_x = 0.0f, err_s = 0.0f;
+        for (int idx : { 5, 37, 211 }) {
+            auto xp = hx, xm = hx; xp[idx] += eps; xm[idx] -= eps;
+            float fd = (float)((eval_q(xp, hs) - eval_q(xm, hs)) / (2.0 * eps));
+            err_x = fmaxf(err_x, fabsf(hddx[idx] - fd));
+        }
+        for (int h = 0; h < H; ++h) {
+            auto sp = hs, sm = hs; sp[h] += eps; sm[h] -= eps;
+            float fd = (float)((eval_q(hx, sp) - eval_q(hx, sm)) / (2.0 * eps));
+            err_s = fmaxf(err_s, fabsf(hdds[h] - fd));
+        }
+        // Zero-mean H-Net STE check: 1 doc, 3 interior chunks at ends {2, 5, 8}
+        std::vector<float> hdp = { 1,0, 2,0, 6,0 }, hhb(10 * 2, 1.0f);
+        std::vector<int32_t> hends = { 2, 5, 8 };
+        std::vector<uint8_t> hval = { 1, 1, 1 };
+        float *ddp = up(hdp), *dhb = up(hhb), *ddprobs;
+        int32_t *dends = up(hends); uint8_t *dval = up(hval);
+        cudaMalloc(&ddprobs, 10 * 4); cudaMemset(ddprobs, 0, 10 * 4);
+        jepa_hnet_ste_bwd(0, ddp, dhb, dends, dval, ddprobs, 1, 10, 2, 3, 0.5f);
+        auto hdp_out = down(ddprobs, 10);
+        // dots are {1, 2, 6}, mean=3 -> centered {-2, -1, +3} * 0.5 = {-1.0, -0.5, +1.5}, sum=0!
+        bool ok_ste = (fabsf(hdp_out[2] + 1.0f) < 1e-5f && fabsf(hdp_out[5] + 0.5f) < 1e-5f &&
+                       fabsf(hdp_out[8] - 1.5f) < 1e-5f && fabsf(hdp_out[2] + hdp_out[5] + hdp_out[8]) < 1e-5f);
+        bool ok = (err_x < 1e-3f && err_s < 1e-3f && ok_ste);
+        printf("  v17 q_scale FD & hnet_ste check: dx=%.2e ds=%.2e ste=%d %s\n", err_x, err_s, ok_ste ? 1 : 0, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        cudaFree(dx_in); cudaFree(ddy); cudaFree(ds); cudaFree(dy_out); cudaFree(ddx); cudaFree(dds);
+        cudaFree(ddp); cudaFree(dhb); cudaFree(ddprobs); cudaFree(dends); cudaFree(dval);
+    }
+
     cudaError_t e = cudaDeviceSynchronize();
     printf("[test_flow] %s\n", (fails || e) ? "FAILED" : "ALL PASSED");
     return (fails || e) ? 1 : 0;

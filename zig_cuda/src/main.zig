@@ -1459,6 +1459,8 @@ pub fn main() !void {
             model.backwardEncoderOnline(cublas, compute_stream, ob.valid, d_dh_online, ob.s_inv, B, K_cap, d_ds_enc, d_xhat_grad, d_ones, d_dummy_dw, d_xhat);
             model.chunk_proj.bwd(cublas, compute_stream, ob.packed_h, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
             cuda.jepa_hnet_pack_bwd(compute_stream, d_dpacked, ob.ends, ob.valid, d_dh_byte, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
+            // v17: zero-mean per-doc H-Net STE confidence gradient so router_q/k learn consistent word boundaries directly from JEPA!
+            cuda.jepa_hnet_ste_bwd(compute_stream, d_dpacked, d_h_byte, ob.ends, ob.valid, d_dprobs, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap), 0.5);
             cuda.jepa_cosine_router_bwd(compute_stream, d_dprobs, ob.rq, ob.rk, d_drq, d_drk, @intCast(B), @intCast(L), @intCast(D_b));
             model.router_q.bwd(cublas, compute_stream, d_h_byte, d_drq, d_dh_router_tmp, model.byte_sc.x_bf16, model.byte_sc.dy_bf16, B * L, cfg.use_bf16);
             cuda.jepa_add_inplace(compute_stream, d_dh_byte, d_dh_router_tmp, @intCast(B * L * D_b));

@@ -424,6 +424,74 @@ void jepa_hnet_pack_bwd(
     k_hnet_pack_bwd<<<B * K_cap, 128, 0, s>>>(dpacked_h, chunk_ends, valid_mask, dh_byte, B, L, D, K_cap);
 }
 
+/* Zero-mean per-document H-Net Straight-Through confidence gradient into router probs:
+ *   For valid chunks k of doc b ending at t_k: g_k = dot(dpacked_h[b, k], h_byte[b, t_k]).
+ *   Subtracting mean_k(g_k) keeps net push on compression ratio == 0 while teaching router_q/k
+ *   consistent word/space/morpheme boundaries directly from JEPA! */
+__global__ void k_hnet_ste_bwd(
+    const float* __restrict__ dpacked_h,
+    const float* __restrict__ h_byte,
+    const int32_t* __restrict__ chunk_ends,
+    const uint8_t* __restrict__ valid_mask,
+    float* __restrict__ dprobs,
+    int L, int D, int K_cap, float ste_scale
+) {
+    __shared__ float s_g[512];
+    __shared__ float s_mean;
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int K_lim = (K_cap < 512) ? K_cap : 512;
+
+    for (int k = tid; k < K_lim; k += blockDim.x) {
+        if (valid_mask[(size_t)b * K_cap + k]) {
+            int t_k = chunk_ends[(size_t)b * K_cap + k];
+            if (t_k > 0 && t_k < L - 1) {
+                const float* dp = dpacked_h + ((size_t)b * K_cap + k) * D;
+                const float* hb = h_byte + ((size_t)b * L + t_k) * D;
+                float acc = 0.0f;
+                for (int d = 0; d < D; ++d) acc += dp[d] * hb[d];
+                s_g[k] = acc;
+            } else {
+                s_g[k] = 0.0f;
+            }
+        } else {
+            s_g[k] = 0.0f;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        int cnt = 0;
+        for (int k = 0; k < K_lim; ++k) {
+            if (valid_mask[(size_t)b * K_cap + k]) {
+                int t_k = chunk_ends[(size_t)b * K_cap + k];
+                if (t_k > 0 && t_k < L - 1) { sum += s_g[k]; cnt++; }
+            }
+        }
+        s_mean = (cnt > 0) ? (sum / (float)cnt) : 0.0f;
+    }
+    __syncthreads();
+    const float m = s_mean;
+    for (int k = tid; k < K_lim; k += blockDim.x) {
+        if (valid_mask[(size_t)b * K_cap + k]) {
+            int t_k = chunk_ends[(size_t)b * K_cap + k];
+            if (t_k > 0 && t_k < L - 1) {
+                dprobs[(size_t)b * L + t_k] += ste_scale * (s_g[k] - m);
+            }
+        }
+    }
+}
+
+void jepa_hnet_ste_bwd(
+    jepa_stream_t stream,
+    const float* dpacked_h, const float* h_byte,
+    const int32_t* chunk_ends, const uint8_t* valid_mask,
+    float* dprobs, int B, int L, int D, int K_cap, float ste_scale
+) {
+    if (B <= 0 || K_cap <= 0 || ste_scale == 0.0f) return;
+    k_hnet_ste_bwd<<<B, 128, 0, (cudaStream_t)stream>>>(dpacked_h, h_byte, chunk_ends, valid_mask, dprobs, L, D, K_cap, ste_scale);
+}
+
 /* Exact backward of k_cosine_router_probs_w32: dprobs (B, L) -> d_rq (B, L, D), d_rk (B, L, D)
  * p_t = 0.5 * (1 - q_hat_t . k_hat_{t-1})  =>  dp/dsim = -0.5
  * dL/dq_t     = (-0.5 * dprobs[t]) * (k_hat_{t-1} - sim_t * q_hat_t) / ||q_t||

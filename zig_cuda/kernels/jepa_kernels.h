@@ -132,6 +132,8 @@ JEPA_API void jepa_qkv_split_bhl(jepa_stream_t stream, const float* qkv, float* 
 JEPA_API void jepa_qkv_merge_bhl(jepa_stream_t stream, const float* dq, const float* dk, const float* dv, float* dqkv, int B, int L, int H);
 JEPA_API void jepa_l2norm_hd32_fwd(jepa_stream_t stream, const float* x, float* y, int N_vecs, float eps);
 JEPA_API void jepa_l2norm_hd32_bwd(jepa_stream_t stream, const float* dy, const float* x, float* dx, int N_vecs, float eps);
+JEPA_API void jepa_l2norm_scale_hd32_fwd(jepa_stream_t stream, const float* x, const float* scale_h, float* y, int B, int H, int L, float eps);
+JEPA_API void jepa_l2norm_scale_hd32_bwd(jepa_stream_t stream, const float* dy, const float* x, const float* scale_h, float* dx, float* dscale_h, int B, int H, int L, float eps);
 JEPA_API void jepa_deltanet_gate_fwd(
     jepa_stream_t stream, const float* a_blh, const float* b_blh,
     const float* A_log, const float* dt_bias, float* g_bhl, float* beta_bhl, int B, int L, int H
@@ -243,6 +245,12 @@ JEPA_API void jepa_hnet_pack_bwd(
     jepa_stream_t stream,
     const float* dpacked_h, const int32_t* chunk_ends, const uint8_t* valid_mask,
     float* dh_byte, int B, int L, int D, int K_cap
+);
+JEPA_API void jepa_hnet_ste_bwd(
+    jepa_stream_t stream,
+    const float* dpacked_h, const float* h_byte,
+    const int32_t* chunk_ends, const uint8_t* valid_mask,
+    float* dprobs, int B, int L, int D, int K_cap, float ste_scale
 );
 
 JEPA_API void jepa_cosine_router_bwd(
