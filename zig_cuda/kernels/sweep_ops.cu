@@ -562,10 +562,11 @@ __global__ void k_vr_count(const uint8_t* __restrict__ mask, int N, float* __res
     }
 }
 
-// D13 variance floor on gain-free, unit-RMS document states x_hat. Now applied strictly across DIFFERENT documents
-// (1 sampled chunk per document + FIFO queue of Q >= 1024 past documents), NEVER across chunks of the same document:
-// within-document chunks stay 100% free to be correlated & predictable, while different documents stay full-rank isotropic!
-#define VR_STD_FLOOR 1.0f
+// D13 variance floor on gain-free, unit-RMS document states x_hat. Applied strictly across DIFFERENT documents
+// (1 sampled chunk per document + FIFO queue of Q >= 1024 past documents). Floor 0.6 keeps every dimension alive
+// (>= 36% of average energy across 1024 docs -> zero collapse) while allowing strong semantic dimensions to grow
+// above std 1.0 instead of forcing flat spherical isotropy (which 1.0 mathematically demanded on unit-RMS rows).
+#define VR_STD_FLOOR 0.6f
 
 /* Sample 1 valid chunk row per document b (preferring chunks ending >= ctx_lo so the state carries document context). */
 __global__ void k_sample_doc_rows(

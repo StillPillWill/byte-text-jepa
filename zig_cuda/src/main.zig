@@ -1210,8 +1210,9 @@ pub fn main() !void {
             const doc_cov_w: f32 = if (n_doc_total >= D / 2) cfg.vicreg_cov_weight * micro_scale else 0.0;
             cuda.memsetZero(d_doc_grad, n_doc_total * D * @sizeOf(f32), compute_stream);
             cuda.jepa_vicreg_masked(cublas, compute_stream, d_doc_buf, d_doc_mask, d_doc_grad, d_vic, d_vic_scratch, @intCast(n_doc_total), @intCast(D), cfg.vicreg_var_weight * micro_scale, doc_cov_w);
-            // Unbiased queue-importance scaling (N/B) scatters ONLY the B live document rows' gradients into d_xhat_grad.
-            const live_scale: f32 = @as(f32, @floatFromInt(n_doc_total)) / @as(f32, @floatFromInt(B));
+            // Norm-preserving queue scaling sqrt(N/B) scatters ONLY the B live document rows' gradients into d_xhat_grad
+            // (avoids the 33x whitening blowup of linear N/B that overpowered JEPA after step 500!).
+            const live_scale: f32 = @sqrt(@as(f32, @floatFromInt(n_doc_total)) / @as(f32, @floatFromInt(B)));
             cuda.jepa_scatter_add_rows(compute_stream, d_doc_grad, d_doc_rows, d_doc_valid, d_xhat_grad, @intCast(B), @intCast(D), live_scale);
             // Push current batch's B document states into the stop-grad FIFO ring buffer (exact multiple of B).
             cuda.memcpyD2D(d_doc_buf + (B + doc_q_head) * D, d_doc_buf, B * D * @sizeOf(f32), compute_stream);

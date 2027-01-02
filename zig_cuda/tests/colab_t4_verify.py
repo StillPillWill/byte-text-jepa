@@ -257,8 +257,8 @@ def main():
     print("\n=== [4/5] FineWeb-Edu stream (24 MB train + 4 MB val) ===", flush=True)
     tr_bin, va_bin = ensure_data()
 
-    # 5. 1,000-step --preset small JEPA proof-of-life run
-    steps = int(os.environ.get("JEPA_TEST_STEPS", "1000"))
+    # 5. 1,500-step --preset small JEPA proof-of-life run
+    steps = int(os.environ.get("JEPA_TEST_STEPS", "1500"))
     print(f"\n=== [5/5] {steps}-step --preset small JEPA proof-of-life run ===", flush=True)
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR)

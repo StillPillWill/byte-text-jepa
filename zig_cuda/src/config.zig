@@ -36,10 +36,10 @@ pub const ModelConfig = struct {
     grad_accum: usize = 4,
     ratio_loss_weight: f32 = 0.30,
     // D13 (revised 2027-01-02): Document-Queue VICReg on gain-free online states x_hat (1 sampled chunk per document
-    // + stop-grad FIFO queue of Q >= 1024 past documents). Variance/covariance are enforced strictly across DIFFERENT
-    // documents, so within-document chunks remain 100% free to be correlated & predictable while preventing collapse!
-    vicreg_var_weight: f32 = 0.50,
-    vicreg_cov_weight: f32 = 0.005,
+    // + stop-grad FIFO queue of Q >= 1024 past documents, VR_STD_FLOOR=0.6). Variance/covariance are enforced strictly
+    // across DIFFERENT documents so within-document chunks stay predictable and semantic dims can grow above std 1.0.
+    vicreg_var_weight: f32 = 0.25,
+    vicreg_cov_weight: f32 = 0.002,
     // Batch-centred JEPA loss: subtract the batch mean of predictions and targets before cosine (1 = on, hot-swappable).
     loss_center: f32 = 1.0,
     // Span-pooled targets: 1 = single chunk (no smearing). Hot-swappable.
@@ -165,8 +165,8 @@ pub const ModelConfig = struct {
             .grad_accum = 2,
             .steps = 3000,
             .warmup_steps = 100,
-            .muon_lr = 4e-4,
-            .adamw_lr = 4e-4,
+            .muon_lr = 6e-4,
+            .adamw_lr = 6e-4,
             .pred_lr_mult = 4.0,
             .ema_decay = 0.999,
         };

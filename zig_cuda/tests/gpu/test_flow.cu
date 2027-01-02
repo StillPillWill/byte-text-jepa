@@ -468,7 +468,7 @@ int main() {
         const int B_live = 4, Q_hist = 28, N = B_live + Q_hist, D = 16;
         std::vector<float> hh(N * D);
         std::vector<uint8_t> hmask(N, 1);
-        for (int i = 0; i < N * D; ++i) hh[i] = ((float)rand() / RAND_MAX - 0.5f) * 1.2f; // std ~0.35 < 1.0 -> var hinge active!
+        for (int i = 0; i < N * D; ++i) hh[i] = ((float)rand() / RAND_MAX - 0.5f) * 0.8f; // std ~0.23 < 0.6 -> var hinge active!
         float *dh = up(hh), *ddh, *dacc, *dscr;
         uint8_t* dm = up(hmask);
         cudaMalloc(&ddh, N * D * 4); cudaMalloc(&dacc, 16); cudaMalloc(&dscr, (N * D + D * D + D) * 4);
@@ -496,7 +496,7 @@ int main() {
             float fd = (lp - lm) / (2.0f * eps);
             max_fd_err = fmaxf(max_fd_err, fabsf(hddh[idx] - fd));
         }
-        bool ok = (hacc[0] > 0.3f && max_fd_err < 2e-3f);
+        bool ok = (hacc[0] > 0.15f && max_fd_err < 2e-3f);
         printf("  doc_queue vicreg FD check: var=%.3f cov=%.3f max|g-fd|=%.2e %s\n", hacc[0], hacc[1], max_fd_err, ok ? "OK" : "FAIL");
         if (!ok) fails++;
         cudaFree(dh); cudaFree(ddh); cudaFree(dacc); cudaFree(dscr); cudaFree(dm);
