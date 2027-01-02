@@ -24,8 +24,16 @@ DATA_DIR = Path("/content/t4_data")
 RUN_DIR = Path("/content/t4_run")
 
 
+def log(msg: str):
+    dt = time.time() - T_START
+    print(f"[{dt:6.1f}s] {msg}", flush=True)
+
+
+T_START = time.time()
+
+
 def run(cmd, cwd=None, env=None, check=True):
-    print(f"\n$ {' '.join(cmd) if isinstance(cmd, list) else cmd}", flush=True)
+    log(f"$ {' '.join(cmd) if isinstance(cmd, list) else cmd}")
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -237,8 +245,8 @@ def main():
     run([test_bin], env=env)
 
     # 3. Build jepa_train & run --branch-test
-    print(f"\n=== [3/5] Build jepa_train ({arch}) + --branch-test ===", flush=True)
-    run([zig, "build", "-Doptimize=ReleaseFast", f"-Dcuda_arch={arch}"], cwd=str(ZIG_DIR), env=env)
+    log(f"=== [3/5] Build jepa_train ({arch}) + --branch-test (compiling 7 CUDA kernels, ~60-90s on 2-core Colab CPU) ===")
+    run([zig, "build", "--summary", "all", "-Doptimize=ReleaseFast", f"-Dcuda_arch={arch}"], cwd=str(ZIG_DIR), env=env)
     exe = str(ZIG_DIR / "zig-out/bin/jepa_train")
     bt_cmd = [exe, "--preset", "small", "--branch-test", "--no-gdrive"]
     if not use_bf16:
