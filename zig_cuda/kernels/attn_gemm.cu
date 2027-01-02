@@ -24,6 +24,8 @@
  * ========================================================================= */
 
 static constexpr int AG_HD = 32;
+extern const int32_t* g_jepa_qs;  // D16 query branching (elementwise.cu): a query slot attends to the prefix and itself
+extern int g_jepa_bidir;          // Discrete Flow Matching decoder: bidirectional attention over the span slots
 static constexpr int AG_MAX_PER_LANE = 32;  // L <= 1024
 
 int jepa_gemm_f32_sb(
@@ -84,7 +86,7 @@ __device__ __forceinline__ uint16_t ag_f2bf(float x) {  // round to nearest even
 /* One warp per score row r = (b*H_q + hq)*L + t. In place: S -> P (BF16, in the row's own slot). */
 __global__ void k_attn_softmax_rows(
     float* __restrict__ S, float* __restrict__ lse, const uint8_t* __restrict__ valid_mask,
-    int H_q, int L, int rows
+    int H_q, int L, int rows, const int32_t* __restrict__ qs, int bidir
 ) {
     int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
@@ -94,6 +96,8 @@ __global__ void k_attn_softmax_rows(
     const uint8_t* vm = (valid_mask == nullptr) ? nullptr : valid_mask + (size_t)b * L;
     float* row = S + (size_t)r * L;
     bool q_ok = (vm == nullptr) || vm[t];
+    const int q0 = (qs != nullptr) ? qs[b] : -1;
+    const bool is_q = (q0 >= 0 && t >= q0);
     int n_per = (L + 31) >> 5;
 
     float vals[AG_MAX_PER_LANE];
@@ -103,7 +107,7 @@ __global__ void k_attn_softmax_rows(
         vals[i] = -1e30f;
         if (i < n_per) {
             int j = lane + 32 * i;
-            if (q_ok && j <= t && (vm == nullptr || vm[j])) vals[i] = row[j];
+            if (q_ok && (bidir || j <= t) && (vm == nullptr || vm[j]) && (!is_q || j < q0 || j == t)) vals[i] = row[j];
             m = fmaxf(m, vals[i]);
         }
     }
@@ -139,7 +143,7 @@ __global__ void k_attn_softmax_rows(
 __global__ void k_attn_ds_rows(
     float* __restrict__ S, float* __restrict__ dP, const float* __restrict__ lse,
     const float* __restrict__ dout, const float* __restrict__ out, const uint8_t* __restrict__ valid_mask,
-    int H_q, int L, int rows, float scale
+    int H_q, int L, int rows, float scale, const int32_t* __restrict__ qs, int bidir
 ) {
     int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
@@ -148,6 +152,8 @@ __global__ void k_attn_ds_rows(
     int b = (r / L) / H_q;
     const uint8_t* vm = (valid_mask == nullptr) ? nullptr : valid_mask + (size_t)b * L;
     bool q_ok = (vm == nullptr) || vm[t];
+    const int q0 = (qs != nullptr) ? qs[b] : -1;
+    const bool is_q = (q0 >= 0 && t >= q0);
 
     float Dt = dout[(size_t)r * AG_HD + lane] * out[(size_t)r * AG_HD + lane];
 #pragma unroll
@@ -161,7 +167,7 @@ __global__ void k_attn_ds_rows(
     for (int base = 0; base < L; base += 32) {  // uniform trip count: every lane reaches the __syncwarp
         const int j = base + lane;
         float p = 0.0f, ds = 0.0f;
-        if (j < L && q_ok && j <= t && (vm == nullptr || vm[j])) {
+        if (j < L && q_ok && (bidir || j <= t) && (vm == nullptr || vm[j]) && (!is_q || j < q0 || j == t)) {
             p = __expf(srow[j] - lse_t);
             ds = p * (drow[j] - Dt) * scale;
         }
@@ -200,7 +206,7 @@ int jepa_attn_gemm_fwd(
     int rc = ag_gemm_bf16_sb(h, 0, 1, GL, L, AG_HD, scale, qb, AG_HD, sQ, kb, AG_HD, sK, 0.0f, S, L, sS, batch);
     if (rc) return rc;
     const int rows = B * H_q * L;
-    k_attn_softmax_rows<<<ag_rows_blocks(rows), 256, 0, (cudaStream_t)stream>>>(S, lse, valid_mask, H_q, L, rows);
+    k_attn_softmax_rows<<<ag_rows_blocks(rows), 256, 0, (cudaStream_t)stream>>>(S, lse, valid_mask, H_q, L, rows, g_jepa_qs, g_jepa_bidir);
     const uint16_t* Pb = reinterpret_cast<const uint16_t*>(S);
     return ag_gemm_bf16_sb(h, 0, 0, GL, AG_HD, L, 1.0f, Pb, 2 * L, 2 * sS, vb, AG_HD, sK, 0.0f, out, AG_HD, sQ, batch);
 }
@@ -233,7 +239,7 @@ int jepa_attn_gemm_bwd(
     if ((rc = ag_gemm_bf16_sb(h, 0, 1, GL, L, AG_HD, scale, qb, AG_HD, sQ, kb, AG_HD, sK, 0.0f, S, L, sS, batch))) return rc;
     if ((rc = ag_gemm_bf16_sb(h, 0, 1, GL, L, AG_HD, 1.0f, dob, AG_HD, sQ, vb, AG_HD, sK, 0.0f, dS, L, sS, batch))) return rc;
     const int rows = B * H_q * L;
-    k_attn_ds_rows<<<ag_rows_blocks(rows), 256, 0, (cudaStream_t)stream>>>(S, dS, lse, dout, out, valid_mask, H_q, L, rows, scale);
+    k_attn_ds_rows<<<ag_rows_blocks(rows), 256, 0, (cudaStream_t)stream>>>(S, dS, lse, dout, out, valid_mask, H_q, L, rows, scale, g_jepa_qs, g_jepa_bidir);
     const uint16_t* Pb = reinterpret_cast<const uint16_t*>(S);
     const uint16_t* dSb = reinterpret_cast<const uint16_t*>(dS);
     if ((rc = ag_gemm_bf16_sb(h, 0, 0, GL, AG_HD, L, 1.0f, dSb, 2 * L, 2 * sS, kb, AG_HD, sK, 0.0f, dq, AG_HD, sQ, batch))) return rc;

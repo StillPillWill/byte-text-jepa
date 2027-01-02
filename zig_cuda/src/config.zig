@@ -23,37 +23,42 @@ pub const ModelConfig = struct {
     // Unified Qwen 4-style 3:1 causal hybrid backbone (4 x [3x DeltaNet + 1x QSA])
     d_model: usize = 768,
     num_layers: usize = 16,
+    // D16 (owner): the backbone is split, not extended. Layers [0, enc_layers) build the world state s(t) (and, as
+    // their EMA copy, the target y); layers [enc_layers, num_layers) + the horizon head are the predictor.
+    // 12 / 4: three [1 QSA + 3 DeltaNet] blocks build the world, the fourth block predicts.
+    enc_layers: usize = 12,
     num_heads: usize = 24, // 24 * 32 = 768
     qsa_kv_heads: usize = 6, // 4:1 GQA
     ffn_hidden: usize = 2048, // multiple of 128 for Tensor Cores
 
     seq_len: usize = 2048,
-    batch_size: usize = 16, // 16 x 8 grad_accum = 128 docs/step (262 KB/step)
-    grad_accum: usize = 8,
+    batch_size: usize = 32, // 32 x 4 grad_accum = 128 docs/step (262 KB/step)
+    grad_accum: usize = 4,
     ratio_loss_weight: f32 = 0.30,
     // D13 (revised 2027-01-01): VICReg on the online states s(t), all valid chunks of the micro-batch.
     // The diag run showed the online encoder collapsing first (predictor -> average target); this rules it out.
     // VICReg paper ratios (inv : var : cov = 25 : 25 : 1), with the ln-cos loss as the invariance term.
-    vicreg_var_weight: f32 = 1.0,
-    vicreg_cov_weight: f32 = 0.04,
+    vicreg_var_weight: f32 = 0.25,
+    vicreg_cov_weight: f32 = 0.01, // light: consecutive chunks of one document are legitimately correlated
     // Predictor (horizon_gate/up/down) learning rate = base LR x this. BYOL/DirectPred-style JEPAs train the
     // predictor faster than the encoder so it tracks the current encoder; hot-swappable, set from the live run.
-    pred_lr_mult: f32 = 1.0,
-    ema_decay: f32 = 0.992,
+    pred_lr_mult: f32 = 1.5, // D16 + FM: predictor denoiser trains 1.5x faster than encoder (hot-swappable)
+    ema_decay: f32 = 0.997, // reached after cosine ramp 0.990 -> ema_decay over 5k steps
     // D11: scales the decoder's gradient into the JEPA (predictor + encoder). 0 = stop-gradient (default).
     dec_grad_weight: f32 = 0.0,
+    recon_weight: f32 = 0.0, // T3: weight of the reconstruction head's s(t) gradient (rebuild the SPAN bytes just read); 0 = off
 
     // D8/D9/P5 swept targets (phase 1: horizon capped inside the window).
-    ctx_lo: usize = 768, // contexts are router chunk ends in [ctx_lo, ctx_hi] (bytes)
+    ctx_lo: usize = 256, // contexts are router chunk ends in [ctx_lo, ctx_hi] (bytes)
     ctx_hi: usize = 1024,
-    n_min: usize = 128, // horizon floor (bytes)
+    n_min: usize = 32, // horizon floor (bytes): matches SD.SPAN=32 for exact bookend + short-to-long curriculum
     n_max: usize = 1024, // horizon cap (bytes)
-    ctx_per_row: usize = 16, // context positions sampled per window (was 4: <1% of chunks got a gradient; 16 costs ~1% step time)
-    tgt_per_ctx: usize = 8, // targets per context, log-uniform in n
-    horizon_amp: f32 = 1.0, // amplitude of the sinusoidal log-n horizon features
+    ctx_per_row: usize = 2, // D16: context cutoffs t per window; each is one predictor row of K_cap/ctx_per_row slots
+    tgt_per_ctx: usize = 16, // D16: query tokens per cutoff (branched, each sees only s_1..s_k), horizons log-uniform in [n_min, n_max]
+    horizon_amp: f32 = 0.35, // scaled sinusoidal amp so z_tau keeps high SNR into Layer 12 RMSNorm
 
-    // D5/D12 state-only decoder.
-    dec_span: usize = 128, // bytes decoded from y_hat(t + dec_span)
+    // D5/D12 Block-Masked Discrete Flow Matching state decoder.
+    dec_span: usize = 32, // bytes decoded after t via 8-step Block-Masked DFM (reads s(t), y_hat(t + 128))
     emit_eps: f32 = 0.5, // P4: emit the longest run whose summed doubt sum(1 - p_i) stays <= emit_eps
 
     // =========================================================================
@@ -64,7 +69,7 @@ pub const ModelConfig = struct {
     weight_decay: f32 = 0.01,
     max_grad_norm: f32 = 1.0,
     steps: usize = 30000, // ~3.93 GB raw code (~1B BPE-equiv tokens)
-    warmup_steps: usize = 1000,
+    warmup_steps: usize = 300,
     min_lr_ratio: f32 = 0.10,
     use_bf16: bool = true,
 
@@ -123,6 +128,7 @@ pub const ModelConfig = struct {
     pub fn rtx3090Medium140M() ModelConfig {
         var c = ModelConfig{};
         c.num_layers = 12;
+        c.enc_layers = 8; // D16: two world-building blocks, one predictor block
         c.steps = 20000;
         return c;
     }
@@ -135,6 +141,7 @@ pub const ModelConfig = struct {
             .byte_heads = 4,
             .d_model = 256,
             .num_layers = 8,
+            .enc_layers = 4, // D16: one world-building block, one predictor block
             .num_heads = 8,
             .qsa_kv_heads = 2,
             .ffn_hidden = 688,

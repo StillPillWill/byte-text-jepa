@@ -61,6 +61,33 @@ pub const Linear = struct {
         );
     }
 
+    pub fn fwdPrecastBf16(self: Linear, cublas: cuda.CublasHandle, s: cuda.Stream, x_bf16: [*]const u16, y_bf16: [*]u16, rows: usize) void {
+        _ = cuda.jepa_gemm_bf16(
+            cublas, s, 0, 0,
+            @intCast(rows), @intCast(self.out_dim), @intCast(self.in_dim),
+            1.0, x_bf16, self.w_bf16, 0.0, y_bf16,
+        );
+    }
+
+    pub fn bwdPrecastDyBf16(
+        self: Linear, cublas: cuda.CublasHandle, s: cuda.Stream,
+        x_bf16: [*]const u16, dy_bf16: [*]const u16, dx: ?[*]f32,
+        rows: usize, scale: f32, dx_accum: bool,
+    ) void {
+        _ = cuda.jepa_gemm_bf16_f32out(
+            cublas, s, 1, 0,
+            @intCast(self.in_dim), @intCast(self.out_dim), @intCast(rows),
+            scale, x_bf16, dy_bf16, 1.0, self.dw,
+        );
+        if (dx) |dx_ptr| {
+            _ = cuda.jepa_gemm_bf16_f32out(
+                cublas, s, 0, 1,
+                @intCast(rows), @intCast(self.in_dim), @intCast(self.out_dim),
+                scale, dy_bf16, self.w_bf16, if (dx_accum) 1.0 else 0.0, dx_ptr,
+            );
+        }
+    }
+
     pub fn bwdPrecast(
         self: Linear, cublas: cuda.CublasHandle, s: cuda.Stream,
         x_bf16: [*]const u16, dy: [*]const f32, dx: ?[*]f32,
@@ -211,21 +238,30 @@ pub const LayerFwdCache = struct {
     lse: [*]f32,
     ff_gate: [*]f32,
     ff_up: [*]f32,
+    ff_gate_bf16: [*]u16,
+    ff_up_bf16: [*]u16,
     // FFN recompute: gate/up are not stored; forward writes them to the scratch d_gate/d_up and backward recomputes
     // them from x_norm2_bf16 (same BF16 input, same GEMM -> same values). Saves 2 x rows x d_ff floats per layer.
     ffn_recompute: bool = false,
+    // BF16 FFN cache: stores gate/up in BF16 (2x smaller than FP32) -> eliminates FFN recompute GEMMs AND dgate/dup casts!
+    ffn_bf16_cache: bool = false,
 
     pub fn init(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool) LayerFwdCache {
-        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, false);
+        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, false, false);
     }
 
     pub fn initRecompute(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool) LayerFwdCache {
-        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, true);
+        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, true, false);
     }
 
-    fn initEx(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool, recompute: bool) LayerFwdCache {
+    pub fn initBf16Ffn(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool) LayerFwdCache {
+        return initEx(a, max_rows, max_ck_slots, d_model, d_ff, num_heads, kv_heads, is_qsa, alloc_ckpts, false, true);
+    }
+
+    fn initEx(a: *cuda.DeviceArena, max_rows: usize, max_ck_slots: usize, d_model: usize, d_ff: usize, num_heads: usize, kv_heads: usize, is_qsa: bool, alloc_ckpts: bool, recompute: bool, bf16_ffn: bool) LayerFwdCache {
         const rd = max_rows * d_model;
-        const rff = if (recompute) 1 else max_rows * d_ff;
+        const rff = if (recompute or bf16_ffn) 1 else max_rows * d_ff;
+        const rff_bf = if (bf16_ffn) max_rows * d_ff else 1;
         const bh_l = max_rows * num_heads;
         const kv_rd = max_rows * kv_heads * 32;
         return .{
@@ -251,7 +287,10 @@ pub const LayerFwdCache = struct {
             .lse = a.alloc(f32, if (is_qsa) bh_l else 1),
             .ff_gate = a.alloc(f32, rff),
             .ff_up = a.alloc(f32, rff),
+            .ff_gate_bf16 = a.alloc(u16, rff_bf),
+            .ff_up_bf16 = a.alloc(u16, rff_bf),
             .ffn_recompute = recompute,
+            .ffn_bf16_cache = bf16_ffn,
         };
     }
 };
@@ -338,6 +377,9 @@ pub const LayerScratch = struct {
 
 /// --attn-ref: run attention on the reference kernels (qsa_attn.cu) instead of the GEMM path, for A/B timing.
 pub var attn_use_ref: bool = false;
+/// True while the D16 predictor runs with several query tokens per row (jepa_set_query_start is set): only the GEMM
+/// attention path implements the query mask, so the reference path must never run then.
+pub var query_branch_active: bool = false;
 /// Diagnostics (--diag-dir): called with each layer's input/output activations. tag: 'b' online bytes, 'B' EMA bytes,
 /// 'o' online backbone, 'e' EMA backbone; l = 0 is the layer stack's input, l = i + 1 the output of layer i.
 pub var diag_hook: ?*const fn (tag: u8, l: usize, x: [*]const f32) void = null;
@@ -470,9 +512,7 @@ pub const HybridLayer = struct {
             }
 
             cuda.jepa_causal_conv1d_silu_fwd(s, c.qkv_raw, self.conv_w.?, self.conv_b.?, sc.qkv_conv, @intCast(B), @intCast(L), @intCast(3 * D));
-            cuda.jepa_qkv_split_bhl(s, sc.qkv_conv, c.q_raw, c.k_raw, c.v_bhl, @intCast(B), @intCast(L), @intCast(H));
-            cuda.jepa_l2norm_hd32_fwd(s, c.q_raw, c.q_norm, @intCast(B * H * L), 1e-6);
-            cuda.jepa_l2norm_hd32_fwd(s, c.k_raw, c.k_norm, @intCast(B * H * L), 1e-6);
+            cuda.jepa_qkv_split_l2norm_bhl(s, sc.qkv_conv, c.q_raw, c.k_raw, c.q_norm, c.k_norm, c.v_bhl, @intCast(B), @intCast(L), @intCast(H), 1e-6);
             cuda.jepa_deltanet_gate_fwd(s, c.a_blh, c.b_blh, self.A_log.?, self.dt_bias.?, c.g_bhl, c.beta_bhl, @intCast(B), @intCast(L), @intCast(H));
 
             cuda.jepa_deltanet_sram_fwd(
@@ -506,6 +546,7 @@ pub const HybridLayer = struct {
             cuda.jepa_l2norm_hd32_fwd(s, c.k_raw, c.k_norm, @intCast(B * H_kv * L), 1e-6);
             cuda.jepa_rope_fwd(s, c.q_norm, c.k_norm, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L), 32, 10000.0);
 
+            if (query_branch_active and !useGemmAttn(sc, B, H, L)) std.debug.panic("query-branch predictor needs the GEMM attention path (B={d} L={d})", .{ B, L });
             if (useGemmAttn(sc, B, H, L)) {
                 const rc = cuda.jepa_attn_gemm_fwd(cublas, s, c.q_norm, c.k_norm, c.v_bhl, valid_mask, c.o_bhl, c.lse, sc.attn_s.?, @intCast(B), @intCast(H), @intCast(H_kv), @intCast(L));
                 if (rc != 0) std.debug.panic("jepa_attn_gemm_fwd failed: {d}", .{rc});
@@ -530,21 +571,28 @@ pub const HybridLayer = struct {
             cuda.jepa_cast_f32_to_bf16(s, sc.norm_tmp, c.x_norm2_bf16, @intCast(rows * D));
         }
 
-        const ff_gate = if (c.ffn_recompute) sc.d_gate else c.ff_gate;
-        const ff_up = if (c.ffn_recompute) sc.d_up else c.ff_up;
-        if (use_bf16) {
-            self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_gate, rows);
-            self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_up, rows);
-        } else {
-            self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, ff_gate, sc.x_bf16, rows, false);
-            self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, ff_up, sc.x_bf16, rows, false);
-        }
-        if (use_bf16) {
-            cuda.jepa_swiglu_fwd_bf16out(s, ff_gate, ff_up, sc.x_bf16, @intCast(rows * d_ff));
+        if (use_bf16 and c.ffn_bf16_cache) {
+            self.ffn.w_gate.fwdPrecastBf16(cublas, s, c.x_norm2_bf16, c.ff_gate_bf16, rows);
+            self.ffn.w_up.fwdPrecastBf16(cublas, s, c.x_norm2_bf16, c.ff_up_bf16, rows);
+            cuda.jepa_swiglu_fwd_bf16(s, c.ff_gate_bf16, c.ff_up_bf16, sc.x_bf16, @intCast(rows * d_ff));
             self.ffn.w_down.fwdPrecast(cublas, s, sc.x_bf16, sc.sub_out, rows);
         } else {
-            cuda.jepa_swiglu_fwd(s, ff_gate, ff_up, sc.ff_act, @intCast(rows * d_ff));
-            self.ffn.w_down.fwd(cublas, s, sc.ff_act, sc.sub_out, sc.x_bf16, rows, false);
+            const ff_gate = if (c.ffn_recompute) sc.d_gate else c.ff_gate;
+            const ff_up = if (c.ffn_recompute) sc.d_up else c.ff_up;
+            if (use_bf16) {
+                self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_gate, rows);
+                self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_up, rows);
+            } else {
+                self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, ff_gate, sc.x_bf16, rows, false);
+                self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, ff_up, sc.x_bf16, rows, false);
+            }
+            if (use_bf16) {
+                cuda.jepa_swiglu_fwd_bf16out(s, ff_gate, ff_up, sc.x_bf16, @intCast(rows * d_ff));
+                self.ffn.w_down.fwdPrecast(cublas, s, sc.x_bf16, sc.sub_out, rows);
+            } else {
+                cuda.jepa_swiglu_fwd(s, ff_gate, ff_up, sc.ff_act, @intCast(rows * d_ff));
+                self.ffn.w_down.fwd(cublas, s, sc.ff_act, sc.sub_out, sc.x_bf16, rows, false);
+            }
         }
         cuda.jepa_add_out(s, c.x_mid, sc.sub_out, x_out, @intCast(rows * D));
     }
@@ -556,38 +604,46 @@ pub const HybridLayer = struct {
         B: usize, L: usize, D: usize, d_ff: usize, H: usize, H_kv: usize, use_bf16: bool,
     ) void {
         const rows = B * L;
-        var ff_gate = c.ff_gate;
-        var ff_up = c.ff_up;
-        if (c.ffn_recompute) {
-            // Recompute gate/up into d_gate/d_up from the stored BF16 input; swiglu_bwd below then overwrites them
-            // in place with their gradients (one thread per element reads all inputs before writing).
-            ff_gate = sc.d_gate;
-            ff_up = sc.d_up;
+        if (use_bf16 and c.ffn_bf16_cache) {
+            cuda.jepa_swiglu_fwd_bf16(s, c.ff_gate_bf16, c.ff_up_bf16, sc.x_bf16, @intCast(rows * d_ff));
+            self.ffn.w_down.bwdPrecast(cublas, s, sc.x_bf16, dx_inout, sc.d_act, sc.dy_bf16, rows, 1.0, false);
+            cuda.jepa_swiglu_bwd_bf16(s, sc.d_act, c.ff_gate_bf16, c.ff_up_bf16, sc.dy_bf16, sc.x_bf16, @intCast(rows * d_ff));
+            self.ffn.w_gate.bwdPrecastDyBf16(cublas, s, c.x_norm2_bf16, sc.dy_bf16, sc.d_norm, rows, 1.0, false);
+            self.ffn.w_up.bwdPrecastDyBf16(cublas, s, c.x_norm2_bf16, sc.x_bf16, sc.d_norm, rows, 1.0, true);
+        } else {
+            var ff_gate = c.ff_gate;
+            var ff_up = c.ff_up;
+            if (c.ffn_recompute) {
+                // Recompute gate/up into d_gate/d_up from the stored BF16 input; swiglu_bwd below then overwrites them
+                // in place with their gradients (one thread per element reads all inputs before writing).
+                ff_gate = sc.d_gate;
+                ff_up = sc.d_up;
+                if (use_bf16) {
+                    self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_gate, rows);
+                    self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_up, rows);
+                } else {
+                    cuda.jepa_cast_bf16_to_f32(s, c.x_norm2_bf16, sc.norm_tmp, @intCast(rows * D));
+                    self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, ff_gate, sc.x_bf16, rows, false);
+                    self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, ff_up, sc.x_bf16, rows, false);
+                }
+            }
             if (use_bf16) {
-                self.ffn.w_gate.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_gate, rows);
-                self.ffn.w_up.fwdPrecast(cublas, s, c.x_norm2_bf16, ff_up, rows);
+                cuda.jepa_swiglu_fwd_bf16out(s, ff_gate, ff_up, sc.x_bf16, @intCast(rows * d_ff));
+                self.ffn.w_down.bwdPrecast(cublas, s, sc.x_bf16, dx_inout, sc.d_act, sc.dy_bf16, rows, 1.0, false);
+            } else {
+                cuda.jepa_swiglu_fwd(s, ff_gate, ff_up, sc.ff_act, @intCast(rows * d_ff));
+                self.ffn.w_down.bwd(cublas, s, sc.ff_act, dx_inout, sc.d_act, sc.x_bf16, sc.dy_bf16, rows, false);
+            }
+            cuda.jepa_swiglu_bwd(s, sc.d_act, ff_gate, ff_up, sc.d_gate, sc.d_up, @intCast(rows * d_ff));
+            if (use_bf16) {
+                self.ffn.w_gate.bwdPrecast(cublas, s, c.x_norm2_bf16, sc.d_gate, sc.d_norm, sc.dy_bf16, rows, 1.0, false);
+                self.ffn.w_up.bwdPrecast(cublas, s, c.x_norm2_bf16, sc.d_up, sc.d_norm, sc.dy_bf16, rows, 1.0, true);
             } else {
                 cuda.jepa_cast_bf16_to_f32(s, c.x_norm2_bf16, sc.norm_tmp, @intCast(rows * D));
-                self.ffn.w_gate.fwd(cublas, s, sc.norm_tmp, ff_gate, sc.x_bf16, rows, false);
-                self.ffn.w_up.fwd(cublas, s, sc.norm_tmp, ff_up, sc.x_bf16, rows, false);
+                self.ffn.w_gate.bwd(cublas, s, sc.norm_tmp, sc.d_gate, sc.d_norm, sc.x_bf16, sc.dy_bf16, rows, false);
+                self.ffn.w_up.bwd(cublas, s, sc.norm_tmp, sc.d_up, sc.d_sub, sc.x_bf16, sc.dy_bf16, rows, false);
+                cuda.jepa_add_inplace(s, sc.d_norm, sc.d_sub, @intCast(rows * D));
             }
-        }
-        if (use_bf16) {
-            cuda.jepa_swiglu_fwd_bf16out(s, ff_gate, ff_up, sc.x_bf16, @intCast(rows * d_ff));
-            self.ffn.w_down.bwdPrecast(cublas, s, sc.x_bf16, dx_inout, sc.d_act, sc.dy_bf16, rows, 1.0, false);
-        } else {
-            cuda.jepa_swiglu_fwd(s, ff_gate, ff_up, sc.ff_act, @intCast(rows * d_ff));
-            self.ffn.w_down.bwd(cublas, s, sc.ff_act, dx_inout, sc.d_act, sc.x_bf16, sc.dy_bf16, rows, false);
-        }
-        cuda.jepa_swiglu_bwd(s, sc.d_act, ff_gate, ff_up, sc.d_gate, sc.d_up, @intCast(rows * d_ff));
-        if (use_bf16) {
-            self.ffn.w_gate.bwdPrecast(cublas, s, c.x_norm2_bf16, sc.d_gate, sc.d_norm, sc.dy_bf16, rows, 1.0, false);
-            self.ffn.w_up.bwdPrecast(cublas, s, c.x_norm2_bf16, sc.d_up, sc.d_norm, sc.dy_bf16, rows, 1.0, true);
-        } else {
-            cuda.jepa_cast_bf16_to_f32(s, c.x_norm2_bf16, sc.norm_tmp, @intCast(rows * D));
-            self.ffn.w_gate.bwd(cublas, s, sc.norm_tmp, sc.d_gate, sc.d_norm, sc.x_bf16, sc.dy_bf16, rows, false);
-            self.ffn.w_up.bwd(cublas, s, sc.norm_tmp, sc.d_up, sc.d_sub, sc.x_bf16, sc.dy_bf16, rows, false);
-            cuda.jepa_add_inplace(s, sc.d_norm, sc.d_sub, @intCast(rows * D));
         }
         cuda.jepa_rmsnorm_bwd(s, sc.d_norm, c.x_mid, self.norm2.w, c.inv_rms2, sc.d_sub, self.norm2.dw, @intCast(rows), @intCast(D));
         cuda.jepa_add_inplace(s, dx_inout, sc.d_sub, @intCast(rows * D));
@@ -609,9 +665,7 @@ pub const HybridLayer = struct {
                 s, sc.d_g_bhl, sc.d_beta_bhl, c.a_blh, c.b_blh, self.A_log.?, self.dt_bias.?,
                 sc.d_a_blh, sc.d_b_blh, self.dA_log.?, self.ddt_bias.?, @intCast(B), @intCast(L), @intCast(H),
             );
-            cuda.jepa_l2norm_hd32_bwd(s, sc.d_q_norm, c.q_raw, sc.d_q_raw, @intCast(B * H * L), 1e-6);
-            cuda.jepa_l2norm_hd32_bwd(s, sc.d_k_norm, c.k_raw, sc.d_k_raw, @intCast(B * H * L), 1e-6);
-            cuda.jepa_qkv_merge_bhl(s, sc.d_q_raw, sc.d_k_raw, sc.d_v_bhl, sc.d_qkv_conv, @intCast(B), @intCast(L), @intCast(H));
+            cuda.jepa_l2norm_qkv_merge_bhl(s, sc.d_q_norm, sc.d_k_norm, sc.d_v_bhl, c.q_raw, c.k_raw, sc.d_qkv_conv, @intCast(B), @intCast(L), @intCast(H), 1e-6);
 
             cuda.jepa_causal_conv1d_silu_bwd(s, sc.d_qkv_conv, c.qkv_raw, self.conv_w.?, self.conv_b.?, sc.d_qkv_raw, self.dconv_w.?, self.dconv_b.?, @intCast(B), @intCast(L), @intCast(3 * D));
 
@@ -632,6 +686,7 @@ pub const HybridLayer = struct {
             }
         } else {
             cuda.jepa_transpose_blhd_to_bhld(s, sc.d_o_gated, sc.d_o_bhl, @intCast(B), @intCast(L), @intCast(H));
+            if (query_branch_active and !useGemmAttn(sc, B, H, L)) std.debug.panic("query-branch predictor needs the GEMM attention path (B={d} L={d})", .{ B, L });
             if (useGemmAttn(sc, B, H, L)) {
                 const rc = cuda.jepa_attn_gemm_bwd(
                     cublas, s, sc.d_o_bhl, c.o_bhl, c.lse, c.q_norm, c.k_norm, c.v_bhl, valid_mask,
@@ -736,13 +791,16 @@ pub const JepaFullModel = struct {
 
     layers: []HybridLayer,
     ema_layers: []HybridLayer,
-    final_norm: RmsNormParam,
-    ema_final_norm: RmsNormParam,
-    horizon_gate: Linear,
-    horizon_up: Linear,
-    horizon_down: Linear,
-
-    // Learned 4-horizon embeddings: e_1n, e_2n, e_4n, e_8n (4 x D)
+    final_norm: RmsNormParam, // predictor output norm (after layer num_layers)
+    ema_final_norm: RmsNormParam, // unused by the EMA pass since D16 (kept so the EMA arena mirrors the online one)
+    enc_norm: RmsNormParam, // D16: world-state norm after layer enc_layers -> s(t)
+    ema_enc_norm: RmsNormParam, // D16: the target's norm -> y
+    q_emb: RmsNormParam, // D16: learned blank query token q; q(n) = q_emb + sinusoid(log n), AdamW
+    pred_in: [*]f32, // (B*K, D) predictor input of the training pass: [x_1 .. x_k, q(n), 0 ..]
+    pred_valid: [*]u8, // (B*K) training pass (read again by backwardPredictor)
+    pred_valid_fo: [*]u8, // (B*K) forward-only passes, so they never clobber the training mask
+    pred_qs: [*]i32, // (B*K, used R) first query slot per predictor row, training pass
+    pred_qs_fo: [*]i32, // same, forward-only passes
 
     // Online zero-recompute cache + single shared forward-only EMA Target scratch!
     online_inputs: [][*]f32,
@@ -763,14 +821,14 @@ pub const JepaFullModel = struct {
         const K_cap = cfg.kCap();
 
         const on_rows = B * K_cap;
-        const on_ck = B * ((K_cap + 3) / 4);
+        const on_ck = B * ((K_cap + 7) / 8); // matches CKPT_STRIDE = 8 in deltanet.cu (2x less VRAM & HBM traffic!)
         // D1/D8: the EMA target now runs one causal pass over the full window (B x K_cap rows).
         const tg_rows = on_rows;
         const max_rows = @max(on_rows, tg_rows);
 
         const byte_ff = cfg.d_byte * 3;
         const max_byte_rows = B * L;
-        const max_byte_ck = B * ((L + 3) / 4);
+        const max_byte_ck = B * ((L + 7) / 8);
 
         // 10.6 GB activation arena: Online (6.8 GB) + Byte (1.4 GB) + 1x EMA Target fwd (0.5 GB) + Scratch (0.7 GB)!
         var act_a = cuda.DeviceArena.initGrowable(); // exact size: holds what is allocated below and no more
@@ -785,7 +843,10 @@ pub const JepaFullModel = struct {
         const byte_caches = try allocator.alloc(LayerFwdCache, cfg.byte_layers);
         for (0..cfg.byte_layers) |bl| {
             byte_layers[bl] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false);
-            byte_caches[bl] = LayerFwdCache.initRecompute(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true);
+            byte_caches[bl] = if (cfg.use_bf16)
+                LayerFwdCache.initBf16Ffn(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true)
+            else
+                LayerFwdCache.initRecompute(&act_a, max_byte_rows, max_byte_ck, cfg.d_byte, byte_ff, cfg.byte_heads, cfg.byte_heads, false, true);
         }
 
         const router_q = Linear.init(&w_a, &g_a, &o_a, &b_a, cfg.d_byte, cfg.d_byte);
@@ -795,15 +856,17 @@ pub const JepaFullModel = struct {
         const layers = try allocator.alloc(HybridLayer, cfg.num_layers);
         const online_caches = try allocator.alloc(LayerFwdCache, cfg.num_layers);
         for (0..cfg.num_layers) |l| {
-            const is_qsa = ((l + 1) % 4 == 0);
+            const is_qsa = (l % 4 == 0); // owner: attention precedes the DeltaNets in every [1 QSA + 3 DeltaNet] block
             layers[l] = HybridLayer.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa);
-            online_caches[l] = LayerFwdCache.initRecompute(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true);
+            online_caches[l] = if (cfg.use_bf16)
+                LayerFwdCache.initBf16Ffn(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true)
+            else
+                LayerFwdCache.initRecompute(&act_a, on_rows, on_ck, cfg.d_model, cfg.ffn_hidden, cfg.num_heads, cfg.qsa_kv_heads, is_qsa, true);
         }
 
         const final_norm = RmsNormParam.init(&w_a, &g_a, &o_a, cfg.d_model);
-        const horizon_gate = Linear.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden);
-        const horizon_up = Linear.init(&w_a, &g_a, &o_a, &b_a, cfg.d_model, cfg.ffn_hidden);
-        const horizon_down = Linear.init(&w_a, &g_a, &o_a, &b_a, cfg.ffn_hidden, cfg.d_model);
+        const enc_norm = RmsNormParam.init(&w_a, &g_a, &o_a, cfg.d_model);
+        const q_emb = RmsNormParam.init(&w_a, &g_a, &o_a, cfg.d_model); // keeps the 0.02 Gaussian init below
 
         // Exact-size EMA Target weight shadow arenas (only ~745 MB total, frees 6.5+ GB!)
         var ema_w_a = cuda.DeviceArena.init(w_a.offset + 4096);
@@ -825,6 +888,7 @@ pub const JepaFullModel = struct {
         const ema_layers = try allocator.alloc(HybridLayer, cfg.num_layers);
         for (0..cfg.num_layers) |l| ema_layers[l] = layers[l].remapEma(wb, eb, bb, ebb);
         const ema_final_norm = remapNorm(final_norm, wb, eb);
+        const ema_enc_norm = remapNorm(enc_norm, wb, eb);
 
 
         const byte_inputs = try allocator.alloc([*]f32, cfg.byte_layers + 1);
@@ -864,8 +928,6 @@ pub const JepaFullModel = struct {
         for (h_tmp[0 .. cfg.d_byte * cfg.d_byte]) |*v| v.* += (rand.float(f32) - 0.5) * 0.01;
         cuda.memcpyH2D(router_k.w, h_tmp.ptr, cfg.d_byte * cfg.d_byte * @sizeOf(f32), stream);
 
-        fillGaussianLike(h_tmp[0 .. cfg.ffn_hidden * cfg.d_model], resid_std, rand);
-        cuda.memcpyH2D(horizon_down.w, h_tmp.ptr, cfg.ffn_hidden * cfg.d_model * @sizeOf(f32), stream);
 
         const ones = try allocator.alloc(f32, cfg.d_model);
         defer allocator.free(ones);
@@ -875,6 +937,7 @@ pub const JepaFullModel = struct {
         for (dt_init) |*v| v.* = -3.0;
 
         cuda.memcpyH2D(final_norm.w, ones.ptr, cfg.d_model * @sizeOf(f32), stream);
+        cuda.memcpyH2D(enc_norm.w, ones.ptr, cfg.d_model * @sizeOf(f32), stream);
         for (byte_layers) |ly| {
             cuda.memcpyH2D(ly.norm1.w, ones.ptr, cfg.d_byte * @sizeOf(f32), stream);
             cuda.memcpyH2D(ly.norm2.w, ones.ptr, cfg.d_byte * @sizeOf(f32), stream);
@@ -911,7 +974,9 @@ pub const JepaFullModel = struct {
             .ema_router_q = ema_router_q, .ema_router_k = ema_router_k, .ema_chunk_proj = ema_chunk_proj,
             .layers = layers, .ema_layers = ema_layers,
             .final_norm = final_norm, .ema_final_norm = ema_final_norm,
-            .horizon_gate = horizon_gate, .horizon_up = horizon_up, .horizon_down = horizon_down,
+            .enc_norm = enc_norm, .ema_enc_norm = ema_enc_norm,
+            .q_emb = q_emb, .pred_in = act_a.alloc(f32, on_rows * cfg.d_model), .pred_valid = act_a.alloc(u8, on_rows), .pred_valid_fo = act_a.alloc(u8, on_rows),
+            .pred_qs = act_a.alloc(i32, on_rows), .pred_qs_fo = act_a.alloc(i32, on_rows),
             .online_inputs = online_inputs, .online_caches = online_caches,
             .tgt_ping = tgt_ping, .tgt_fwd_cache = tgt_fwd_cache,
             .wk = wk,
@@ -959,9 +1024,6 @@ pub const JepaFullModel = struct {
         self.router_k.syncBf16(s);
         self.chunk_proj.syncBf16(s);
         for (self.layers) |ly| ly.syncBf16(s);
-        self.horizon_gate.syncBf16(s);
-        self.horizon_up.syncBf16(s);
-        self.horizon_down.syncBf16(s);
     }
 
     pub fn syncEmaBf16(self: JepaFullModel, s: cuda.Stream) void {
@@ -969,7 +1031,8 @@ pub const JepaFullModel = struct {
         self.ema_router_q.syncBf16(s);
         self.ema_router_k.syncBf16(s);
         self.ema_chunk_proj.syncBf16(s);
-        for (self.ema_layers) |ly| ly.syncBf16(s);
+        // Only encoder layers [0, enc_layers) are ever run in EMA forward; skip unused predictor layers!
+        for (self.ema_layers[0..self.cfg.enc_layers]) |ly| ly.syncBf16(s);
     }
 
     pub fn syncEmaFromOnline(self: JepaFullModel, s: cuda.Stream) void {
@@ -980,7 +1043,14 @@ pub const JepaFullModel = struct {
     pub fn updateEma(self: JepaFullModel, s: cuda.Stream, decay: f32) void {
         const dst: [*]f32 = @ptrCast(@alignCast(self.ema_w_arena.base));
         const src: [*]const f32 = @ptrCast(@alignCast(self.w_arena.base));
-        cuda.jepa_ema_update(s, dst, src, @intCast(self.weightFloats()), decay);
+        if (self.cfg.enc_layers < self.cfg.num_layers) {
+            // Update emb + byte_layers + router + chunk_proj + enc_layers[0..enc_layers), plus enc_norm; skip unused predictor layers!
+            const enc_prefix_floats = (@intFromPtr(self.layers[self.cfg.enc_layers].norm1.w) - @intFromPtr(self.w_arena.base)) / @sizeOf(f32);
+            cuda.jepa_ema_update(s, dst, src, @intCast(enc_prefix_floats), decay);
+            cuda.jepa_ema_update(s, self.ema_enc_norm.w, self.enc_norm.w, @intCast(self.cfg.d_model), decay);
+        } else {
+            cuda.jepa_ema_update(s, dst, src, @intCast(self.weightFloats()), decay);
+        }
         if (self.cfg.use_bf16) self.syncEmaBf16(s);
     }
 
@@ -1025,9 +1095,10 @@ pub const JepaFullModel = struct {
         cuda.jepa_embedding_bwd(s, byte_ids, dh_byte_inout, self.demb_table, @intCast(B * L), @intCast(self.cfg.d_byte));
     }
 
-    pub fn forwardBackboneOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, h_out: [*]f32, inv_rms_final: [*]f32, B: usize, K: usize, save_ckpts: bool) void {
-        if (diag_hook) |h| h('o', 0, self.online_inputs[0]);
-        for (0..self.cfg.num_layers) |l| {
+    /// D16 world-building half: layers [0, enc_layers) over the chunk sequence; s_out = enc_norm(x_enc) is s(t).
+    /// x_enc = online_inputs[enc_layers] stays live for the backward and as the predictor's source.
+    pub fn forwardEncoderOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, s_out: [*]f32, s_inv: [*]f32, B: usize, K: usize, save_ckpts: bool) void {
+        for (0..self.cfg.enc_layers) |l| {
             self.layers[l].forward(
                 cublas, s, self.online_inputs[l], self.online_inputs[l + 1],
                 valid_mask, self.online_caches[l], self.wk, B, K, self.cfg.d_model, self.cfg.ffn_hidden,
@@ -1035,13 +1106,83 @@ pub const JepaFullModel = struct {
             );
             if (diag_hook) |h| h('o', l + 1, self.online_inputs[l + 1]);
         }
-        cuda.jepa_rmsnorm_fwd(s, self.online_inputs[self.cfg.num_layers], self.final_norm.w, h_out, inv_rms_final, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
+        cuda.jepa_rmsnorm_fwd(s, self.online_inputs[self.cfg.enc_layers], self.enc_norm.w, s_out, s_inv, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
     }
 
-    /// Forward-only EMA Target Backbone using 1 shared ping-pong scratch cache (saves 7 GB VRAM!)
+    /// D16 predictor: layers [enc_layers, num_layers) over R rows of Lp slots. Row r is
+    ///   [s_1 .. s_k, q(n_{r,0}) .. q(n_{r,T-1}), 0 ..],  s_j = x_src row (b_r, j) (the world states s_out =
+    ///   enc_norm(x_enc), D16), k the context slot (chunk ending at t),
+    ///   q(n) = q_emb + horizon_amp * sinusoid(log n).
+    /// With T > 1 the query slots branch off the prefix (jepa_set_query_start): each query sees x_1 .. x_k and
+    /// itself, never another query, and sits at position k + 1, so every query gives exactly what a row holding it
+    /// alone would. No x sees any q. y_hat of pair p = r*T + m is final_norm(output at slot k + 1 + m).
+    /// ctx_row / pair_valid / n: one entry per pair (ctx_row[r*T] gives b_r * K + k; K is the x_enc row stride).
+    /// R * Lp <= B * K. train = true: online caches kept for backwardPredictor. train = false: forward only on the
+    /// shared EMA scratch cache (online caches untouched), so it can run between the training forward and backward.
+    pub fn predictorForward(
+        self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream,
+        x_src: [*]const f32, ctx_row: [*]const i32, pair_valid: [*]const u8, n: [*]const f32, src_valid: [*]const u8,
+        z_tau: ?[*]const f32, tau: ?[*]const f32,
+        R: usize, K: usize, Lp: usize, T: usize, train: bool, h_out: [*]f32, inv_rms: [*]f32, q_row: [*]i32, q_valid: [*]u8, y_hat: [*]f32,
+    ) void {
+        const D = self.cfg.d_model;
+        const enc = self.cfg.enc_layers;
+        const x0: [*]f32 = if (train) self.pred_in else self.tgt_ping[0];
+        const pv: [*]u8 = if (train) self.pred_valid else self.pred_valid_fo;
+        const qs: [*]i32 = if (train) self.pred_qs else self.pred_qs_fo;
+        cuda.jepa_pred_build(s, x_src, src_valid, ctx_row, pair_valid, n, self.q_emb.w, self.cfg.horizon_amp, z_tau, tau, x0, pv, q_row, q_valid, qs, @intCast(R), @intCast(K), @intCast(Lp), @intCast(T), @intCast(D));
+        self.setQueryBranch(if (T > 1) qs else null);
+        defer self.setQueryBranch(null);
+        var x_in: [*]f32 = x0;
+        for (enc..self.cfg.num_layers) |l| {
+            const i = l - enc;
+            const x_out: [*]f32 = if (train) self.online_inputs[l + 1] else self.tgt_ping[(i + 1) & 1];
+            const cache = if (train) self.online_caches[l] else self.tgt_fwd_cache;
+            self.layers[l].forward(
+                cublas, s, x_in, x_out, pv, cache, self.wk, R, Lp, D, self.cfg.ffn_hidden,
+                self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16, train,
+            );
+            x_in = x_out;
+        }
+        cuda.jepa_rmsnorm_fwd(s, x_in, self.final_norm.w, h_out, inv_rms, @intCast(R * Lp), @intCast(D), 1e-6);
+        cuda.jepa_gather_rows(s, h_out, q_row, q_valid, y_hat, @intCast(R * T), @intCast(D));
+    }
+
+    fn setQueryBranch(self: JepaFullModel, qs: ?[*]const i32) void {
+        _ = self;
+        cuda.jepa_set_query_start(qs);
+        query_branch_active = qs != null;
+    }
+
+    /// Backward of the training predictorForward (same R, Lp, T). dh: (R*Lp, D) gradient wrt its h_out (nonzero only
+    /// at query rows), overwritten. Adds the prefix slots' gradient into dx_enc (rows of x_src = s_out, stride K)
+    /// and the query slots' into q_emb.
+    pub fn backwardPredictor(
+        self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream,
+        dh: [*]f32, inv_rms: [*]const f32, ctx_row: [*]const i32, pair_valid: [*]const u8, R: usize, K: usize, Lp: usize, T: usize, dx_enc: [*]f32,
+    ) void {
+        const D = self.cfg.d_model;
+        const enc = self.cfg.enc_layers;
+        const rows = R * Lp;
+        cuda.jepa_rmsnorm_bwd(s, dh, self.online_inputs[self.cfg.num_layers], self.final_norm.w, inv_rms, self.wk.d_sub, self.final_norm.dw, @intCast(rows), @intCast(D));
+        cuda.memcpyD2D(dh, self.wk.d_sub, rows * D * @sizeOf(f32), s);
+        self.setQueryBranch(if (T > 1) self.pred_qs else null);
+        defer self.setQueryBranch(null);
+        var l: usize = self.cfg.num_layers;
+        while (l > enc) {
+            l -= 1;
+            const x_in: [*]const f32 = if (l == enc) self.pred_in else self.online_inputs[l];
+            self.layers[l].backward(
+                cublas, s, x_in, dh, self.pred_valid, self.online_caches[l], self.wk,
+                R, Lp, D, self.cfg.ffn_hidden, self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16,
+            );
+        }
+        cuda.jepa_pred_build_bwd(s, dh, ctx_row, pair_valid, dx_enc, self.q_emb.dw, @intCast(R), @intCast(K), @intCast(Lp), @intCast(T), @intCast(D));
+    }
+
     pub fn forwardBackboneEma(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, h_out: [*]f32, inv_rms_final: [*]f32, B: usize, K: usize) void {
         if (diag_hook) |h| h('e', 0, self.tgt_ping[0]);
-        for (0..self.cfg.num_layers) |l| {
+        for (0..self.cfg.enc_layers) |l| {
             const x_in = self.tgt_ping[l & 1];
             const x_out = self.tgt_ping[(l + 1) & 1];
             self.ema_layers[l].forward(
@@ -1051,35 +1192,37 @@ pub const JepaFullModel = struct {
             );
             if (diag_hook) |h| h('e', l + 1, x_out);
         }
-        const final_in = self.tgt_ping[self.cfg.num_layers & 1];
-        cuda.jepa_rmsnorm_fwd(s, final_in, self.ema_final_norm.w, h_out, inv_rms_final, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
+        const final_in = self.tgt_ping[self.cfg.enc_layers & 1];
+        cuda.jepa_rmsnorm_fwd(s, final_in, self.ema_enc_norm.w, h_out, inv_rms_final, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
     }
 
-    /// Gain-free normalized final state x_hat = x * inv_rms (the final RMSNorm without its weight), for VICReg.
+    /// Gain-free normalized world state x_hat = x_enc * inv_rms (enc_norm without its weight), for VICReg.
     pub fn finalXhat(self: JepaFullModel, s: cuda.Stream, ones: [*]const f32, xhat: [*]f32, inv_rms_tmp: [*]f32, B: usize, K: usize) void {
-        cuda.jepa_rmsnorm_fwd(s, self.online_inputs[self.cfg.num_layers], ones, xhat, inv_rms_tmp, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
+        cuda.jepa_rmsnorm_fwd(s, self.online_inputs[self.cfg.enc_layers], ones, xhat, inv_rms_tmp, @intCast(B * K), @intCast(self.cfg.d_model), 1e-6);
     }
 
-    /// dh_inout: gradient wrt h_out (after the final norm's weight). xhat_grad (optional): gradient wrt the gain-free
-    /// x_hat; it reaches the backbone through the norm's Jacobian with unit weight and never reaches final_norm.w.
-    /// xhat_grad_tmp is overwritten.
-    pub fn backwardBackboneOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, dh_inout: [*]f32, inv_rms_final: [*]const f32, B: usize, K: usize, xhat_grad: ?[*]const f32, ones: [*]const f32, dummy_dw: [*]f32, xhat_grad_tmp: [*]f32) void {
+    /// Backward of the world-building half. dh_inout: gradient wrt x_enc (from the predictor's prefix slots), in
+    /// place. Two more gradients join at x_enc: ds_out wrt s_out (through enc_norm, optional) and xhat_grad wrt the
+    /// gain-free x_hat (VICReg, unit-weight norm Jacobian; never reaches enc_norm.w). xhat_grad_tmp is scratch.
+    pub fn backwardEncoderOnline(self: JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, valid_mask: ?[*]const u8, dh_inout: [*]f32, s_inv: [*]const f32, B: usize, K: usize, ds_out: ?[*]const f32, xhat_grad: ?[*]const f32, ones: [*]const f32, dummy_dw: [*]f32, xhat_grad_tmp: [*]f32) void {
         const rows = B * K;
-        const x = self.online_inputs[self.cfg.num_layers];
-        cuda.jepa_rmsnorm_bwd(s, dh_inout, x, self.final_norm.w, inv_rms_final, self.wk.d_sub, self.final_norm.dw, @intCast(rows), @intCast(self.cfg.d_model));
-        cuda.memcpyD2D(dh_inout, self.wk.d_sub, rows * self.cfg.d_model * @sizeOf(f32), s);
-        if (xhat_grad) |dg| {
-            cuda.jepa_rmsnorm_bwd(s, dg, x, ones, inv_rms_final, xhat_grad_tmp, dummy_dw, @intCast(rows), @intCast(self.cfg.d_model));
-            cuda.jepa_add_inplace(s, dh_inout, xhat_grad_tmp, @intCast(rows * self.cfg.d_model));
+        const D = self.cfg.d_model;
+        const enc = self.cfg.enc_layers;
+        const x = self.online_inputs[enc];
+        if (ds_out) |dg| {
+            cuda.jepa_rmsnorm_bwd(s, dg, x, self.enc_norm.w, s_inv, xhat_grad_tmp, self.enc_norm.dw, @intCast(rows), @intCast(D));
+            cuda.jepa_add_inplace(s, dh_inout, xhat_grad_tmp, @intCast(rows * D));
         }
-
-        var l: usize = self.cfg.num_layers;
+        if (xhat_grad) |dg| {
+            cuda.jepa_rmsnorm_bwd(s, dg, x, ones, s_inv, xhat_grad_tmp, dummy_dw, @intCast(rows), @intCast(D));
+            cuda.jepa_add_inplace(s, dh_inout, xhat_grad_tmp, @intCast(rows * D));
+        }
+        var l: usize = enc;
         while (l > 0) {
             l -= 1;
             self.layers[l].backward(
                 cublas, s, self.online_inputs[l], dh_inout, valid_mask, self.online_caches[l], self.wk,
-                B, K, self.cfg.d_model, self.cfg.ffn_hidden,
-                self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16,
+                B, K, D, self.cfg.ffn_hidden, self.cfg.num_heads, self.cfg.qsa_kv_heads, self.cfg.use_bf16,
             );
         }
     }
@@ -1116,15 +1259,15 @@ pub const JepaFullModel = struct {
         self.router_k.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
         self.chunk_proj.stepMuon(cublas, s, d_scratch, lr_muon, mom, self.cfg.weight_decay, self.cfg.use_bf16);
 
-        for (self.layers) |ly| {
-            ly.stepOptim(cublas, s, d_scratch, lr_muon, lr_adamw, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16, self.cfg.num_heads, self.cfg.d_model);
+        // D16: the predictor (layers >= enc_layers, final_norm, q_emb) trains at pred_lr_mult x the base LR.
+        for (self.layers, 0..) |ly, l| {
+            const m: f32 = if (l >= self.cfg.enc_layers) pred_lr_mult else 1.0;
+            ly.stepOptim(cublas, s, d_scratch, lr_muon * m, lr_adamw * m, mom, self.cfg.weight_decay, step1, self.cfg.use_bf16, self.cfg.num_heads, self.cfg.d_model);
         }
 
-        self.final_norm.stepAdamW(s, lr_adamw, step1);
-        const lr_pred = lr_muon * pred_lr_mult;
-        self.horizon_gate.stepMuon(cublas, s, d_scratch, lr_pred, mom, self.cfg.weight_decay, self.cfg.use_bf16);
-        self.horizon_up.stepMuon(cublas, s, d_scratch, lr_pred, mom, self.cfg.weight_decay, self.cfg.use_bf16);
-        self.horizon_down.stepMuon(cublas, s, d_scratch, lr_pred, mom, self.cfg.weight_decay, self.cfg.use_bf16);
+        self.final_norm.stepAdamW(s, lr_adamw * pred_lr_mult, step1);
+        self.q_emb.stepAdamW(s, lr_adamw * pred_lr_mult * 3.0, step1);
+        self.enc_norm.stepAdamW(s, lr_adamw, step1);
 
 
         if (self.cfg.use_bf16) self.syncAllBf16(s);

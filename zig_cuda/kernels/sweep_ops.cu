@@ -62,7 +62,7 @@ static __device__ __forceinline__ int sw_lower_bound(const int32_t* a, int n, in
 }
 
 static __device__ __forceinline__ int sw_bucket(float n) {
-    return (n < 256.0f) ? 0 : (n < 512.0f) ? 1 : (n < 1024.0f) ? 2 : 3;
+    return (n < 128.0f) ? 0 : (n < 256.0f) ? 1 : (n < 512.0f) ? 2 : 3;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -95,7 +95,7 @@ __global__ void k_sweep_sample_pairs(
     const uint8_t* bytes, const int32_t* sepcnt,
     const int32_t* on_ends, const int32_t* on_counts,
     const int32_t* ema_ends, const int32_t* ema_counts,
-    int B, int K, int L, int S, int T,
+    int B, int K, int L, int S, int T, int k_lim,
     int ctx_lo, int ctx_hi, int n_min, int n_max, int dec_span, uint8_t sep, uint32_t seed,
     int32_t* pair_ctx_row, int32_t* pair_tgt_row, int32_t* pair_copy_row, uint8_t* pair_copy_valid, float* pair_n, uint8_t* pair_valid,
     int32_t* ctx_row, int32_t* ctx_b, int32_t* ctx_end, int32_t* ctx_span, uint8_t* ctx_valid,
@@ -122,7 +122,8 @@ __global__ void k_sweep_sample_pairs(
             e = oe[k];
         }
     }
-    const bool cvalid = (k_ctx >= 0) && (e < L - 1);
+    // k_ctx <= k_lim: the D16 predictor row (Lp slots) must hold the context and its T query tokens after it.
+    const bool cvalid = (k_ctx >= 0) && (k_ctx <= k_lim) && (e < L - 1);
 
     // Decoder context: the span after e, stopped at the window end or right after a separator (the decoder learns
     // to end a document; it never decodes the next document's bytes from this one's state).
@@ -187,7 +188,7 @@ extern "C" JEPA_API void jepa_sweep_sample_pairs(
     const uint8_t* bytes, const int32_t* sepcnt,
     const int32_t* on_ends, const int32_t* on_counts,
     const int32_t* ema_ends, const int32_t* ema_counts,
-    int B, int K, int L, int S, int T,
+    int B, int K, int L, int S, int T, int k_lim,
     int ctx_lo, int ctx_hi, int n_min, int n_max, int dec_span, uint8_t sep, uint32_t seed,
     int32_t* pair_ctx_row, int32_t* pair_tgt_row, int32_t* pair_copy_row, uint8_t* pair_copy_valid, float* pair_n, uint8_t* pair_valid,
     int32_t* ctx_row, int32_t* ctx_b, int32_t* ctx_end, int32_t* ctx_span, uint8_t* ctx_valid,
@@ -197,7 +198,7 @@ extern "C" JEPA_API void jepa_sweep_sample_pairs(
     cudaMemsetAsync(valid_count, 0, sizeof(float), s);
     const int n = B * S;
     k_sweep_sample_pairs<<<(n + 63) / 64, 64, 0, s>>>(
-        bytes, sepcnt, on_ends, on_counts, ema_ends, ema_counts, B, K, L, S, T,
+        bytes, sepcnt, on_ends, on_counts, ema_ends, ema_counts, B, K, L, S, T, k_lim,
         ctx_lo, ctx_hi, n_min, n_max, dec_span, sep, seed,
         pair_ctx_row, pair_tgt_row, pair_copy_row, pair_copy_valid, pair_n, pair_valid,
         ctx_row, ctx_b, ctx_end, ctx_span, ctx_valid, valid_count);
@@ -440,6 +441,22 @@ __global__ void k_gather_span_bytes(
     mask[(size_t)r * span + j] = inb ? 1 : 0;
 }
 
+/* T3 reconstruction anchor: the `span` bytes that end at ctx_end (the bytes s(t) has just read), in reading order.
+ * Writes an end/span pair that jepa_gather_span_bytes turns into bytes ctx_end - span + 1 .. ctx_end. */
+__global__ void k_recon_span(const int32_t* ctx_end, const uint8_t* ctx_valid, int32_t* end_out, int32_t* span_out, int R, int span) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= R) return;
+    const int e = ctx_end[r];
+    const int sp = (ctx_valid[r] != 0) ? min(span, e + 1) : 0;
+    end_out[r] = e - sp;
+    span_out[r] = sp;
+}
+
+extern "C" JEPA_API void jepa_recon_span(jepa_stream_t stream, const int32_t* ctx_end, const uint8_t* ctx_valid, int32_t* end_out, int32_t* span_out, int R, int span) {
+    if (R <= 0) return;
+    k_recon_span<<<(R + 127) / 128, 128, 0, (cudaStream_t)stream>>>(ctx_end, ctx_valid, end_out, span_out, R, span);
+}
+
 extern "C" JEPA_API void jepa_gather_span_bytes(
     jepa_stream_t stream, const uint8_t* bytes, const int32_t* ctx_b, const int32_t* ctx_end, const int32_t* ctx_span,
     const uint8_t* ctx_valid, uint8_t* tgt, uint8_t* mask, int R, int L, int span
@@ -613,3 +630,332 @@ void jepa_vicreg_masked(jepa_cublas_t cublas, jepa_stream_t stream, const float*
     }
 }
 
+/* ------------------------------------------------------------------------- *
+ * D16 predictor input. Row r (one block per (r, slot j)): slots j <= k copy x_enc row (b, j) with its valid flag,
+ * slot k+1 is the query q(n_r) = q_emb + amp * sinusoid(log n_r) (same features as k_add_horizon_sin), later slots
+ * are zero and invalid. ctx_row[r] = b*K + k. q_row[r] = r*K + k + 1 (the y_hat row of the predictor output).
+ * ------------------------------------------------------------------------- */
+static __device__ __forceinline__ float horizon_feat(float n, int d, int D) {
+    const float x = logf(fmaxf(n, 1.0f));
+    const int half = D / 2;
+    const int i = d >> 1;
+    const float frac = (half > 1) ? (float)i / (float)(half - 1) : 0.0f;
+    const float w = expf(logf(0.5f) + frac * (logf(200.0f) - logf(0.5f)));
+    return (d & 1) ? cosf(w * x) : sinf(w * x);
+}
+
+static __device__ __forceinline__ float time_feat(float tau, int d, int D) {
+    const int half = D / 2;
+    const int i = d >> 1;
+    const float frac = (half > 1) ? (float)i / (float)(half - 1) : 0.0f;
+    const float w = expf(logf(1.0f) + frac * (logf(1000.0f) - logf(1.0f)));
+    return (d & 1) ? cosf(w * tau) : sinf(w * tau);
+}
+
+/* D16 + Flow Matching predictor input. Row r (one per context; pairs p = r*T + m share it) has Lp slots:
+ *   slots 0..k      the world states x_enc[b, 0..k] of the context's window (k = ctx_row[r*T] % K)
+ *   slots k+1..k+T  query tokens q(n_p) = (z_tau ? z_tau[p] + amp*time_feat(tau[p]) : 0) + q_emb + amp*horizon_feat(n_p)
+ *   the rest        zeros, invalid.
+ * qs[r] = k+1 marks the query slots for the branching kernels (each query sees the prefix and itself only);
+ * -1 when the row has no valid pair. q_row[p] = r*Lp + k+1+m: the row of h_out holding pair p's prediction. */
+__global__ void k_pred_build(const float* x_enc, const uint8_t* src_valid, const int32_t* ctx_row, const uint8_t* pair_valid,
+                             const float* n, const float* q_emb, float amp, const float* z_tau, const float* tau,
+                             float* out, uint8_t* out_valid, int32_t* q_row, uint8_t* q_valid, int32_t* qs, int K, int Lp, int T, int D) {
+    const int r = blockIdx.y, j = blockIdx.x;
+    bool rv = false;
+    for (int m = 0; m < T; ++m) rv |= (pair_valid[r * T + m] != 0);
+    const int cr = ctx_row[r * T];
+    const int b = rv ? cr / K : 0;
+    const int k = rv ? cr % K : -2;
+    rv = rv && (k + T < Lp);
+    float* o = out + ((size_t)r * Lp + j) * D;
+    const int m = j - (k + 1);
+    if (rv && j <= k) {
+        const float* src = x_enc + ((size_t)b * K + j) * D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = src[d];
+        if (threadIdx.x == 0) out_valid[(size_t)r * Lp + j] = src_valid[(size_t)b * K + j];
+    } else if (rv && m >= 0 && m < T && pair_valid[r * T + m]) {
+        const int p = r * T + m;
+        const float nr = n[p];
+        const float* zt = (z_tau != nullptr) ? (z_tau + (size_t)p * D) : nullptr;
+        const float tp = (tau != nullptr) ? tau[p] : 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float v = q_emb[d] + amp * horizon_feat(nr, d, D);
+            if (zt != nullptr) v += zt[d] + amp * time_feat(tp, d, D);
+            o[d] = v;
+        }
+        if (threadIdx.x == 0) out_valid[(size_t)r * Lp + j] = 1;
+    } else {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = 0.0f;
+        if (threadIdx.x == 0) out_valid[(size_t)r * Lp + j] = 0;
+    }
+    if (j < T && threadIdx.x == 0) {
+        const bool ok = rv && pair_valid[r * T + j];
+        q_row[r * T + j] = ok ? r * Lp + k + 1 + j : 0;
+        q_valid[r * T + j] = ok ? 1 : 0;
+    }
+    if (j == 0 && threadIdx.x == 0 && qs != nullptr) qs[r] = rv ? k + 1 : -1;
+}
+
+extern "C" JEPA_API void jepa_pred_build(jepa_stream_t stream, const float* x_enc, const uint8_t* src_valid, const int32_t* ctx_row,
+                                         const uint8_t* pair_valid, const float* n, const float* q_emb, float amp,
+                                         const float* z_tau, const float* tau, float* out,
+                                         uint8_t* out_valid, int32_t* q_row, uint8_t* q_valid, int32_t* qs, int R, int K, int Lp, int T, int D) {
+    if (R <= 0) return;
+    k_pred_build<<<dim3((unsigned)Lp, (unsigned)R), 128, 0, (cudaStream_t)stream>>>(x_enc, src_valid, ctx_row, pair_valid, n, q_emb, amp, z_tau, tau, out, out_valid, q_row, q_valid, qs, K, Lp, T, D);
+}
+
+/* Backward of k_pred_build: prefix slots add into dx_enc rows; the query slots are summed per row, then into dq_emb. */
+__global__ void k_pred_build_bwd(const float* dout, const int32_t* ctx_row, const uint8_t* pair_valid, float* dx_enc, float* dq_emb,
+                                 int K, int Lp, int T, int D) {
+    const int r = blockIdx.y, j = blockIdx.x;
+    bool rv = false;
+    for (int m = 0; m < T; ++m) rv |= (pair_valid[r * T + m] != 0);
+    if (!rv) return;
+    const int b = ctx_row[r * T] / K, k = ctx_row[r * T] % K;
+    if (k + T >= Lp) return;
+    if (j <= k) {
+        const float* g = dout + ((size_t)r * Lp + j) * D;
+        float* dst = dx_enc + ((size_t)b * K + j) * D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(dst + d, g[d]);
+    } else if (j == k + 1) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float acc = 0.0f;
+            for (int m = 0; m < T; ++m)
+                if (pair_valid[r * T + m]) acc += dout[((size_t)r * Lp + k + 1 + m) * D + d];
+            atomicAdd(dq_emb + d, acc);
+        }
+    }
+}
+
+extern "C" JEPA_API void jepa_pred_build_bwd(jepa_stream_t stream, const float* dout, const int32_t* ctx_row, const uint8_t* pair_valid,
+                                             float* dx_enc, float* dq_emb, int R, int K, int Lp, int T, int D) {
+    if (R <= 0) return;
+    k_pred_build_bwd<<<dim3((unsigned)Lp, (unsigned)R), 128, 0, (cudaStream_t)stream>>>(dout, ctx_row, pair_valid, dx_enc, dq_emb, K, Lp, T, D);
+}
+
+/* =========================================================================
+ * Continuous Flow Matching (x1-prediction, RMSNorm-matched) for JEPA Predictor:
+ *   y_ln = LN(y_raw)  (exact mean=0, RMS=1.0 -> matches final_norm!),  z_0 ~ N(0, I),  tau ~ U(0.02, 0.98)
+ *   z_tau = (1 - tau) * z_0 + tau * y_ln,   target = y_ln
+ *   loss = mean_d (y_pred - y_ln)^2,   dy_pred = (scale / P) * (2 / D) * (y_pred - y_ln)
+ *   Euler step: z_{tau+dt} = (1 - alpha)*z_tau + alpha*y_pred,  alpha = dt / (1 - tau)
+ * ========================================================================= */
+static __device__ __forceinline__ float sw_randn(uint32_t seed, uint32_t idx) {
+    float u1 = fmaxf(sw_rand01(seed, idx, 0x31u), 1e-6f);
+    float u2 = sw_rand01(seed, idx, 0x97u);
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.28318530718f * u2);
+}
+
+__global__ void k_fm_prep(const float* y_raw, const uint8_t* valid, uint32_t seed, float tau_override,
+                          float* z_tau, float* y_ln_out, float* tau_out, int D) {
+    __shared__ float sh[32];
+    const int p = blockIdx.x;
+    const bool ok = (valid == nullptr || valid[p] != 0);
+    // Logit-Normal tau = sigmoid(N(0, 1)) clamped to [0.02, 0.98] (SD3 / JiT): concentrates denoising on high-signal middle tau!
+    const float z_tn = sw_randn(seed ^ 0x9E3779B9u, (uint32_t)p);
+    const float tp = (tau_override >= 0.0f) ? tau_override : fminf(fmaxf(1.0f / (1.0f + expf(-z_tn)), 0.02f), 0.98f);
+    if (threadIdx.x == 0) tau_out[p] = tp;
+    if (!ok) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            z_tau[(size_t)p * D + d] = 0.0f;
+            y_ln_out[(size_t)p * D + d] = 0.0f;
+        }
+        return;
+    }
+    const float* yr = y_raw + (size_t)p * D;
+    float s = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) s += yr[d];
+    const float m = sw_block_sum(s, sh) / (float)D;
+    float q = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) { const float u = yr[d] - m; q += u * u; }
+    const float is = rsqrtf(sw_block_sum(q, sh) / (float)D + 1e-5f);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float y_ln = (yr[d] - m) * is;
+        const float z0 = sw_randn(seed, (uint32_t)((size_t)p * D + d));
+        z_tau[(size_t)p * D + d] = (1.0f - tp) * z0 + tp * y_ln;
+        y_ln_out[(size_t)p * D + d] = y_ln;
+    }
+}
+
+extern "C" JEPA_API void jepa_fm_prep(jepa_stream_t stream, const float* y_raw, const uint8_t* valid, uint32_t seed, float tau_override,
+                                      float* z_tau, float* v_tgt, float* tau_out, int P, int D) {
+    if (P <= 0) return;
+    k_fm_prep<<<P, 256, 0, (cudaStream_t)stream>>>(y_raw, valid, seed, tau_override, z_tau, v_tgt, tau_out, D);
+}
+
+__global__ void k_fm_vel_loss(const float* v_pred, const float* v_tgt, const float* z_tau, const float* y_raw,
+                              const float* tau, const uint8_t* valid, const float* n,
+                              float* dv_pred, float* stats, float* cos_stats, float scale, int D) {
+    __shared__ float sh[32];
+    const int p = blockIdx.x;
+    const bool ok = valid[p] != 0;
+    if (!ok) {
+        if (dv_pred != nullptr) for (int d = threadIdx.x; d < D; d += blockDim.x) dv_pred[(size_t)p * D + d] = 0.0f;
+        return;
+    }
+    const float* vp = v_pred + (size_t)p * D;
+    const float* vt = v_tgt + (size_t)p * D;
+    const float g = scale / ((float)gridDim.x * (float)D) * 2.0f;
+    float mse = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float diff = vp[d] - vt[d];
+        mse += diff * diff;
+        if (dv_pred != nullptr) dv_pred[(size_t)p * D + d] = g * diff;
+    }
+    mse = sw_block_sum(mse, sh) / (float)D;
+    if (threadIdx.x == 0 && stats != nullptr) {
+        const int bk = sw_bucket(n[p]);
+        atomicAdd(&stats[0], mse);
+        atomicAdd(&stats[1], 1.0f);
+        atomicAdd(&stats[2 + bk], mse);
+        atomicAdd(&stats[6 + bk], 1.0f);
+    }
+    if (cos_stats != nullptr && y_raw != nullptr) {
+        const float* yr = y_raw + (size_t)p * D;
+        float sx = 0.0f, sy = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            sx += vp[d];
+            sy += yr[d];
+        }
+        const float mx = sw_block_sum(sx, sh) / (float)D;
+        const float my = sw_block_sum(sy, sh) / (float)D;
+        float uu = 0.0f, vv = 0.0f, uv = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            const float u = vp[d] - mx;
+            const float v = yr[d] - my;
+            uu += u * u; vv += v * v; uv += u * v;
+        }
+        uu = sw_block_sum(uu, sh);
+        vv = sw_block_sum(vv, sh);
+        uv = sw_block_sum(uv, sh);
+        const float closs = 1.0f - uv / ((sqrtf(uu) + 1e-6f) * (sqrtf(vv) + 1e-6f));
+        if (threadIdx.x == 0) {
+            const int bk = sw_bucket(n[p]);
+            atomicAdd(&cos_stats[0], closs);
+            atomicAdd(&cos_stats[1], 1.0f);
+            atomicAdd(&cos_stats[2 + bk], closs);
+            atomicAdd(&cos_stats[6 + bk], 1.0f);
+        }
+    }
+}
+
+extern "C" JEPA_API void jepa_fm_vel_loss(jepa_stream_t stream, const float* v_pred, const float* v_tgt,
+                                          const float* z_tau, const float* y_raw, const float* tau,
+                                          const uint8_t* valid, const float* n, float* dv_pred,
+                                          float* stats, float* cos_stats, float scale, int P, int D) {
+    if (P <= 0) return;
+    k_fm_vel_loss<<<P, 256, 0, (cudaStream_t)stream>>>(v_pred, v_tgt, z_tau, y_raw, tau, valid, n, dv_pred, stats, cos_stats, scale, D);
+}
+
+__global__ void k_fm_init_noise(float* z, uint32_t seed, size_t N) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) z[i] = sw_randn(seed, (uint32_t)i);
+}
+
+extern "C" JEPA_API void jepa_fm_init_noise(jepa_stream_t stream, float* z, uint32_t seed, int N) {
+    if (N <= 0) return;
+    k_fm_init_noise<<<(unsigned)(((size_t)N + 255) / 256), 256, 0, (cudaStream_t)stream>>>(z, seed, (size_t)N);
+}
+
+__global__ void k_fm_euler_step(float* z, const float* y_pred, float alpha, size_t N) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) z[i] = (1.0f - alpha) * z[i] + alpha * y_pred[i];
+}
+
+extern "C" JEPA_API void jepa_fm_euler_step(jepa_stream_t stream, float* z, const float* y_pred, float alpha, int N) {
+    if (N <= 0) return;
+    k_fm_euler_step<<<(unsigned)(((size_t)N + 255) / 256), 256, 0, (cudaStream_t)stream>>>(z, y_pred, alpha, (size_t)N);
+}
+
+__global__ void k_fill_f32(float* dst, float val, size_t N) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) dst[i] = val;
+}
+
+extern "C" JEPA_API void jepa_fill_f32(jepa_stream_t stream, float* dst, float val, int N) {
+    if (N <= 0) return;
+    k_fill_f32<<<(unsigned)(((size_t)N + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, val, (size_t)N);
+}
+
+/* =========================================================================
+ * Block-Masked Discrete Flow Matching for Parallel Span Decoder:
+ *   vocab 0..255 = UTF-8 bytes, 256 = [MASK].
+ *   Masks contiguous 4-byte blocks (random phase 0..3) instead of isolated single bytes so the decoder
+ *   cannot cheat via single-letter spelling fill-in and must rely on (s(t), y_hat).
+ *   During training (tau_override < 0), tau = u^2 skews toward heavier masking (mean 67% masked).
+ * ========================================================================= */
+__global__ void k_dfm_mask_span(const uint8_t* tgt, const uint8_t* span_mask, uint32_t seed, float tau_override,
+                                uint16_t* noisy_bytes, uint8_t* loss_mask, float* tau_out, int span) {
+    const int r = blockIdx.x;
+    const int j = threadIdx.x;
+    if (j >= span) return;
+    const float u_t = sw_rand01(seed, (uint32_t)r, 0xD1u);
+    const float tp = (tau_override >= 0.0f) ? tau_override : (0.02f + 0.94f * (u_t * u_t));
+    if (j == 0) tau_out[r] = tp;
+    const size_t idx = (size_t)r * span + j;
+    if (span_mask[idx] == 0) {
+        noisy_bytes[idx] = 256;
+        loss_mask[idx] = 0;
+        return;
+    }
+    const int phase = (int)(sw_rand01(seed, (uint32_t)r, 0xD5u) * 4.0f) & 3;
+    const int blk = (j + phase) >> 2;
+    const float u = sw_rand01(seed, (uint32_t)(r * 64 + blk), 0xD9u);
+    const bool masked = (u >= tp);
+    noisy_bytes[idx] = masked ? 256 : (uint16_t)tgt[idx];
+    loss_mask[idx] = masked ? 1 : 0;
+}
+
+extern "C" JEPA_API void jepa_dfm_mask_span(jepa_stream_t stream, const uint8_t* tgt, const uint8_t* span_mask, uint32_t seed,
+                                            float tau_override, uint16_t* noisy_bytes, uint8_t* loss_mask, float* tau_out, int R, int span) {
+    if (R <= 0) return;
+    k_dfm_mask_span<<<R, ((span + 31) / 32) * 32, 0, (cudaStream_t)stream>>>(tgt, span_mask, seed, tau_override, noisy_bytes, loss_mask, tau_out, span);
+}
+
+__global__ void k_dfm_add_byte_time_fwd(float* h, const uint16_t* noisy_bytes, const float* byte_emb, const float* tau, int N_rows, int span, int D) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)N_rows * D) return;
+    const int row = (int)(i / D);
+    const int d = (int)(i % D);
+    const int r = row / span;
+    const int tok = (int)noisy_bytes[row];
+    h[i] += byte_emb[(size_t)tok * D + d] + 0.5f * time_feat(tau[r], d, D);
+}
+
+extern "C" JEPA_API void jepa_dfm_add_byte_time_fwd(jepa_stream_t stream, float* h, const uint16_t* noisy_bytes, const float* byte_emb,
+                                                    const float* tau, int R, int span, int D) {
+    const size_t total = (size_t)R * span * D;
+    if (total == 0) return;
+    k_dfm_add_byte_time_fwd<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(h, noisy_bytes, byte_emb, tau, R * span, span, D);
+}
+
+__global__ void k_dfm_add_byte_time_bwd(const float* dh, const uint16_t* noisy_bytes, float* d_byte_emb, int N_rows, int D) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)N_rows * D;
+    if (i >= total) return;
+    const int row = (int)(i / D);
+    const int d = (int)(i % D);
+    const int tok = (int)noisy_bytes[row];
+    atomicAdd(&d_byte_emb[(size_t)tok * D + d], dh[i]);
+}
+
+extern "C" JEPA_API void jepa_dfm_add_byte_time_bwd(jepa_stream_t stream, const float* dh, const uint16_t* noisy_bytes,
+                                                    float* d_byte_emb, int R, int span, int D) {
+    const size_t total = (size_t)R * span * D;
+    if (total == 0) return;
+    k_dfm_add_byte_time_bwd<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dh, noisy_bytes, d_byte_emb, R * span, D);
+}
+
+/* Async device counter: *acc += count(arr[i] > thresh) — eliminates mid-step cudaStreamSynchronize stalls! */
+__global__ void k_count_gt_i32(const int32_t* arr, int n, int32_t thresh, int32_t* acc) {
+    int c = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) c += (arr[i] > thresh) ? 1 : 0;
+    c = (int)sw_warp_sum((float)c);
+    if ((threadIdx.x & 31) == 0 && c > 0) atomicAdd(acc, c);
+}
+
+extern "C" JEPA_API void jepa_count_gt_i32(jepa_stream_t stream, const int32_t* arr, int n, int32_t thresh, int32_t* acc) {
+    if (n <= 0) return;
+    k_count_gt_i32<<<1, 64, 0, (cudaStream_t)stream>>>(arr, n, thresh, acc);
+}

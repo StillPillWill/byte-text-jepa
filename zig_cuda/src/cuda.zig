@@ -35,6 +35,11 @@ pub extern "c" fn jepa_gemm_f32(
 ) c_int;
 
 
+pub extern "c" fn jepa_gemm_bf16(
+    handle: CublasHandle, stream: Stream,
+    trans_a: c_int, trans_b: c_int, M: c_int, N: c_int, K: c_int,
+    alpha: f32, A: [*]const u16, B: [*]const u16, beta: f32, C: [*]u16,
+) c_int;
 pub extern "c" fn jepa_gemm_bf16_f32out(
     handle: CublasHandle, stream: Stream,
     trans_a: c_int, trans_b: c_int, M: c_int, N: c_int, K: c_int,
@@ -86,10 +91,27 @@ pub extern "c" fn jepa_embedding_bwd(stream: Stream, byte_ids: [*]const u8, dout
 
 pub extern "c" fn jepa_add_inplace(stream: Stream, a: [*]f32, b: [*]const f32, n: c_int) void;
 pub extern "c" fn jepa_transpose_bhld_to_blhd_bf16out(stream: Stream, src: [*]const f32, dst: [*]u16, B: c_int, L: c_int, H: c_int) void;
+pub extern "c" fn jepa_pred_build(stream: Stream, x_enc: [*]const f32, src_valid: [*]const u8, ctx_row: [*]const i32, pair_valid: [*]const u8, n: [*]const f32, q_emb: [*]const f32, amp: f32, z_tau: ?[*]const f32, tau: ?[*]const f32, out: [*]f32, out_valid: [*]u8, q_row: [*]i32, q_valid: [*]u8, qs: ?[*]i32, R: c_int, K: c_int, Lp: c_int, T: c_int, D: c_int) void;
+pub extern "c" fn jepa_pred_build_bwd(stream: Stream, dout: [*]const f32, ctx_row: [*]const i32, pair_valid: [*]const u8, dx_enc: [*]f32, dq_emb: [*]f32, R: c_int, K: c_int, Lp: c_int, T: c_int, D: c_int) void;
+pub extern "c" fn jepa_set_query_start(qs: ?[*]const i32) void;
+pub extern "c" fn jepa_set_attn_bidirectional(bidir: c_int) void;
+pub extern "c" fn jepa_fm_prep(stream: Stream, y_raw: [*]const f32, valid: ?[*]const u8, seed: u32, tau_override: f32, z_tau: [*]f32, v_tgt: [*]f32, tau_out: [*]f32, P: c_int, D: c_int) void;
+pub extern "c" fn jepa_fm_vel_loss(stream: Stream, v_pred: [*]const f32, v_tgt: [*]const f32, z_tau: ?[*]const f32, y_raw: ?[*]const f32, tau: ?[*]const f32, valid: [*]const u8, n: [*]const f32, dv_pred: ?[*]f32, stats: ?[*]f32, cos_stats: ?[*]f32, scale: f32, P: c_int, D: c_int) void;
+pub extern "c" fn jepa_fm_init_noise(stream: Stream, z: [*]f32, seed: u32, N: c_int) void;
+pub extern "c" fn jepa_fm_euler_step(stream: Stream, z: [*]f32, v: [*]const f32, dt: f32, N: c_int) void;
+pub extern "c" fn jepa_fill_f32(stream: Stream, dst: [*]f32, val: f32, N: c_int) void;
+pub extern "c" fn jepa_dfm_mask_span(stream: Stream, tgt: [*]const u8, span_mask: [*]const u8, seed: u32, tau_override: f32, noisy_bytes: [*]u16, loss_mask: [*]u8, tau_out: [*]f32, R: c_int, span: c_int) void;
+pub extern "c" fn jepa_dfm_add_byte_time_fwd(stream: Stream, h: [*]f32, noisy_bytes: [*]const u16, byte_emb: [*]const f32, tau: [*]const f32, R: c_int, span: c_int, D: c_int) void;
+pub extern "c" fn jepa_dfm_add_byte_time_bwd(stream: Stream, dh: [*]const f32, noisy_bytes: [*]const u16, d_byte_emb: [*]f32, R: c_int, span: c_int, D: c_int) void;
 pub extern "c" fn jepa_add_out(stream: Stream, a: [*]const f32, b: [*]const f32, out: [*]f32, n: c_int) void;
 pub extern "c" fn jepa_rmsnorm_fwd_bf16out(stream: Stream, x: [*]const f32, weight: [*]const f32, out: [*]u16, inv_rms: ?[*]f32, rows: c_int, dim: c_int, eps: f32) void;
 pub extern "c" fn jepa_residual_rmsnorm_fwd_bf16out(stream: Stream, x: [*]const f32, sub: [*]const f32, x_mid: [*]f32, weight: [*]const f32, out: [*]u16, inv_rms: ?[*]f32, rows: c_int, dim: c_int, eps: f32) void;
 pub extern "c" fn jepa_swiglu_fwd_bf16out(stream: Stream, gate: [*]const f32, up: [*]const f32, out: [*]u16, n: c_int) void;
+pub extern "c" fn jepa_swiglu_fwd_bf16(stream: Stream, gate: [*]const u16, up: [*]const u16, out: [*]u16, n: c_int) void;
+pub extern "c" fn jepa_swiglu_bwd_bf16(stream: Stream, dout: [*]const f32, gate: [*]const u16, up: [*]const u16, dgate_bf16: [*]u16, dup_bf16: [*]u16, n: c_int) void;
+pub extern "c" fn jepa_qkv_split_l2norm_bhl(stream: Stream, qkv: [*]const f32, q_raw: [*]f32, k_raw: [*]f32, q_norm: [*]f32, k_norm: [*]f32, v_bhl: [*]f32, B: c_int, L: c_int, H: c_int, eps: f32) void;
+pub extern "c" fn jepa_l2norm_qkv_merge_bhl(stream: Stream, dq_norm: [*]const f32, dk_norm: [*]const f32, dv_bhl: [*]const f32, q_raw: [*]const f32, k_raw: [*]const f32, dqkv: [*]f32, B: c_int, L: c_int, H: c_int, eps: f32) void;
+pub extern "c" fn jepa_count_gt_i32(stream: Stream, arr: [*]const i32, n: c_int, thresh: i32, acc: [*]i32) void;
 pub extern "c" fn jepa_head_rmsnorm_silu_fwd_bf16out(stream: Stream, o_bhl: [*]const f32, z_blh: [*]const f32, nw: [*]const f32, out_blh: [*]u16, B: c_int, L: c_int, H: c_int, eps: f32) void;
 pub extern "c" fn jepa_ema_update(stream: Stream, ema: [*]f32, src: [*]const f32, n: c_int, decay: f32) void;
 pub extern "c" fn jepa_qkv_split_bhl(stream: Stream, qkv: [*]const f32, q: [*]f32, k: [*]f32, v: [*]f32, B: c_int, L: c_int, H: c_int) void;
@@ -386,7 +408,7 @@ pub extern "c" fn jepa_sweep_sample_pairs(
     bytes: [*]const u8, sepcnt: [*]const i32,
     on_ends: [*]const i32, on_counts: [*]const i32,
     ema_ends: [*]const i32, ema_counts: [*]const i32,
-    B: c_int, K: c_int, L: c_int, S: c_int, T: c_int,
+    B: c_int, K: c_int, L: c_int, S: c_int, T: c_int, k_lim: c_int,
     ctx_lo: c_int, ctx_hi: c_int, n_min: c_int, n_max: c_int, dec_span: c_int, sep: u8, seed: u32,
     pair_ctx_row: [*]i32, pair_tgt_row: [*]i32, pair_copy_row: [*]i32, pair_copy_valid: [*]u8, pair_n: [*]f32, pair_valid: [*]u8,
     ctx_row: [*]i32, ctx_b: [*]i32, ctx_end: [*]i32, ctx_span: [*]i32, ctx_valid: [*]u8,
@@ -401,6 +423,7 @@ pub extern "c" fn jepa_ln_rows_fwd(stream: Stream, x: [*]const f32, y: [*]f32, i
 pub extern "c" fn jepa_ln_rows_bwd(stream: Stream, y: [*]const f32, dy: [*]const f32, inv_std: [*]const f32, dx: [*]f32, R: c_int, D: c_int) void;
 pub extern "c" fn jepa_repeat_add_pos_fwd(stream: Stream, in: [*]const f32, pos: [*]const f32, out: [*]f32, n_in: c_int, rep: c_int, D: c_int) void;
 pub extern "c" fn jepa_repeat_add_pos_bwd(stream: Stream, dout: [*]const f32, din: ?[*]f32, dpos: ?[*]f32, n_in: c_int, rep: c_int, D: c_int) void;
+pub extern "c" fn jepa_recon_span(stream: Stream, ctx_end: [*]const i32, ctx_valid: [*]const u8, end_out: [*]i32, span_out: [*]i32, R: c_int, span: c_int) void;
 pub extern "c" fn jepa_gather_span_bytes(stream: Stream, bytes: [*]const u8, ctx_b: [*]const i32, ctx_end: [*]const i32, ctx_span: [*]const i32, ctx_valid: [*]const u8, tgt: [*]u8, mask: [*]u8, R: c_int, L: c_int, span: c_int) void;
 pub extern "c" fn jepa_masked_byte_ce(stream: Stream, logits: [*]const f32, tgt: [*]const u8, mask: [*]const u8, dlogits: ?[*]f32, stats: [*]f32, n_masked_scratch: [*]f32, scale: f32, N: c_int) void;
 

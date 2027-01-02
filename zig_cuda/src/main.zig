@@ -6,10 +6,12 @@ const ckpt_mod = @import("checkpoint.zig");
 const live_mod = @import("live_config.zig");
 const tape = @import("model_tape.zig");
 const SD = @import("state_decoder.zig").StateDecoder;
+const DEC_HORIZON: usize = SD.SPAN; // D5/D16: exact 32B span bookend — decoder reads s(t) and y_hat(t + 32), inside trained n=[32, 1024]
 
 const CliArgs = struct {
     preset: []const u8 = "190m",
     stage: cfg_mod.TrainStage = .jepa,
+    branch_test: bool = false,
     train_bin: []const u8 = "fineweb_train.bin",
     val_bin: []const u8 = "fineweb_val.bin",
     ckpt_dir: []const u8 = "checkpoints_zig",
@@ -72,6 +74,8 @@ fn parseArgs(allocator: std.mem.Allocator) !CliArgs {
         } else if (std.mem.eql(u8, arg, "--no-gdrive")) {
             out.enable_gdrive = false;
             out.pull_gdrive = false;
+        } else if (std.mem.eql(u8, arg, "--branch-test")) {
+            out.branch_test = true;
         } else if (std.mem.eql(u8, arg, "--attn-ref")) {
             tape.attn_use_ref = true;
         } else if (std.mem.eql(u8, arg, "--diag-dir")) {
@@ -160,8 +164,10 @@ const EncBufs = struct {
     valid: [*]u8,
     counts: [*]i32,
     raw_counts: [*]i32,
-    h_out: [*]f32,
+    h_out: [*]f32, // online: predictor sequence output (final_norm); EMA: the target y (enc_norm)
     inv_rms: [*]f32,
+    s_out: [*]f32, // online only (D16): world state s(t) = enc_norm(x after layer enc_layers)
+    s_inv: [*]f32,
 
     fn init(a: *cuda.DeviceArena, B: usize, L: usize, K: usize, D_b: usize, D: usize) EncBufs {
         return .{
@@ -177,6 +183,8 @@ const EncBufs = struct {
             .raw_counts = a.alloc(i32, B),
             .h_out = a.alloc(f32, B * K * D),
             .inv_rms = a.alloc(f32, B * K),
+            .s_out = a.alloc(f32, B * K * D),
+            .s_inv = a.alloc(f32, B * K),
         };
     }
 };
@@ -290,9 +298,8 @@ fn diagWriteMap(m: *const tape.JepaFullModel) void {
     diagMapValue(f, "chunk_proj", m.chunk_proj, m);
     for (m.layers, 0..) |ly, i| diagMapValue(f, std.fmt.bufPrint(&nb, "layer{d:0>2}", .{i}) catch unreachable, ly, m);
     diagMapValue(f, "final_norm", m.final_norm, m);
-    diagMapValue(f, "horizon_gate", m.horizon_gate, m);
-    diagMapValue(f, "horizon_up", m.horizon_up, m);
-    diagMapValue(f, "horizon_down", m.horizon_down, m);
+    diagMapValue(f, "enc_norm", m.enc_norm, m);
+    diagMapValue(f, "q_emb", m.q_emb, m);
 }
 
 /// Target encoder: the EMA network over the full window, forward only (D1: y(q) sees every byte up to q).
@@ -321,61 +328,154 @@ fn encodeOnline(model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.S
         @intCast(B), @intCast(L), @intCast(cfg.d_byte), @intCast(K), ob.raw_counts,
     );
     model.chunk_proj.fwd(cublas, s, ob.packed_h, model.online_inputs[0], model.wk.x_bf16, B * K, cfg.use_bf16);
-    model.forwardBackboneOnline(cublas, s, ob.valid, ob.h_out, ob.inv_rms, B, K, save);
+    model.forwardEncoderOnline(cublas, s, ob.valid, ob.s_out, ob.s_inv, B, K, save);
     return hb;
 }
 
-/// Activations of one predictor pass: s(t) + sinusoid(log n) -> SwiGLU -> y_hat(t+n). No +ctx residual (A.1).
+/// Row buffers around the D16 predictor: ctx = gathered s(t) rows (decoder input), out = y_hat rows.
 const PredBufs = struct {
-    rows_max: usize,
     ctx: [*]f32,
-    ctx_h: [*]f32,
-    gate: [*]f32,
-    up: [*]f32,
-    act: [*]f32,
     out: [*]f32,
-    d_act: [*]f32,
-    d_gate: [*]f32,
-    d_up: [*]f32,
-    d_ctx: [*]f32,
-    d_tmp: [*]f32,
 
-    fn init(a: *cuda.DeviceArena, rows: usize, D: usize, d_ff: usize) PredBufs {
-        return .{
-            .rows_max = rows,
-            .ctx = a.alloc(f32, rows * D),
-            .ctx_h = a.alloc(f32, rows * D),
-            .gate = a.alloc(f32, rows * d_ff),
-            .up = a.alloc(f32, rows * d_ff),
-            .act = a.alloc(f32, rows * d_ff),
-            .out = a.alloc(f32, rows * D),
-            .d_act = a.alloc(f32, rows * d_ff),
-            .d_gate = a.alloc(f32, rows * d_ff),
-            .d_up = a.alloc(f32, rows * d_ff),
-            .d_ctx = a.alloc(f32, rows * D),
-            .d_tmp = a.alloc(f32, rows * D),
-        };
+    fn init(a: *cuda.DeviceArena, rows: usize, D: usize) PredBufs {
+        return .{ .ctx = a.alloc(f32, rows * D), .out = a.alloc(f32, rows * D) };
     }
 };
 
-fn predictorFwd(model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, pb: PredBufs, n: [*]const f32, rows: usize) void {
-    std.debug.assert(rows <= pb.rows_max);
-    const cfg = model.cfg;
-    cuda.jepa_add_horizon_sin(s, pb.ctx, n, pb.ctx_h, @intCast(rows), @intCast(cfg.d_model), cfg.horizon_amp);
-    model.horizon_gate.fwd(cublas, s, pb.ctx_h, pb.gate, model.wk.x_bf16, rows, cfg.use_bf16);
-    model.horizon_up.fwd(cublas, s, pb.ctx_h, pb.up, model.wk.x_bf16, rows, cfg.use_bf16);
-    cuda.jepa_swiglu_fwd(s, pb.gate, pb.up, pb.act, @intCast(rows * cfg.ffn_hidden));
-    model.horizon_down.fwd(cublas, s, pb.act, pb.out, model.wk.x_bf16, rows, cfg.use_bf16);
+/// Scratch of the forward-only Flow Matching predictor passes (decoder input, eval, generation).
+const FoBufs = struct { h: [*]f32, inv: [*]f32, q_row: [*]i32, q_valid: [*]u8, vel: [*]f32, tau: [*]f32 };
+
+/// Forward-only Continuous Flow Matching Euler sampler over R rows of Lp slots with T query tokens each.
+/// Integrates x1-prediction from z_0 ~ N(0, I) (tau=0) to y_hat (tau=1) in `fm_steps` steps (1-step during training, 4-step at eval/gen).
+fn predictFO(model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, fo: FoBufs, x_src: [*]const f32, ctx_row: [*]const i32, pair_valid: [*]const u8, n: [*]const f32, src_valid: [*]const u8, R: usize, T: usize, Lp: usize, B: usize, K: usize, seed: u32, fm_steps: usize, y_hat: [*]f32) void {
+    const D = model.cfg.d_model;
+    const total_p = R * T;
+    const steps: usize = @max(1, fm_steps);
+    const dt: f32 = 1.0 / @as(f32, @floatFromInt(steps));
+    cuda.jepa_fm_init_noise(s, y_hat, seed, @intCast(total_p * D));
+    const G = @max(1, (B * K) / Lp);
+    for (0..steps) |si| {
+        const tau_val: f32 = @as(f32, @floatFromInt(si)) * dt;
+        const alpha: f32 = @min(1.0, dt / @max(1e-4, 1.0 - tau_val));
+        cuda.jepa_fill_f32(s, fo.tau, tau_val, @intCast(total_p));
+        var off: usize = 0;
+        while (off < R) : (off += G) {
+            const nr = @min(G, R - off);
+            const p0 = off * T;
+            model.predictorForward(cublas, s, x_src, ctx_row + p0, pair_valid + p0, n + p0, src_valid, y_hat + p0 * D, fo.tau + p0, nr, K, Lp, T, false, fo.h, fo.inv, fo.q_row + p0, fo.q_valid + p0, fo.vel + p0 * D);
+        }
+        cuda.jepa_fm_euler_step(s, y_hat, fo.vel, alpha, @intCast(total_p * D));
+    }
 }
 
-/// Accumulates predictor weight grads; leaves d(loss)/d(s(t)) * scale in pb.d_ctx.
-fn predictorBwd(model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream, pb: PredBufs, d_out: [*]const f32, rows: usize, scale: f32) void {
+/// --branch-test: the branched predictor (T query tokens per row) must match one row per query (T = 1), forward
+/// (y_hat) and backward (gradient wrt x_enc and every parameter gradient), on random states and a random loss grad.
+fn branchTest(allocator: std.mem.Allocator, model: *tape.JepaFullModel, cublas: cuda.CublasHandle, s: cuda.Stream) !void {
     const cfg = model.cfg;
-    model.horizon_down.bwdScaled(cublas, s, pb.act, d_out, pb.d_act, model.wk.x_bf16, model.wk.dy_bf16, rows, scale, cfg.use_bf16);
-    cuda.jepa_swiglu_bwd(s, pb.d_act, pb.gate, pb.up, pb.d_gate, pb.d_up, @intCast(rows * cfg.ffn_hidden));
-    model.horizon_gate.bwd(cublas, s, pb.ctx_h, pb.d_gate, pb.d_ctx, model.wk.x_bf16, model.wk.dy_bf16, rows, cfg.use_bf16);
-    model.horizon_up.bwd(cublas, s, pb.ctx_h, pb.d_up, pb.d_tmp, model.wk.x_bf16, model.wk.dy_bf16, rows, cfg.use_bf16);
-    cuda.jepa_add_inplace(s, pb.d_ctx, pb.d_tmp, @intCast(rows * cfg.d_model));
+    const D = cfg.d_model;
+    const B = cfg.batch_size;
+    const K = cfg.kCap();
+    const T: usize = 8;
+    const Lp: usize = 48;
+    // As many rows as the copies fit (small preset: DeltaNet backward in many chunks; 190m: in one chunk).
+    const R: usize = @min(64, (B * K) / (Lp * T));
+    const P = R * T;
+    if (R < 3) return error.BranchTestTooSmall;
+    var arena = cuda.DeviceArena.initGrowable();
+    defer arena.deinit();
+    var prng = std.rand.DefaultPrng.init(1234);
+    const rnd = prng.random();
+
+    const enc_x = model.online_inputs[cfg.enc_layers];
+    const hx = try allocator.alloc(f32, B * K * D);
+    defer allocator.free(hx);
+    for (hx) |*v| v.* = rnd.floatNorm(f32);
+    cuda.memcpyH2D(enc_x, hx.ptr, hx.len * 4, s);
+    const hv = try allocator.alloc(u8, B * K);
+    defer allocator.free(hv);
+    @memset(hv, 1);
+    hv[1 * K + 5] = 0; // an invalid prefix slot inside row 1's context
+    const d_sv = arena.alloc(u8, B * K);
+    cuda.memcpyH2D(d_sv, hv.ptr, hv.len, s);
+
+    const h_ctx = try allocator.alloc(i32, P);
+    defer allocator.free(h_ctx);
+    const h_pv = try allocator.alloc(u8, P);
+    defer allocator.free(h_pv);
+    const h_n = try allocator.alloc(f32, P);
+    defer allocator.free(h_n);
+    for (0..R) |r| for (0..T) |m| {
+        const p = r * T + m;
+        const kr: usize = 5 + (r * 13) % 34; // k + T < Lp
+        h_ctx[p] = @intCast((r % B) * K + kr);
+        h_pv[p] = if (p == 3 or p == 13) 0 else 1;
+        h_n[p] = 128.0 * std.math.pow(f32, 8.0, rnd.float(f32));
+    };
+    const d_ctx = arena.alloc(i32, P);
+    const d_pv = arena.alloc(u8, P);
+    const d_n = arena.alloc(f32, P);
+    cuda.memcpyH2D(d_ctx, h_ctx.ptr, P * 4, s);
+    cuda.memcpyH2D(d_pv, h_pv.ptr, P, s);
+    cuda.memcpyH2D(d_n, h_n.ptr, P * 4, s);
+
+    const hg = try allocator.alloc(f32, P * D);
+    defer allocator.free(hg);
+    for (hg) |*v| v.* = rnd.floatNorm(f32);
+    const d_g = arena.alloc(f32, P * D);
+    cuda.memcpyH2D(d_g, hg.ptr, hg.len * 4, s);
+
+    const d_h = arena.alloc(f32, B * K * D);
+    const d_inv = arena.alloc(f32, B * K);
+    const d_dh = arena.alloc(f32, B * K * D);
+    const d_dx = arena.alloc(f32, B * K * D);
+    const d_qrow = arena.alloc(i32, P);
+    const d_qv = arena.alloc(u8, P);
+    const d_y = arena.alloc(f32, P * D);
+    const ng = model.g_arena.offset / 4;
+
+    const Res = struct { y: []f32, dx: []f32, g: []f32 };
+    var res: [2]Res = undefined;
+    for (0..2) |mode| {
+        const rows: usize = if (mode == 0) R else P;
+        const t: usize = if (mode == 0) T else 1;
+        model.zeroGrads(s);
+        model.predictorForward(cublas, s, enc_x, d_ctx, d_pv, d_n, d_sv, null, null, rows, K, Lp, t, true, d_h, d_inv, d_qrow, d_qv, d_y);
+        cuda.memsetZero(d_dh, B * K * D * 4, s);
+        cuda.jepa_scatter_add_rows(s, d_g, d_qrow, d_qv, d_dh, @intCast(P), @intCast(D), 1.0);
+        cuda.memsetZero(d_dx, B * K * D * 4, s);
+        model.backwardPredictor(cublas, s, d_dh, d_inv, d_ctx, d_pv, rows, K, Lp, t, d_dx);
+        const y = try allocator.alloc(f32, P * D);
+        const dx = try allocator.alloc(f32, B * K * D);
+        const g = try allocator.alloc(f32, ng);
+        cuda.memcpyD2H(y.ptr, d_y, y.len * 4, s);
+        cuda.memcpyD2H(dx.ptr, d_dx, dx.len * 4, s);
+        cuda.memcpyD2H(g.ptr, @as([*]f32, @ptrCast(@alignCast(model.g_arena.base))), g.len * 4, s);
+        cuda.sync(s);
+        res[mode] = .{ .y = y, .dx = dx, .g = g };
+    }
+    defer for (res) |r| {
+        allocator.free(r.y);
+        allocator.free(r.dx);
+        allocator.free(r.g);
+    };
+    const names = [_][]const u8{ "y_hat", "d x_enc", "param grads" };
+    var worst: f64 = 0;
+    for (0..3) |i| {
+        const a = switch (i) { 0 => res[0].y, 1 => res[0].dx, else => res[0].g };
+        const b = switch (i) { 0 => res[1].y, 1 => res[1].dx, else => res[1].g };
+        var md: f64 = 0;
+        var mx: f64 = 0;
+        var nz: usize = 0;
+        for (a, b) |u, v| {
+            md = @max(md, @abs(@as(f64, u) - v));
+            mx = @max(mx, @abs(@as(f64, v)));
+            if (v != 0) nz += 1;
+        }
+        const rel = md / (mx + 1e-30);
+        worst = @max(worst, rel);
+        std.debug.print("[branch-test] {s:<12} max|diff|={e:.3} max|ref|={e:.3} rel={e:.3} nonzero={d}/{d}\n", .{ names[i], md, mx, rel, nz, a.len });
+    }
+    std.debug.print("[branch-test] {s} (worst rel {e:.3}, bf16={}, rows={d}, heads={d})\n", .{ if (worst < 2e-2) "PASS" else "FAIL", worst, cfg.use_bf16, R, cfg.num_heads });
 }
 
 /// Device-side outputs of the pair sampler.
@@ -395,11 +495,16 @@ const PairBufs = struct {
     valid_count: [*]f32,
 };
 
+/// Predictor row length: K_cap / ctx_per_row slots, a multiple of 16 (R * Lp = B * K_cap fits the layer caches).
+fn predLen(cfg: cfg_mod.ModelConfig) usize {
+    return (cfg.kCap() / cfg.ctx_per_row) / 16 * 16;
+}
+
 fn samplePairs(s: cuda.Stream, cfg: cfg_mod.ModelConfig, bytes: [*]const u8, sepcnt: [*]i32, ob: EncBufs, eb: EncBufs, pr: PairBufs, B: usize, K: usize, L: usize, seed: u32) void {
     cuda.jepa_sep_prefix_count(s, bytes, sepcnt, @intCast(B), @intCast(L), DOC_SEP);
     cuda.jepa_sweep_sample_pairs(
         s, bytes, sepcnt, ob.ends, ob.counts, eb.ends, eb.counts,
-        @intCast(B), @intCast(K), @intCast(L), @intCast(cfg.ctx_per_row), @intCast(cfg.tgt_per_ctx),
+        @intCast(B), @intCast(K), @intCast(L), @intCast(cfg.ctx_per_row), @intCast(cfg.tgt_per_ctx), @intCast(predLen(cfg) - cfg.tgt_per_ctx - 1),
         @intCast(cfg.ctx_lo), @intCast(cfg.ctx_hi), @intCast(cfg.n_min), @intCast(cfg.n_max), @intCast(SD.SPAN), DOC_SEP, seed,
         pr.ctx_row, pr.tgt_row, pr.copy_row, pr.copy_valid, pr.n, pr.valid,
         pr.c_row, pr.c_b, pr.c_end, pr.c_span, pr.c_valid, pr.valid_count,
@@ -664,6 +769,12 @@ pub fn main() !void {
     const S_ctx = cfg.ctx_per_row;
     const T_tgt = cfg.tgt_per_ctx;
     const P = B * S_ctx * T_tgt; // (context, target) pairs per micro-batch
+    const R_pred = B * S_ctx; // D16 predictor rows per micro-batch (one per context)
+    const Lp = predLen(cfg); // D16 predictor row length: the context prefix + T_tgt query slots fit in it
+    if (Lp < T_tgt + 2 or R_pred * Lp > B * K_cap) {
+        std.debug.print("[config] predictor rows do not fit: K_cap={d} ctx_per_row={d} tgt_per_ctx={d} Lp={d}\n", .{ K_cap, S_ctx, T_tgt, Lp });
+        return error.InvalidSweepConfig;
+    }
     const R_train = B * @min(S_ctx, 4); // decoder rows per micro-batch: first 4 contexts per window (kernel DEC_S)
     const R_dec = @max(R_train, 64); // decoder row capacity (eval uses up to 64 rows per call)
 
@@ -684,10 +795,14 @@ pub fn main() !void {
     defer cuda.jepa_cublas_destroy(cublas);
 
     var model = try tape.JepaFullModel.init(allocator, cfg, compute_stream);
+    if (cli.branch_test) return branchTest(allocator, &model, cublas, compute_stream);
     defer model.deinit(allocator);
 
     var sdec = try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream);
     defer sdec.deinit(allocator);
+    // T3 reconstruction anchor: allocated lazily only when recon_weight > 0 (saves ~450 MB VRAM when off!).
+    var rdec: ?SD = if (cfg.recon_weight > 0.0) try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream) else null;
+    defer if (rdec) |*rd| rd.deinit(allocator);
 
     const actual_jepa_m = @as(f64, @floatFromInt(model.weightFloats())) / 1e6;
     const actual_dec_m = @as(f64, @floatFromInt(sdec.weightFloats())) / 1e6;
@@ -703,7 +818,7 @@ pub fn main() !void {
         \\
     , .{
         actual_jepa_m,   cfg.ema_decay, S_ctx, cfg.ctx_lo, cfg.ctx_hi, T_tgt, cfg.n_min, cfg.n_max,
-        actual_dec_m,    SD.SPAN,       SD.SPAN, cfg.dec_grad_weight,
+        actual_dec_m,    DEC_HORIZON,    SD.SPAN, cfg.dec_grad_weight,
         L,               B,             cfg.grad_accum,
     });
 
@@ -779,8 +894,25 @@ pub fn main() !void {
         .c_valid = io_arena.alloc(u8, R_dec),
         .valid_count = io_arena.alloc(f32, 1),
     };
-    const pb_main = PredBufs.init(&io_arena, P, D, d_ff);
-    const pb_dec = PredBufs.init(&io_arena, R_dec, D, d_ff);
+    const pb_main = PredBufs.init(&io_arena, P, D);
+    const pb_dec = PredBufs.init(&io_arena, R_dec, D);
+    // D16 predictor: training pass output / grad, query rows, and forward-only scratch.
+    const d_pred_h = io_arena.alloc(f32, B * K_cap * D);
+    const d_pred_inv = io_arena.alloc(f32, B * K_cap);
+    const d_hp = io_arena.alloc(f32, B * K_cap * D);
+    const d_qrow = io_arena.alloc(i32, P);
+    const d_qvalid = io_arena.alloc(u8, P);
+    const fo = FoBufs{
+        .h = io_arena.alloc(f32, B * K_cap * D),
+        .inv = io_arena.alloc(f32, B * K_cap),
+        .q_row = io_arena.alloc(i32, @max(P, R_dec)),
+        .q_valid = io_arena.alloc(u8, @max(P, R_dec)),
+        .vel = io_arena.alloc(f32, @max(P, R_dec) * D),
+        .tau = io_arena.alloc(f32, @max(P, R_dec)),
+    };
+    const d_z_tau = io_arena.alloc(f32, P * D);
+    const d_v_tgt = io_arena.alloc(f32, P * D);
+    const d_fm_tau = io_arena.alloc(f32, P);
     const d_y_tgt = io_arena.alloc(f32, P * D);
     const d_y_copy = io_arena.alloc(f32, P * D);
     const d_dpred = io_arena.alloc(f32, P * D);
@@ -792,6 +924,7 @@ pub fn main() !void {
     const d_xhat = io_arena.alloc(f32, B * K_cap * D);      // x_hat, then reused as scratch in the backward
     const d_xhat_grad = io_arena.alloc(f32, B * K_cap * D);
     const d_xhat_inv = io_arena.alloc(f32, B * K_cap);
+    const d_swap_valid = io_arena.alloc(u8, B * K_cap); // val document-swap metric: validity of the rotated states
     const d_ones = io_arena.alloc(f32, D);
     const d_dummy_dw = io_arena.alloc(f32, D);
     {
@@ -801,15 +934,23 @@ pub fn main() !void {
         cuda.memcpyH2D(d_ones, h_ones.ptr, D * @sizeOf(f32), compute_stream);
     }
     const d_cstats = io_arena.alloc(f32, 10);
-    const d_n_dec = io_arena.alloc(f32, R_dec); // every decoder row predicts at n = SPAN
+    const d_n_dec = io_arena.alloc(f32, R_dec); // every decoder row gets y_hat(t + DEC_HORIZON) (D16), independent of SPAN
     const d_dec_tgt = io_arena.alloc(u8, R_dec * SD.SPAN);
+    const d_rec_end = io_arena.alloc(i32, R_dec);
+    const d_rec_span = io_arena.alloc(i32, R_dec);
+    const d_rec_tgt = io_arena.alloc(u8, R_dec * SD.SPAN);
+    const d_rec_mask = io_arena.alloc(u8, R_dec * SD.SPAN);
+    const d_rec_ds = io_arena.alloc(f32, R_dec * D);
+    const d_rec_zero = io_arena.alloc(f32, R_dec * D); // the head gets no forecast: y_hat input is zero
+    cuda.memsetZero(d_rec_zero, R_dec * D * @sizeOf(f32), compute_stream);
     const d_dec_mask = io_arena.alloc(u8, R_dec * SD.SPAN);
-    const d_dyhat = io_arena.alloc(f32, R_dec * D);
+    const d_dsctx = io_arena.alloc(f32, R_dec * D); // decoder grad wrt s(t), used only when dec_grad_weight > 0
+    const d_ds_enc = io_arena.alloc(f32, B * K_cap * D); // that gradient scattered onto the world-state rows (D16 tap)
     const d_gen_bytes = io_arena.alloc(u8, L);
     {
         const h_n = try allocator.alloc(f32, R_dec);
         defer allocator.free(h_n);
-        for (h_n) |*v| v.* = @floatFromInt(SD.SPAN);
+        for (h_n) |*v| v.* = @floatFromInt(DEC_HORIZON);
         cuda.memcpyH2D(d_n_dec, h_n.ptr, R_dec * @sizeOf(f32), compute_stream);
         cuda.sync(compute_stream);
     }
@@ -818,6 +959,7 @@ pub fn main() !void {
     const d_ratio_scratch = io_arena.alloc(f32, 2);
     const d_grad_norm_sq = io_arena.alloc(f32, 1);
     const d_nonfinite = io_arena.alloc(i32, 1);
+    const d_trunc_acc = io_arena.alloc(i32, 2); // [online, target] truncation count accumulated async on GPU
 
     const max_dim = @max(3 * D, d_ff);
     const muon_scratch_len = 6 * max_dim * max_dim + 1024;
@@ -863,7 +1005,7 @@ pub fn main() !void {
     const o_ptr: [*]f32 = @ptrCast(@alignCast(model.o_arena.base));
     const dw_ptr: [*]f32 = @ptrCast(@alignCast(sdec.w_arena.base));
     const do_ptr: [*]f32 = @ptrCast(@alignCast(sdec.o_arena.base));
-    const DEC_CKPT = "state_dec"; // new name: the old hnet_dec_v53 format is a different network and is never loaded
+    const DEC_CKPT = "dfm_dec"; // Discrete Flow Matching 64-byte bidirectional decoder (byte_emb 257x384): never loads state_dec*
 
     if (cli.stage != .bench and cli.stage != .profile) {
         if (cli.resume_path) |rp| {
@@ -933,14 +1075,22 @@ pub fn main() !void {
 
         model.zeroGrads(compute_stream);
         sdec.zeroGrads(compute_stream);
+        if (cfg.recon_weight > 0.0 and rdec == null) {
+            rdec = try SD.init(allocator, R_dec, D, cfg.use_bf16, compute_stream);
+        }
+        if (rdec) |*rd| rd.zeroGrads(compute_stream);
         cuda.memsetZero(d_jstats, 10 * @sizeOf(f32), compute_stream);
         cuda.memsetZero(d_vic, 4 * @sizeOf(f32), compute_stream);
         cuda.memsetZero(d_cstats, 10 * @sizeOf(f32), compute_stream);
+        cuda.memsetZero(d_trunc_acc, 2 * @sizeOf(i32), compute_stream);
         const micro_scale: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum));
         const dec_age = dec_start_step + (step - start_step);
         const dec_gw = cfg.dec_grad_weight; // D11: no ramp, no clamp
         var dec_nats: f64 = 0.0;
         var dec_bytes: f64 = 0.0;
+        var rec_nats: f64 = 0.0;
+        var rec_bytes: f64 = 0.0;
+        const rec_w = cfg.recon_weight;
         var trunc_online: usize = 0;
         var trunc_target: usize = 0;
         var router_micro: usize = 0;
@@ -969,12 +1119,9 @@ pub fn main() !void {
             Diag.active = false;
             if (timed) cuda.eventRecord(ph_ev[micro_i][2], compute_stream);
             if (collect_metrics) {
-                cuda.memcpyD2H(h_raw_counts.ptr, ob.raw_counts, B * @sizeOf(i32), compute_stream);
-                cuda.sync(compute_stream);
-                for (h_raw_counts[0..B]) |c| trunc_online += @intFromBool(c > @as(i32, @intCast(K_cap)));
-                cuda.memcpyD2H(h_raw_counts.ptr, eb.raw_counts, B * @sizeOf(i32), compute_stream);
-                cuda.sync(compute_stream);
-                for (h_raw_counts[0..B]) |c| trunc_target += @intFromBool(c > @as(i32, @intCast(K_cap)));
+                // Async device counter (zero mid-step cuda.sync stalls!)
+                cuda.jepa_count_gt_i32(compute_stream, ob.raw_counts, @intCast(B), @intCast(K_cap), d_trunc_acc);
+                cuda.jepa_count_gt_i32(compute_stream, eb.raw_counts, @intCast(B), @intCast(K_cap), d_trunc_acc + 1);
                 router_micro += 1;
             }
             cuda.jepa_router_ratio_loss_bwd(
@@ -982,13 +1129,14 @@ pub fn main() !void {
                 @intCast(B), @intCast(L), cfg.target_compression, cfg.ratio_loss_weight * micro_scale,
             );
 
-            // --- C. Swept pairs (D8/P5/D10): contexts at online chunk ends, targets at EMA chunk ends >= t + n. ---
+            // --- C. Swept pairs (D8/P5/D10) + Continuous Flow Matching velocity regression ---
             samplePairs(compute_stream, cfg, d_bytes[cur], d_sepcnt, ob, eb, pr, B, K_cap, L, rand.int(u32));
-            cuda.jepa_gather_rows(compute_stream, ob.h_out, pr.ctx_row, pr.valid, pb_main.ctx, @intCast(P), @intCast(D));
-            predictorFwd(&model, cublas, compute_stream, pb_main, pr.n, P);
             cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.tgt_row, pr.valid, d_y_tgt, @intCast(P), @intCast(D));
-            // D14: 1 - cos(LN(y_hat), LN(y)), mean over valid pairs, times micro_scale.
-            cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, d_dpred, d_jstats, pr.valid_count, micro_scale, @intCast(P), @intCast(D));
+            cuda.jepa_fm_prep(compute_stream, d_y_tgt, pr.valid, rand.int(u32), -1.0, d_z_tau, d_v_tgt, d_fm_tau, @intCast(P), @intCast(D));
+            // D16 + FM: predictor over [s_1 .. s_k, z_tau + q(n, tau)] per row; predicts velocity v = y_ln - z_0.
+            model.predictorForward(cublas, compute_stream, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, d_z_tau, d_fm_tau, R_pred, K_cap, Lp, T_tgt, true, d_pred_h, d_pred_inv, d_qrow, d_qvalid, pb_main.out);
+            // Gradient is exact x1-FM MSE; log 1-cos(LN(y_pred), LN(y_raw)) into d_jstats so loss/jepa matches diag/copy_loss & val/jepa_loss!
+            cuda.jepa_fm_vel_loss(compute_stream, pb_main.out, d_v_tgt, d_z_tau, d_y_tgt, d_fm_tau, pr.valid, pr.n, d_dpred, null, d_jstats, micro_scale, @intCast(P), @intCast(D));
             if (collect_metrics) {
                 // Copy baseline: how well y(t) itself would score as the prediction of y(t+n). Metrics only.
                 cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.copy_row, pr.copy_valid, d_y_copy, @intCast(P), @intCast(D));
@@ -996,7 +1144,7 @@ pub fn main() !void {
             }
             if (diag_now) {
                 diagRaw("bytes.u8", d_bytes[cur], B * L);
-                diagRows(f32, "O_state.f32", ob.h_out, B, K_cap, Diag.CHUNK_STRIDE, D);
+                diagRows(f32, "O_state.f32", ob.s_out, B, K_cap, Diag.CHUNK_STRIDE, D);
                 diagRows(f32, "E_state.f32", eb.h_out, B, K_cap, Diag.CHUNK_STRIDE, D);
                 diagRaw("O_valid.u8", ob.valid, B * K_cap);
                 diagRaw("E_valid.u8", eb.valid, B * K_cap);
@@ -1012,9 +1160,14 @@ pub fn main() !void {
                 diagRaw("pair_tgt_row.i32", pr.tgt_row, P * 4);
                 diagRaw("dpred.f32", d_dpred, P * D * 4);
             }
-            predictorBwd(&model, cublas, compute_stream, pb_main, d_dpred, P, 1.0);
+            // Predictor backward: loss grad at the query rows -> 4 predictor layers -> prefix slots of x_enc + q_emb.
+            cuda.memsetZero(d_hp, B * K_cap * D * @sizeOf(f32), compute_stream);
+            cuda.jepa_scatter_add_rows(compute_stream, d_dpred, d_qrow, d_qvalid, d_hp, @intCast(P), @intCast(D), 1.0);
             cuda.memsetZero(d_dh_online, B * K_cap * D * @sizeOf(f32), compute_stream);
-            cuda.jepa_scatter_add_rows(compute_stream, pb_main.d_ctx, pr.ctx_row, pr.valid, d_dh_online, @intCast(P), @intCast(D), 1.0);
+            // The predictor reads s_j = enc_norm(x_j) (D16): its prefix gradient is wrt s_out and goes through enc_norm
+            // in backwardEncoderOnline, together with the decoder's s(t) tap.
+            cuda.memsetZero(d_ds_enc, B * K_cap * D * @sizeOf(f32), compute_stream);
+            model.backwardPredictor(cublas, compute_stream, d_hp, d_pred_inv, pr.ctx_row, pr.valid, R_pred, K_cap, Lp, T_tgt, d_ds_enc);
             // D13 (revised): VICReg variance + covariance on every valid online state s(t) of the micro-batch.
             model.finalXhat(compute_stream, d_ones, d_xhat, d_xhat_inv, B, K_cap);
             cuda.memsetZero(d_xhat_grad, B * K_cap * D * @sizeOf(f32), compute_stream);
@@ -1022,26 +1175,38 @@ pub fn main() !void {
 
             if (timed) cuda.eventRecord(ph_ev[micro_i][3], compute_stream);
 
-            // --- D. State-only decoder (D5): y_hat(t + SPAN) -> the SPAN bytes after t, every byte scored (D12). ---
-            cuda.jepa_gather_rows(compute_stream, ob.h_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(R_train), @intCast(D));
-            predictorFwd(&model, cublas, compute_stream, pb_dec, d_n_dec, R_train);
+            // --- D. Discrete Flow Matching Decoder (D5): (s(t), y_hat(t + SPAN)) -> SPAN bytes ---
+            cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(R_train), @intCast(D));
+            // 1-step x1-prediction during training (direct E[y|s,n], 4x faster than 4-step ODE; eval/gen use 4-step!)
+            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, R_train, 1, Lp, B, K_cap, rand.int(u32), 1, pb_dec.out);
             cuda.jepa_gather_span_bytes(compute_stream, d_bytes[cur], pr.c_b, pr.c_end, pr.c_span, pr.c_valid, d_dec_tgt, d_dec_mask, @intCast(R_train), @intCast(L), @intCast(SD.SPAN));
             const want_dy = dec_gw > 0.0;
-            const dres = sdec.trainStep(cublas, compute_stream, pb_dec.out, d_dec_tgt, d_dec_mask, R_train, micro_scale, collect_metrics, if (want_dy) d_dyhat else null);
+            const dres = sdec.trainStep(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, R_train, micro_scale, rand.int(u32), collect_metrics, null, if (want_dy) d_dsctx else null);
             if (collect_metrics) {
                 dec_nats += dres.nats;
                 dec_bytes += dres.count;
             }
             if (want_dy) {
                 // D11: the decoder's gradient reaches the predictor and encoder only through this knob.
-                predictorBwd(&model, cublas, compute_stream, pb_dec, d_dyhat, R_train, dec_gw);
-                cuda.jepa_scatter_add_rows(compute_stream, pb_dec.d_ctx, pr.c_row, pr.c_valid, d_dh_online, @intCast(R_train), @intCast(D), 1.0);
+                // D11 + D16: y_hat(t+32) comes from a forward-only pass, so only the decoder's s(t) gradient flows.
+                cuda.jepa_scatter_add_rows(compute_stream, d_dsctx, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), dec_gw);
+            }
+            if (rec_w > 0.0) {
+                // T3: rebuild the SPAN bytes ending at t from s(t) alone; gradient into s(t) times recon_weight.
+                cuda.jepa_recon_span(compute_stream, pr.c_end, pr.c_valid, d_rec_end, d_rec_span, @intCast(R_train), @intCast(SD.SPAN));
+                cuda.jepa_gather_span_bytes(compute_stream, d_bytes[cur], pr.c_b, d_rec_end, d_rec_span, pr.c_valid, d_rec_tgt, d_rec_mask, @intCast(R_train), @intCast(L), @intCast(SD.SPAN));
+                const rres = rdec.?.trainStep(cublas, compute_stream, d_rec_zero, pb_dec.ctx, d_rec_tgt, d_rec_mask, R_train, micro_scale, rand.int(u32), collect_metrics, null, d_rec_ds);
+                if (collect_metrics) {
+                    rec_nats += rres.nats;
+                    rec_bytes += rres.count;
+                }
+                cuda.jepa_scatter_add_rows(compute_stream, d_rec_ds, pr.c_row, pr.c_valid, d_ds_enc, @intCast(R_train), @intCast(D), rec_w);
             }
 
             if (timed) cuda.eventRecord(ph_ev[micro_i][4], compute_stream);
 
             // --- E. Backward through the online backbone, router and byte front-end (no target backward). ---
-            model.backwardBackboneOnline(cublas, compute_stream, ob.valid, d_dh_online, ob.inv_rms, B, K_cap, d_xhat_grad, d_ones, d_dummy_dw, d_xhat);
+            model.backwardEncoderOnline(cublas, compute_stream, ob.valid, d_dh_online, ob.s_inv, B, K_cap, d_ds_enc, d_xhat_grad, d_ones, d_dummy_dw, d_xhat);
             model.chunk_proj.bwd(cublas, compute_stream, ob.packed_h, d_dh_online, d_dpacked, model.wk.x_bf16, model.wk.dy_bf16, B * K_cap, cfg.use_bf16);
             cuda.jepa_hnet_pack_bwd(compute_stream, d_dpacked, ob.ends, ob.valid, d_dh_byte, @intCast(B), @intCast(L), @intCast(D_b), @intCast(K_cap));
             cuda.jepa_cosine_router_bwd(compute_stream, d_dprobs, ob.rq, ob.rk, d_drq, d_drk, @intCast(B), @intCast(L), @intCast(D_b));
@@ -1067,15 +1232,21 @@ pub fn main() !void {
             diagRaw("g.bin", model.g_arena.base, model.g_arena.offset);
         }
         if (collect_metrics) cuda.eventRecord(opt_ev[0], compute_stream);
-        // EMA warm-up (TF ExponentialMovingAverage num_updates form): decay = min(ema_decay, (1+step)/(10+step)).
-        // With a fixed 0.992 the EMA byte front-end lagged the online one for ~250 steps at startup, so the target
-        // router (same weights, stale inputs) over-chunked and every target window was truncated at K_cap (run v6).
+        // Cosine EMA schedule (I-JEPA / V-JEPA style): fast startup (8+s)/(10+s) joins 0.990 at ~step 200,
+        // then smoothly cosine-ramps 0.990 -> cfg.ema_decay (0.997) over the first 5,000 steps.
         const s_f: f32 = @floatFromInt(step1);
-        const ema_decay_now: f32 = @min(cfg.ema_decay, (1.0 + s_f) / (10.0 + s_f));
+        const ema_prog: f32 = @min(1.0, s_f / 5000.0);
+        const ema_lo: f32 = @min(0.990, cfg.ema_decay);
+        const ema_sched: f32 = ema_lo + (cfg.ema_decay - ema_lo) * (0.5 * (1.0 - @cos(std.math.pi * ema_prog)));
+        const ema_decay_now: f32 = @min(ema_sched, (8.0 + s_f) / (10.0 + s_f));
         const jepa_ok = model.clipAndStepAll(cublas, compute_stream, d_grad_norm_sq, d_nonfinite, d_scratch, lr_muon, lr_adamw, mom, step1, ema_decay_now, cfg.pred_lr_mult);
         const dec_lr_m = SD.scheduledLr(dec_age, 0.005);
         const dec_lr_a = SD.scheduledLr(dec_age, 4e-4);
         const dec_ok = sdec.clipAndStepAll(cublas, compute_stream, d_scratch, dec_lr_m, dec_lr_a, mom, cfg.weight_decay, dec_age + 1, 1.0);
+        if (rec_w > 0.0) {
+            const rec_age = step - start_step;
+            _ = rdec.?.clipAndStepAll(cublas, compute_stream, d_scratch, SD.scheduledLr(rec_age, 0.005), SD.scheduledLr(rec_age, 4e-4), mom, cfg.weight_decay, rec_age + 1, 1.0);
+        }
         if (collect_metrics) cuda.eventRecord(opt_ev[1], compute_stream);
         if (diag_w) {
             diagRaw("wpost.bin", model.w_arena.base, model.w_arena.offset);
@@ -1111,16 +1282,21 @@ pub fn main() !void {
             const vic_var = h_vic[0] / @as(f32, @floatFromInt(cfg.grad_accum));
             const vic_cov = h_vic[1] / @as(f32, @floatFromInt(cfg.grad_accum));
             const dec_bpb: f32 = if (dec_bytes > 0) @floatCast(dec_nats / dec_bytes / std.math.ln2) else 0;
+            const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
 
             var h_rat: f32 = 0;
             var gn2: f32 = 0;
             var nf: i32 = 0;
+            var h_trunc: [2]i32 = .{ 0, 0 };
             cuda.memcpyD2H(&h_rat, d_ratio_loss, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&gn2, d_grad_norm_sq, @sizeOf(f32), compute_stream);
             cuda.memcpyD2H(&nf, d_nonfinite, @sizeOf(i32), compute_stream);
+            cuda.memcpyD2H(&h_trunc, d_trunc_acc, 2 * @sizeOf(i32), compute_stream);
             // raw_counts: chunks the router emitted before the K_cap clamp (counts is clamped -> hid overflow).
             cuda.memcpyD2H(h_counts.ptr, ob.raw_counts, B * @sizeOf(i32), compute_stream);
             cuda.sync(compute_stream);
+            trunc_online = @intCast(@max(0, h_trunc[0]));
+            trunc_target = @intCast(@max(0, h_trunc[1]));
 
             var sum_c: f64 = 0.0;
             for (h_counts) |c| sum_c += @floatFromInt(c);
@@ -1151,16 +1327,16 @@ pub fn main() !void {
             const trunc_frac_target = @as(f32, @floatFromInt(trunc_target)) / @as(f32, @floatFromInt(n_micro * B));
 
             std.debug.print(
-                "[JEPA] step {d:5}/{d} | loss={d:.4} (n128 {d:.3} n256 {d:.3} n512 {d:.3} n1k {d:.3}) copy={d:.4} gap(n128/n512)={d:.3}/{d:.3} pairs={d:.2} vic(var/cov)={d:.3}/{d:.4} | decBpb={d:.3} gw={d:.2} | comp={d:.2}B/c trunc(on/tg)={d:.3}/{d:.3} | gn={d:.2} nf={d} lr={d:.5} | {d:.0}ms/st VRAM={d:.2}GB\n",
-                .{ step1, total_steps, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, gap[0], gap[2], pairs_valid_frac, vic_var, vic_cov, dec_bpb, used_cfg.dec_grad_weight, comp_ratio, trunc_frac_online, trunc_frac_target, @sqrt(gn2), nf, lr_muon, ms_step, mi.used_gb },
+                "[JEPA] step {d:5}/{d} | loss={d:.4} (n128 {d:.3} n256 {d:.3} n512 {d:.3} n1k {d:.3}) copy={d:.4} gap(n128/n512)={d:.3}/{d:.3} pairs={d:.2} vic(var/cov)={d:.3}/{d:.4} | decBpb={d:.3} gw={d:.2} recBpb={d:.3} rw={d:.2} | comp={d:.2}B/c trunc(on/tg)={d:.3}/{d:.3} | gn={d:.2} nf={d} lr={d:.5} | {d:.0}ms/st VRAM={d:.2}GB\n",
+                .{ step1, total_steps, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, gap[0], gap[2], pairs_valid_frac, vic_var, vic_cov, dec_bpb, used_cfg.dec_grad_weight, rec_bpb, used_cfg.recon_weight, comp_ratio, trunc_frac_online, trunc_frac_target, @sqrt(gn2), nf, lr_muon, ms_step, mi.used_gb },
             );
 
             // std.fmt allows at most 32 arguments per call: the line is written in three parts.
             var len: usize = 0;
             const p1 = std.fmt.bufPrint(
                 log_buf[len..],
-                "{{\"step\":{d},\"loss/jepa\":{d:.6},\"loss/jepa_n128\":{d:.6},\"loss/jepa_n256\":{d:.6},\"loss/jepa_n512\":{d:.6},\"loss/jepa_n1024\":{d:.6},\"diag/copy_loss\":{d:.6},\"diag/copy_n128\":{d:.6},\"diag/copy_n256\":{d:.6},\"diag/copy_n512\":{d:.6},\"diag/copy_n1024\":{d:.6},\"diag/gap_n128\":{d:.6},\"diag/gap_n256\":{d:.6},\"diag/gap_n512\":{d:.6},\"diag/gap_n1024\":{d:.6},\"diag/pairs_valid_frac\":{d:.4},\"dec/bpb_train\":{d:.4}",
-                .{ step1, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, cs.bucket[0], cs.bucket[1], cs.bucket[2], cs.bucket[3], gap[0], gap[1], gap[2], gap[3], pairs_valid_frac, dec_bpb },
+                "{{\"step\":{d},\"loss/jepa\":{d:.6},\"loss/jepa_n128\":{d:.6},\"loss/jepa_n256\":{d:.6},\"loss/jepa_n512\":{d:.6},\"loss/jepa_n1024\":{d:.6},\"diag/copy_loss\":{d:.6},\"diag/copy_n128\":{d:.6},\"diag/copy_n256\":{d:.6},\"diag/copy_n512\":{d:.6},\"diag/copy_n1024\":{d:.6},\"diag/gap_n128\":{d:.6},\"diag/gap_n256\":{d:.6},\"diag/gap_n512\":{d:.6},\"diag/gap_n1024\":{d:.6},\"diag/pairs_valid_frac\":{d:.4},\"dec/bpb_train\":{d:.4},\"dec/recon_bpb\":{d:.4},\"cfg/recon_weight\":{d:.4}",
+                .{ step1, js.mean, js.bucket[0], js.bucket[1], js.bucket[2], js.bucket[3], cs.mean, cs.bucket[0], cs.bucket[1], cs.bucket[2], cs.bucket[3], gap[0], gap[1], gap[2], gap[3], pairs_valid_frac, dec_bpb, rec_bpb, used_cfg.recon_weight },
             ) catch "";
             len += p1.len;
             const p2 = std.fmt.bufPrint(
@@ -1212,24 +1388,37 @@ pub fn main() !void {
             // 3. Online contexts on the val windows.
             _ = encodeOnline(&model, cublas, compute_stream, d_val_bytes, B, L, K_cap, ob, false);
 
-            // 4. D14 loss and copy baseline on val pairs (fixed seed, so every eval scores the same pairs).
+            // 4. Flow-sampled 4-step y_hat vs EMA target (1 - cos) and copy baseline on val pairs.
             cuda.memsetZero(d_jstats, 10 * @sizeOf(f32), compute_stream);
             cuda.memsetZero(d_cstats, 10 * @sizeOf(f32), compute_stream);
             samplePairs(compute_stream, cfg, d_val_bytes, d_sepcnt, ob, eb, pr, B, K_cap, L, 0x5EED5EED);
-            cuda.jepa_gather_rows(compute_stream, ob.h_out, pr.ctx_row, pr.valid, pb_main.ctx, @intCast(P), @intCast(D));
-            predictorFwd(&model, cublas, compute_stream, pb_main, pr.n, P);
+            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.ctx_row, pr.valid, pr.n, ob.valid, R_pred, T_tgt, Lp, B, K_cap, 0xFA010001, 4, pb_main.out);
             cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.tgt_row, pr.valid, d_y_tgt, @intCast(P), @intCast(D));
             cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, null, d_jstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
             cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.copy_row, pr.copy_valid, d_y_copy, @intCast(P), @intCast(D));
             cuda.jepa_ln_cos_loss(compute_stream, d_y_copy, d_y_tgt, pr.copy_valid, pr.n, null, d_cstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
             const vjs = LossStats.fromRaw(readStats10(d_jstats, compute_stream));
             const vcs = LossStats.fromRaw(readStats10(d_cstats, compute_stream));
+            // Document swap: the same pairs and targets, but every prefix s_1 .. s_k taken from the next window
+            // (b+1 mod B, another document). swap ~ loss: the query ignores the document; swap >> loss: it reads it.
+            // d_xhat is free outside the training micro-batch.
+            {
+                const wsz = K_cap * D;
+                cuda.memcpyD2D(d_xhat, ob.s_out + wsz, (B - 1) * wsz * @sizeOf(f32), compute_stream);
+                cuda.memcpyD2D(d_xhat + (B - 1) * wsz, ob.s_out, wsz * @sizeOf(f32), compute_stream);
+                cuda.memcpyD2D(d_swap_valid, ob.valid + K_cap, (B - 1) * K_cap, compute_stream);
+                cuda.memcpyD2D(d_swap_valid + (B - 1) * K_cap, ob.valid, K_cap, compute_stream);
+            }
+            predictFO(&model, cublas, compute_stream, fo, d_xhat, pr.ctx_row, pr.valid, pr.n, d_swap_valid, R_pred, T_tgt, Lp, B, K_cap, 0xFA010001, 4, pb_main.out);
+            cuda.memsetZero(d_jstats, 10 * @sizeOf(f32), compute_stream);
+            cuda.jepa_ln_cos_loss(compute_stream, pb_main.out, d_y_tgt, pr.valid, pr.n, null, d_jstats, pr.valid_count, 0.0, @intCast(P), @intCast(D));
+            const vsw = LossStats.fromRaw(readStats10(d_jstats, compute_stream));
 
-            // 5. Decoder on the training-style 128-byte spans of the same val contexts.
-            cuda.jepa_gather_rows(compute_stream, ob.h_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(R_train), @intCast(D));
-            predictorFwd(&model, cublas, compute_stream, pb_dec, d_n_dec, R_train);
+            // 5. Decoder on the training-style spans of the same val contexts (4-stratum DFM ELBO).
+            cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(R_train), @intCast(D));
+            predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, R_train, 1, Lp, B, K_cap, 0xFA020001, 4, pb_dec.out);
             cuda.jepa_gather_span_bytes(compute_stream, d_val_bytes, pr.c_b, pr.c_end, pr.c_span, pr.c_valid, d_dec_tgt, d_dec_mask, @intCast(R_train), @intCast(L), @intCast(SD.SPAN));
-            const vspan = sdec.evalRows(cublas, compute_stream, pb_dec.out, d_dec_tgt, d_dec_mask, R_train);
+            const vspan = sdec.evalRows(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, R_train, 0xDF010001);
             const val_span_bpb: f32 = if (vspan.count > 0) vspan.nats / vspan.count / std.math.ln2 else 0;
 
             // 6. D15 bpb, generation-style: each chunk's bytes scored from y_hat of the state just before it.
@@ -1273,12 +1462,13 @@ pub fn main() !void {
                 cuda.memcpyH2D(pr.c_end, h_vr_end.ptr + off, nr * @sizeOf(i32), compute_stream);
                 cuda.memcpyH2D(pr.c_span, h_vr_span.ptr + off, nr * @sizeOf(i32), compute_stream);
                 cuda.memcpyH2D(pr.c_valid, h_vr_valid.ptr + off, nr, compute_stream);
-                cuda.jepa_gather_rows(compute_stream, ob.h_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(nr), @intCast(D));
-                predictorFwd(&model, cublas, compute_stream, pb_dec, d_n_dec, nr);
+                cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, @intCast(nr), @intCast(D));
+                predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, nr, 1, K_cap, B, K_cap, 0xFA030001 ^ @as(u32, @intCast(off)), 4, pb_dec.out);
                 cuda.jepa_gather_span_bytes(compute_stream, d_val_bytes, pr.c_b, pr.c_end, pr.c_span, pr.c_valid, d_dec_tgt, d_dec_mask, @intCast(nr), @intCast(L), @intCast(SD.SPAN));
-                const r1 = sdec.evalRows(cublas, compute_stream, pb_dec.out, d_dec_tgt, d_dec_mask, nr);
+                const r1 = sdec.evalRows(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, nr, 0xDF020001 ^ @as(u32, @intCast(off)));
                 cuda.memsetZero(pb_dec.out, nr * D * @sizeOf(f32), compute_stream);
-                const r0 = sdec.evalRows(cublas, compute_stream, pb_dec.out, d_dec_tgt, d_dec_mask, nr);
+                // Forecast gain (DESIGN.md sec 2): decoder(s(t), y_hat) vs decoder(s(t), zeros); s(t) is kept.
+                const r0 = sdec.evalRows(cublas, compute_stream, pb_dec.out, pb_dec.ctx, d_dec_tgt, d_dec_mask, nr, 0xDF020001 ^ @as(u32, @intCast(off)));
                 bpb_nats += r1.nats;
                 bpb_zero_nats += r0.nats;
                 bpb_bytes += r1.count;
@@ -1289,7 +1479,7 @@ pub fn main() !void {
             last_val_bpb = val_bpb;
 
             // 7. Live generation: predict -> decode -> re-encode (O2), P4 emission rule.
-            const PROMPT: usize = @min(512, cfg.ctx_lo);
+            const PROMPT: usize = @min(512, cfg.ctx_hi);
             const GEN_MAX: usize = 256;
             const sample_i: usize = 7 % B;
             var gen_seq: [512 + 256]u8 = undefined;
@@ -1318,36 +1508,74 @@ pub fn main() !void {
                 const one_valid: u8 = 1;
                 cuda.memcpyH2D(pr.c_row, &one_row, @sizeOf(i32), compute_stream);
                 cuda.memcpyH2D(pr.c_valid, &one_valid, 1, compute_stream);
-                cuda.jepa_gather_rows(compute_stream, ob.h_out, pr.c_row, pr.c_valid, pb_dec.ctx, 1, @intCast(D));
-                predictorFwd(&model, cublas, compute_stream, pb_dec, d_n_dec, 1);
-                sdec.forward(cublas, compute_stream, pb_dec.out, 1, false);
-                cuda.memcpyD2H(h_logits.ptr, sdec.d_logits, SD.SPAN * 256 * @sizeOf(f32), compute_stream);
-                cuda.sync(compute_stream);
+                cuda.jepa_gather_rows(compute_stream, ob.s_out, pr.c_row, pr.c_valid, pb_dec.ctx, 1, @intCast(D));
+                predictFO(&model, cublas, compute_stream, fo, ob.s_out, pr.c_row, pr.c_valid, d_n_dec, ob.valid, 1, 1, K_cap, B, K_cap, rand.int(u32), 4, pb_dec.out);
+                // 8-step parallel Discrete Flow Matching unmasking over the SPAN bytes!
+                var h_noisy: [SD.SPAN]u16 = .{SD.MASK_TOK} ** SD.SPAN;
+                var h_conf: [SD.SPAN]f32 = .{0.0} ** SD.SPAN;
+                for (0..skip) |sj| {
+                    h_noisy[sj] = gen_seq[e + 1 + sj];
+                    h_conf[sj] = 1.0;
+                }
+                const DFM_STEPS: usize = 8;
+                const rem_total: usize = SD.SPAN - skip;
+                for (0..DFM_STEPS) |ds| {
+                    const tau_dfm: f32 = @as(f32, @floatFromInt(ds)) / @as(f32, @floatFromInt(DFM_STEPS));
+                    cuda.memcpyH2D(sdec.d_noisy_bytes, &h_noisy, SD.SPAN * @sizeOf(u16), compute_stream);
+                    cuda.memcpyH2D(sdec.d_tau, &tau_dfm, @sizeOf(f32), compute_stream);
+                    sdec.forward(cublas, compute_stream, pb_dec.out, pb_dec.ctx, sdec.d_noisy_bytes, sdec.d_tau, 1, false);
+                    cuda.memcpyD2H(h_logits.ptr, sdec.d_logits, SD.SPAN * 256 * @sizeOf(f32), compute_stream);
+                    cuda.sync(compute_stream);
+                    var cand_tok: [SD.SPAN]u16 = .{0} ** SD.SPAN;
+                    var cand_p: [SD.SPAN]f32 = .{-1.0} ** SD.SPAN;
+                    for (skip..SD.SPAN) |jj| {
+                        if (h_noisy[jj] != SD.MASK_TOK) continue;
+                        const lg = h_logits[jj * 256 .. (jj + 1) * 256];
+                        var mx: f32 = -std.math.inf(f32);
+                        for (lg) |v| mx = @max(mx, v);
+                        var z1: f32 = 0;
+                        var zt: f32 = 0;
+                        for (lg) |v| {
+                            z1 += @exp(v - mx);
+                            zt += @exp((v - mx) / 0.7);
+                        }
+                        var u = rand.float(f32) * zt;
+                        var pick: usize = 255;
+                        for (lg, 0..) |v, i| {
+                            u -= @exp((v - mx) / 0.7);
+                            if (u <= 0) {
+                                pick = i;
+                                break;
+                            }
+                        }
+                        cand_tok[jj] = @intCast(pick);
+                        cand_p[jj] = @exp(lg[pick] - mx) / z1;
+                    }
+                    const target_unmasked = if (ds + 1 == DFM_STEPS) rem_total else (rem_total * (ds + 1)) / DFM_STEPS;
+                    var cur_unmasked: usize = 0;
+                    for (skip..SD.SPAN) |jj| if (h_noisy[jj] != SD.MASK_TOK) { cur_unmasked += 1; };
+                    while (cur_unmasked < target_unmasked) : (cur_unmasked += 1) {
+                        var best_j: usize = SD.SPAN;
+                        var best_p: f32 = -1.0;
+                        for (skip..SD.SPAN) |jj| {
+                            if (h_noisy[jj] == SD.MASK_TOK and cand_p[jj] > best_p) {
+                                best_p = cand_p[jj];
+                                best_j = jj;
+                            }
+                        }
+                        if (best_j >= SD.SPAN) break;
+                        h_noisy[best_j] = cand_tok[best_j];
+                        h_conf[best_j] = best_p;
+                    }
+                }
                 gen_steps += 1;
-                // P4: emit the longest run with summed doubt sum(1 - p_i) <= emit_eps; always at least one byte.
+                // P4: emit the longest prefix with summed doubt sum(1 - p_i) <= emit_eps; always at least one byte.
                 var doubt: f32 = 0;
                 var emitted: usize = 0;
                 var j: usize = skip;
                 while (j < SD.SPAN and pos < PROMPT + GEN_MAX) : (j += 1) {
-                    const lg = h_logits[j * 256 .. (j + 1) * 256];
-                    var mx: f32 = -std.math.inf(f32);
-                    for (lg) |v| mx = @max(mx, v);
-                    var z1: f32 = 0;
-                    var zt: f32 = 0;
-                    for (lg) |v| {
-                        z1 += @exp(v - mx);
-                        zt += @exp((v - mx) / 0.7);
-                    }
-                    var u = rand.float(f32) * zt;
-                    var pick: usize = 255;
-                    for (lg, 0..) |v, i| {
-                        u -= @exp((v - mx) / 0.7);
-                        if (u <= 0) {
-                            pick = i;
-                            break;
-                        }
-                    }
-                    const p_model = @exp(lg[pick] - mx) / z1;
+                    const pick: usize = h_noisy[j];
+                    const p_model = h_conf[j];
                     if (emitted > 0 and doubt + (1.0 - p_model) > used_cfg.emit_eps) break;
                     doubt += 1.0 - p_model;
                     gen_seq[pos] = @intCast(pick);
@@ -1360,8 +1588,8 @@ pub fn main() !void {
             const avg_emit = @as(f32, @floatFromInt(gen_bytes)) / @as(f32, @floatFromInt(@max(1, gen_steps)));
 
             std.debug.print(
-                "  [VAL] step {d} | bpb={d:.4} (zero-input {d:.4}, forecast gain {d:.4}, {d:.0} bytes, {d} unscored) spanBpb={d:.4} | loss={d:.4} copy={d:.4} | tgt std min/mean={d:.4}/{d:.4} effRank={d:.1} xwinCos={d:.3} | sens={d:.3}/{d:.3}/{d:.3}/{d:.3} ref={d:.3} ratio={d:.3} preSplice={e:.2}\n",
-                .{ step1, val_bpb, val_bpb_zero, forecast_gain, bpb_bytes, unscored, val_span_bpb, vjs.mean, vcs.mean, coll.std_min, coll.std_mean, coll.eff_rank, coll.xwin_cos, sens.d[0], sens.d[1], sens.d[2], sens.d[3], sens.ref, sens.ratio, sens.pre_splice_maxdiff },
+                "  [VAL] step {d} | bpb={d:.4} (zero-input {d:.4}, forecast gain {d:.4}, {d:.0} bytes, {d} unscored) spanBpb={d:.4} | loss={d:.4} copy={d:.4} docSwap={d:.4} | tgt std min/mean={d:.4}/{d:.4} effRank={d:.1} xwinCos={d:.3} | sens={d:.3}/{d:.3}/{d:.3}/{d:.3} ref={d:.3} ratio={d:.3} preSplice={e:.2}\n",
+                .{ step1, val_bpb, val_bpb_zero, forecast_gain, bpb_bytes, unscored, val_span_bpb, vjs.mean, vcs.mean, vsw.mean, coll.std_min, coll.std_mean, coll.eff_rank, coll.xwin_cos, sens.d[0], sens.d[1], sens.d[2], sens.d[3], sens.ref, sens.ratio, sens.pre_splice_maxdiff },
             );
             std.debug.print("  [GEN] {d} bytes in {d} steps (avg {d:.1} B/step, eps={d:.2}, T=0.70)\n", .{ gen_bytes, gen_steps, avg_emit, used_cfg.emit_eps });
             printSanitizedBytes("PROMPT(end)", gen_seq[PROMPT - @min(PROMPT, 200) .. PROMPT]);
@@ -1371,8 +1599,8 @@ pub fn main() !void {
             var len: usize = 0;
             const v1 = std.fmt.bufPrint(
                 log_buf[len..],
-                "{{\"step\":{d},\"val/bpb\":{d:.5},\"val/bpb_zero\":{d:.5},\"val/forecast_gain\":{d:.5},\"val/bytes_scored\":{d:.0},\"val/bytes_unscored\":{d},\"val/span_bpb\":{d:.5},\"val/jepa_loss\":{d:.6},\"val/jepa_n128\":{d:.6},\"val/jepa_n256\":{d:.6},\"val/jepa_n512\":{d:.6},\"val/jepa_n1024\":{d:.6},\"val/copy_loss\":{d:.6},\"val/copy_n128\":{d:.6},\"val/copy_n256\":{d:.6},\"val/copy_n512\":{d:.6},\"val/copy_n1024\":{d:.6}",
-                .{ step1, val_bpb, val_bpb_zero, forecast_gain, bpb_bytes, unscored, val_span_bpb, vjs.mean, vjs.bucket[0], vjs.bucket[1], vjs.bucket[2], vjs.bucket[3], vcs.mean, vcs.bucket[0], vcs.bucket[1], vcs.bucket[2], vcs.bucket[3] },
+                "{{\"step\":{d},\"val/bpb\":{d:.5},\"val/bpb_zero\":{d:.5},\"val/forecast_gain\":{d:.5},\"val/bytes_scored\":{d:.0},\"val/bytes_unscored\":{d},\"val/span_bpb\":{d:.5},\"val/jepa_loss\":{d:.6},\"val/jepa_n128\":{d:.6},\"val/jepa_n256\":{d:.6},\"val/jepa_n512\":{d:.6},\"val/jepa_n1024\":{d:.6},\"val/copy_loss\":{d:.6},\"val/copy_n128\":{d:.6},\"val/copy_n256\":{d:.6},\"val/copy_n512\":{d:.6},\"val/copy_n1024\":{d:.6},\"val/jepa_docswap\":{d:.6},\"val/jepa_docswap_n128\":{d:.6},\"val/jepa_docswap_n1024\":{d:.6}",
+                .{ step1, val_bpb, val_bpb_zero, forecast_gain, bpb_bytes, unscored, val_span_bpb, vjs.mean, vjs.bucket[0], vjs.bucket[1], vjs.bucket[2], vjs.bucket[3], vcs.mean, vcs.bucket[0], vcs.bucket[1], vcs.bucket[2], vcs.bucket[3], vsw.mean, vsw.bucket[0], vsw.bucket[3] },
             ) catch "";
             len += v1.len;
             const v2 = std.fmt.bufPrint(

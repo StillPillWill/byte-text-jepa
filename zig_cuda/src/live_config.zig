@@ -115,6 +115,9 @@ pub const LiveConfigWatcher = struct {
             } else if (std.mem.eql(u8, key, "ema_decay")) {
                 cfg.ema_decay = std.fmt.parseFloat(f32, val) catch cfg.ema_decay;
                 res.changed = true;
+            } else if (std.mem.eql(u8, key, "recon_weight")) {
+                cfg.recon_weight = std.fmt.parseFloat(f32, val) catch cfg.recon_weight;
+                res.changed = true;
             } else if (std.mem.eql(u8, key, "dec_grad_weight")) {
                 cfg.dec_grad_weight = std.fmt.parseFloat(f32, val) catch cfg.dec_grad_weight;
                 res.changed = true;

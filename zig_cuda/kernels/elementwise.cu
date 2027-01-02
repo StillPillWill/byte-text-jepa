@@ -3,6 +3,15 @@
 #include <cuda_bf16.h>
 #include <math.h>
 
+/* D16 query branching. When set (device array, one int per batch row b), slots t >= qs[b] of row b are query
+ * slots: each behaves as if it sat directly after the prefix 0 .. qs[b]-1 (it sees the prefix and itself, never
+ * another query). Set only around the predictor's layers (jepa_set_query_start), read by conv, RoPE, attention and
+ * DeltaNet. qs[b] < 0: no queries in that row. */
+const int32_t* g_jepa_qs = nullptr;
+void jepa_set_query_start(const int32_t* qs) { g_jepa_qs = qs; }
+int g_jepa_bidir = 0;
+void jepa_set_attn_bidirectional(int bidir) { g_jepa_bidir = bidir; }
+
 static __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -389,7 +398,7 @@ void jepa_cast_bf16_to_f32(jepa_stream_t stream, const uint16_t* src, float* dst
  * ========================================================================= */
 __global__ void k_causal_conv1d_silu_fwd(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
-    float* __restrict__ out, int B, int L, int C
+    float* __restrict__ out, int B, int L, int C, const int32_t* __restrict__ qs
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = B * L * C;
@@ -402,9 +411,12 @@ __global__ void k_causal_conv1d_silu_fwd(
     const float* xb = x + (size_t)batch * L * C;
     const float* wc = w + (size_t)c * 4;
     float acc = b[c];
+    const int q0 = (qs != nullptr) ? qs[batch] : -1;
+    const bool is_q = (q0 >= 0 && t >= q0);
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        int src_t = t - (3 - k);
+        const int d = 3 - k;
+        int src_t = (is_q && d > 0) ? q0 - d : t - d;  // a query's earlier taps are the prefix, never other queries
         if (src_t >= 0) acc += xb[(size_t)src_t * C + c] * wc[k];
     }
     out[idx] = fast_silu(acc);
@@ -484,18 +496,65 @@ __global__ void k_causal_conv1d_silu_bwd_coalesced(
     }
 }
 
+/* Branch-mode backward (query rows of the D16 predictor): one thread per (batch, channel), tap sources as in the
+ * forward, dx by scatter. Sequential per thread, so no races on dx; dw/db by atomics. */
+__global__ void k_causal_conv1d_silu_bwd_branch(
+    const float* __restrict__ dout, const float* __restrict__ x, const float* __restrict__ w,
+    const float* __restrict__ b, float* __restrict__ dx, float* __restrict__ dw, float* __restrict__ db,
+    int L, int C, const int32_t* __restrict__ qs
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int batch = blockIdx.y;
+    if (c >= C) return;
+    const size_t base = (size_t)batch * L * C + c;
+    const float w0 = w[(size_t)c * 4 + 0], w1 = w[(size_t)c * 4 + 1], w2 = w[(size_t)c * 4 + 2], w3 = w[(size_t)c * 4 + 3];
+    const float wk[4] = {w0, w1, w2, w3};
+    const int q0 = qs[batch];
+    for (int t = 0; t < L; ++t) dx[base + (size_t)t * C] = 0.0f;
+    float adb = 0.f, adw[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int t = 0; t < L; ++t) {
+        const bool is_q = (q0 >= 0 && t >= q0);
+        int src[4];
+        float xv[4];
+        float pre = b[c];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int d = 3 - k;
+            src[k] = (is_q && d > 0) ? q0 - d : t - d;
+            xv[k] = (src[k] >= 0) ? x[base + (size_t)src[k] * C] : 0.0f;
+            pre += xv[k] * wk[k];
+        }
+        const float sig = 1.0f / (1.0f + expf(-pre));
+        const float dpre = dout[base + (size_t)t * C] * sig * (1.0f + pre * (1.0f - sig));
+        adb += dpre;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            adw[k] += dpre * xv[k];
+            if (src[k] >= 0) dx[base + (size_t)src[k] * C] += dpre * wk[k];
+        }
+    }
+    atomicAdd(&db[c], adb);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) atomicAdd(&dw[(size_t)c * 4 + k], adw[k]);
+}
+
 void jepa_causal_conv1d_silu_fwd(
     jepa_stream_t stream, const float* x, const float* weight, const float* bias,
     float* out, int B, int L, int C
 ) {
     int total = B * L * C;
-    k_causal_conv1d_silu_fwd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(x, weight, bias, out, B, L, C);
+    k_causal_conv1d_silu_fwd<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(x, weight, bias, out, B, L, C, g_jepa_qs);
 }
 
 void jepa_causal_conv1d_silu_bwd(
     jepa_stream_t stream, const float* dout, const float* x, const float* weight, const float* bias,
     float* dx, float* dweight, float* dbias, int B, int L, int C
 ) {
+    if (g_jepa_qs != nullptr) {
+        k_causal_conv1d_silu_bwd_branch<<<dim3((C + 127) / 128, B), 128, 0, (cudaStream_t)stream>>>(
+            dout, x, weight, bias, dx, dweight, dbias, L, C, g_jepa_qs);
+        return;
+    }
     int b_splits = (B >= 16) ? 4 : 1;
     dim3 grid((C + 31) / 32, b_splits);
     k_causal_conv1d_silu_bwd_coalesced<<<grid, 128, 0, (cudaStream_t)stream>>>(
@@ -507,7 +566,7 @@ void jepa_causal_conv1d_silu_bwd(
  * 5. Fused FP32 RoPE (Forward & Backward)
  * ========================================================================= */
 __global__ void k_rope_apply(
-    float* __restrict__ x, int B, int H, int L, int D_h, float theta, float sign
+    float* __restrict__ x, int B, int H, int L, int D_h, float theta, float sign, const int32_t* __restrict__ qs
 ) {
     int half = D_h >> 1;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -522,7 +581,8 @@ __global__ void k_rope_apply(
     int b = rem / H;
 
     float inv_freq = powf(theta, -(float)j / (float)half);
-    float angle = (float)t * inv_freq;
+    const int pos = (qs != nullptr && qs[b] >= 0 && t >= qs[b]) ? qs[b] : t;  // every query sits right after the prefix
+    float angle = (float)pos * inv_freq;
     float cs, sn;
     __sincosf(angle, &sn, &cs);
     sn *= sign;
@@ -538,16 +598,16 @@ void jepa_rope_fwd(jepa_stream_t stream, float* q, float* k, int B, int H_q, int
     int half = D_h >> 1;
     int nq = B * H_q * L * half;
     int nk = B * H_kv * L * half;
-    k_rope_apply<<<(nq + 255) / 256, 256, 0, (cudaStream_t)stream>>>(q, B, H_q, L, D_h, theta, 1.0f);
-    k_rope_apply<<<(nk + 255) / 256, 256, 0, (cudaStream_t)stream>>>(k, B, H_kv, L, D_h, theta, 1.0f);
+    k_rope_apply<<<(nq + 255) / 256, 256, 0, (cudaStream_t)stream>>>(q, B, H_q, L, D_h, theta, 1.0f, g_jepa_qs);
+    k_rope_apply<<<(nk + 255) / 256, 256, 0, (cudaStream_t)stream>>>(k, B, H_kv, L, D_h, theta, 1.0f, g_jepa_qs);
 }
 
 void jepa_rope_bwd(jepa_stream_t stream, float* dq, float* dk, int B, int H_q, int H_kv, int L, int D_h, float theta) {
     int half = D_h >> 1;
     int nq = B * H_q * L * half;
     int nk = B * H_kv * L * half;
-    k_rope_apply<<<(nq + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dq, B, H_q, L, D_h, theta, -1.0f);
-    k_rope_apply<<<(nk + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dk, B, H_kv, L, D_h, theta, -1.0f);
+    k_rope_apply<<<(nq + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dq, B, H_q, L, D_h, theta, -1.0f, g_jepa_qs);
+    k_rope_apply<<<(nk + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dk, B, H_kv, L, D_h, theta, -1.0f, g_jepa_qs);
 }
 
 /* =========================================================================
@@ -1067,4 +1127,192 @@ __global__ void k_bhld_to_blhd_bf16out(const float* __restrict__ src, uint16_t* 
 void jepa_transpose_bhld_to_blhd_bf16out(jepa_stream_t stream, const float* src, uint16_t* dst, int B, int L, int H) {
     int total = B * H * L * 32;
     k_bhld_to_blhd_bf16out<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, dst, B, L, H);
+}
+
+/* =========================================================================
+ * Fused BF16-cached SwiGLU (fwd & bwd) + Fused QKV Split/Merge + L2-Norm!
+ *   - Eliminates FFN recompute GEMMs (2x smaller BF16 gate/up cache) AND
+ *     eliminates FP32->BF16 casts on dgate/dup in backward!
+ *   - Eliminates 2 full-tensor HBM round-trips per DeltaNet layer in fwd & bwd!
+ * ========================================================================= */
+static __device__ __forceinline__ float4 ld_bf16x4(const uint16_t* p) {
+    uint2 packed = *reinterpret_cast<const uint2*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&packed.x);
+    __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&packed.y);
+    float2 f0 = __bfloat1622float2(b0);
+    float2 f1 = __bfloat1622float2(b1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+#else
+    uint16_t u0 = (uint16_t)(packed.x & 0xffffu);
+    uint16_t u1 = (uint16_t)(packed.x >> 16);
+    uint16_t u2 = (uint16_t)(packed.y & 0xffffu);
+    uint16_t u3 = (uint16_t)(packed.y >> 16);
+    return make_float4(
+        __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u0)),
+        __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u1)),
+        __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u2)),
+        __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&u3))
+    );
+#endif
+}
+
+__global__ void k_swiglu_fwd_bf16(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u, uint16_t* __restrict__ out, int n4) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 gv = ld_bf16x4(g + 4 * (size_t)i);
+    float4 uv = ld_bf16x4(u + 4 * (size_t)i);
+    st_bf16x4(out + 4 * (size_t)i, fast_silu(gv.x) * uv.x, fast_silu(gv.y) * uv.y, fast_silu(gv.z) * uv.z, fast_silu(gv.w) * uv.w);
+}
+
+void jepa_swiglu_fwd_bf16(jepa_stream_t stream, const uint16_t* gate, const uint16_t* up, uint16_t* out, int n) {
+    int n4 = n >> 2;
+    k_swiglu_fwd_bf16<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(gate, up, out, n4);
+}
+
+__global__ void k_swiglu_bwd_bf16(
+    const float4* __restrict__ dout, const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
+    uint16_t* __restrict__ dg, uint16_t* __restrict__ du, int n4
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 d = dout[i];
+    float4 gv = ld_bf16x4(g + 4 * (size_t)i);
+    float4 uv = ld_bf16x4(u + 4 * (size_t)i);
+    float4 og, ou;
+    #define SWIGLU_BF16_LANE(C) { \
+        float s = 1.0f / (1.0f + expf(-gv.C)); \
+        ou.C = d.C * (gv.C * s); \
+        og.C = d.C * uv.C * s * (1.0f + gv.C * (1.0f - s)); \
+    }
+    SWIGLU_BF16_LANE(x);
+    SWIGLU_BF16_LANE(y);
+    SWIGLU_BF16_LANE(z);
+    SWIGLU_BF16_LANE(w);
+    #undef SWIGLU_BF16_LANE
+    st_bf16x4(dg + 4 * (size_t)i, og.x, og.y, og.z, og.w);
+    st_bf16x4(du + 4 * (size_t)i, ou.x, ou.y, ou.z, ou.w);
+}
+
+void jepa_swiglu_bwd_bf16(
+    jepa_stream_t stream, const float* dout, const uint16_t* gate, const uint16_t* up,
+    uint16_t* dgate_bf16, uint16_t* dup_bf16, int n
+) {
+    int n4 = n >> 2;
+    k_swiglu_bwd_bf16<<<(n4 + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const float4*>(dout), gate, up, dgate_bf16, dup_bf16, n4
+    );
+}
+
+/* Fused QKV split (BL, 3D) -> (B, H, L, 32) + warp L2-norm on q & k in ONE launch! */
+__global__ void k_qkv_split_l2norm_bhl(
+    const float* __restrict__ qkv,
+    float* __restrict__ q_raw, float* __restrict__ k_raw,
+    float* __restrict__ q_norm, float* __restrict__ k_norm,
+    float* __restrict__ v_bhl,
+    int B, int L, int H, float eps
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int vec = blockIdx.x * 4 + wid;
+    int total_vecs = B * H * L;
+    if (vec >= total_vecs) return;
+    int t = vec % L;
+    int rem = vec / L;
+    int h = rem % H;
+    int b = rem / H;
+    int D = H * 32;
+
+    size_t src_base = ((size_t)b * L + t) * (3 * D) + h * 32 + lane;
+    size_t dst_off = (size_t)vec * 32 + lane;
+
+    float qv = qkv[src_base];
+    float kv = qkv[src_base + D];
+    float vv = qkv[src_base + 2 * D];
+
+    float sq_q = qv * qv;
+    float sq_k = kv * kv;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sq_q += __shfl_xor_sync(0xffffffffu, sq_q, o);
+        sq_k += __shfl_xor_sync(0xffffffffu, sq_k, o);
+    }
+    float inv_q = 1.0f / fmaxf(sqrtf(sq_q), eps);
+    float inv_k = 1.0f / fmaxf(sqrtf(sq_k), eps);
+
+    q_raw[dst_off] = qv;
+    k_raw[dst_off] = kv;
+    q_norm[dst_off] = qv * inv_q;
+    k_norm[dst_off] = kv * inv_k;
+    v_bhl[dst_off] = vv;
+}
+
+void jepa_qkv_split_l2norm_bhl(
+    jepa_stream_t stream, const float* qkv,
+    float* q_raw, float* k_raw, float* q_norm, float* k_norm, float* v_bhl,
+    int B, int L, int H, float eps
+) {
+    int total_vecs = B * H * L;
+    k_qkv_split_l2norm_bhl<<<(total_vecs + 3) / 4, 128, 0, (cudaStream_t)stream>>>(
+        qkv, q_raw, k_raw, q_norm, k_norm, v_bhl, B, L, H, eps
+    );
+}
+
+/* Fused L2-norm backward (q & k) + QKV merge (B, H, L, 32) -> (B, L, 3D) in ONE launch! */
+__global__ void k_l2norm_qkv_merge_bhl(
+    const float* __restrict__ dq_norm, const float* __restrict__ dk_norm, const float* __restrict__ dv_bhl,
+    const float* __restrict__ q_raw, const float* __restrict__ k_raw,
+    float* __restrict__ dqkv,
+    int B, int L, int H, float eps
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int vec = blockIdx.x * 4 + wid;
+    int total_vecs = B * H * L;
+    if (vec >= total_vecs) return;
+    int t = vec % L;
+    int rem = vec / L;
+    int h = rem % H;
+    int b = rem / H;
+    int D = H * 32;
+
+    size_t src_off = (size_t)vec * 32 + lane;
+    float qv = q_raw[src_off], dqv = dq_norm[src_off];
+    float kv = k_raw[src_off], dkv = dk_norm[src_off];
+    float vv = dv_bhl[src_off];
+
+    float sq_q = qv * qv, sq_k = kv * kv;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sq_q += __shfl_xor_sync(0xffffffffu, sq_q, o);
+        sq_k += __shfl_xor_sync(0xffffffffu, sq_k, o);
+    }
+    float inv_q = 1.0f / fmaxf(sqrtf(sq_q), eps);
+    float inv_k = 1.0f / fmaxf(sqrtf(sq_k), eps);
+    float yq = qv * inv_q;
+    float yk = kv * inv_k;
+    float dot_q = dqv * yq;
+    float dot_k = dkv * yk;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        dot_q += __shfl_xor_sync(0xffffffffu, dot_q, o);
+        dot_k += __shfl_xor_sync(0xffffffffu, dot_k, o);
+    }
+
+    size_t dst_base = ((size_t)b * L + t) * (3 * D) + h * 32 + lane;
+    dqkv[dst_base] = (dqv - yq * dot_q) * inv_q;
+    dqkv[dst_base + D] = (dkv - yk * dot_k) * inv_k;
+    dqkv[dst_base + 2 * D] = vv;
+}
+
+void jepa_l2norm_qkv_merge_bhl(
+    jepa_stream_t stream,
+    const float* dq_norm, const float* dk_norm, const float* dv_bhl,
+    const float* q_raw, const float* k_raw,
+    float* dqkv, int B, int L, int H, float eps
+) {
+    int total_vecs = B * H * L;
+    k_l2norm_qkv_merge_bhl<<<(total_vecs + 3) / 4, 128, 0, (cudaStream_t)stream>>>(
+        dq_norm, dk_norm, dv_bhl, q_raw, k_raw, dqkv, B, L, H, eps
+    );
 }

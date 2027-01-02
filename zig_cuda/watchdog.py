@@ -68,6 +68,14 @@ class Limits:
     # forecasting
     copy_warn_step: int = 3000          # predictor no better than copying y(t)
     copy_stop_step: int = 8000
+    # learning regression (v9: gap below copy 0.051 at step 690 -> 0.000 at 940 while the loss rose 0.94 -> 0.98)
+    regress_min_step: int = 300         # skip the warm-up
+    regress_window: int = 10            # rolling mean over this many train logs (100 steps at log_interval 10)
+    gap_regress_min_best: float = 0.02  # only once the predictor has really beaten the copy baseline
+    gap_regress_frac: float = 0.5       # smoothed gap fell below this fraction of its best
+    margin_drop_abs: float = 0.02       # smoothed (copy - JEPA) loss margin this far below its smoothed best
+    docswap_min_step: int = 1000        # prefix from another document must hurt the val loss by at least:
+    docswap_margin: float = 0.005
     forecast_min_step: int = 6000
     forecast_gain_stop: float = 0.05    # bits per byte
     switch_min_step: int = 20000        # DESIGN §3 decoder-input switch rule
@@ -253,6 +261,9 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
                 recent = min(bpbs[-lim.plateau_evals:])
                 if recent > before * (1 - lim.plateau_rel):
                     add("plateau", STOP, f"val bpb best {recent:.4f} over the last {lim.plateau_evals} evals vs {before:.4f} before: <{lim.plateau_rel:.1%} better")
+        sw, jl_v = num(lv, "val/jepa_docswap"), num(lv, "val/jepa_loss")
+        if vstep >= lim.docswap_min_step and finite(sw) and finite(jl_v) and sw - jl_v < lim.docswap_margin:
+            add("ignores_document", WARN, f"val loss with another document's prefix {sw:.4f} vs own {jl_v:.4f}: the predictor barely reads the document")
         span = num(lv, "val/span_bpb")
         tr = mean(last_n_vals(train, "dec/bpb_train", 20))
         if finite(span) and tr is not None and tr < span - lim.overfit_bits:
@@ -271,6 +282,26 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
                 add("no_better_than_copy", STOP, f"predictor no better than copying y(t): gap n128 {g128:.4f}, n512 {g512}")
             elif step >= lim.copy_warn_step:
                 add("no_better_than_copy_warn", WARN, f"predictor not beating the copy baseline yet: gap n128 {g128:.4f}")
+        # learning regression: the predictor got better than copying, then lost it / the loss climbs back up
+        w = lim.regress_window
+        late = [r for r in train if num(r, "step", 0) >= lim.regress_min_step]
+        # raw JEPA loss moves with the EMA targets (copy loss moves with it), so watch the margin over copy instead
+        margin = [num(r, "diag/copy_loss") - num(r, "loss/jepa") for r in late
+                  if finite(num(r, "diag/copy_loss")) and finite(num(r, "loss/jepa")) and num(r, "loss/jepa") != 0]
+        for series, rule in (([num(r, "diag/gap_n128") for r in late], "gap_regress"), (margin, "margin_falling")):
+            xs = [x for x in series if finite(x)]
+            if len(xs) < 2 * w:
+                continue
+            roll = [sum(xs[i - w:i]) / w for i in range(w, len(xs) + 1)]
+            cur = roll[-1]
+            if rule == "gap_regress":
+                best = max(roll)
+                if best >= lim.gap_regress_min_best and cur < best * lim.gap_regress_frac:
+                    add(rule, WARN, f"gap below copy (n128, {w}-log mean) fell from its best {best:.4f} to {cur:.4f}: the predictor is losing what it learned")
+            else:
+                best = max(roll)
+                if cur < best - lim.margin_drop_abs:
+                    add(rule, WARN, f"JEPA margin over copy (copy - loss, {w}-log mean) fell from its best {best:.4f} to {cur:.4f}")
         cr = last_n_vals(train, "router/compression_ratio", 20)
         if len(cr) >= 20:
             m = sum(cr) / len(cr)
@@ -278,7 +309,8 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
                 add("router_drift", STOP, f"router compression {m:.2f} B/chunk outside {lim.router_stop}")
             elif not (lim.router_warn[0] <= m <= lim.router_warn[1]):
                 add("router_drift_warn", WARN, f"router compression {m:.2f} B/chunk outside {lim.router_warn}")
-        tf = mean(last_n_vals(train, "router/trunc_frac_online", 20))
+        # only logs after the router warm-up (early windows all overflow K_cap until the router learns its ratio)
+        tf = mean(last_n_vals([r for r in train if num(r, "step", 0) > lim.pairs_grace_steps], "router/trunc_frac_online", 20))
         if tf is not None and tf > lim.trunc_warn:
             add("chunk_truncation", WARN, f"{tf:.1%} of windows exceed K_cap chunks (bytes dropped)")
         pv = last_n_vals([r for r in train if num(r, "step", 0) > lim.pairs_grace_steps], "diag/pairs_valid_frac", 20)
@@ -299,9 +331,10 @@ def evaluate(train: list[dict], val: list[dict], f: Facts, lim: Limits) -> list[
         # every hot-swap is surfaced: the owner must see each change (one change at a time)
         if len(train) >= 2:
             prev, cur = train[-2], train[-1]
-            changed = {k: (prev.get(k), cur.get(k)) for k in cur if k.startswith("cfg/") and k in prev and prev.get(k) != cur.get(k)}
+            # cfg/ema_decay follows the trainer's own warm-up schedule every step: not a hot swap
+            changed = {k: (prev.get(k), cur.get(k)) for k in cur if k.startswith("cfg/") and k != "cfg/ema_decay" and k in prev and prev.get(k) != cur.get(k)}
             if changed:
-                add("config_changed", INFO, f"hot-swapped config at step {step}: {changed}")
+                add("config_changed", WARN, f"hot-swapped config at step {step}: {changed}")
         dgw = num(train[-1], "cfg/dec_grad_weight", 0.0)
         if dgw and dgw != 0:
             add("dec_grad_nonzero", WARN, f"dec_grad_weight = {dgw} (D11 default is 0)")
@@ -568,7 +601,7 @@ def synth(n_steps=20000, **over):
         if s % 250 == 0:
             v = {
                 "step": s, "val/bpb": 2.6 - 1.3 * p, "val/bpb_zero": 4.6, "val/forecast_gain": 2.0 - 1.3 * p + 0.6,
-                "val/span_bpb": 2.55 - 1.2 * p, "val/jepa_loss": 0.31 - 0.15 * p, "val/copy_loss": 0.46,
+                "val/span_bpb": 2.55 - 1.2 * p, "val/jepa_loss": 0.31 - 0.15 * p, "val/jepa_docswap": 0.45, "val/copy_loss": 0.46,
                 "collapse/tgt_std_mean": 0.9, "collapse/eff_rank": 60.0, "collapse/xwin_cos": 0.2,
                 "sens/ratio": 0.6, "sens/pre_splice_maxdiff": 0.0,
             }
@@ -606,6 +639,11 @@ def selftest() -> int:
         ("success", {"val/bpb": lambda s: 2.5 - 1.65 * s / 20000}, "success", None),
         ("switch_rule", {"val/bpb": lambda s: 1.9 - 0.2 * s / 20000 if s < 19000 else 1.7 + (s - 19000) * 1e-6}, "switch_rule", None),
         ("config_changed", {"cfg/lr_mult": lambda s: 1.0 if s < 20000 else 0.5}, "config_changed", None),
+        ("ignores_document", {"val/jepa_docswap": lambda s: 0.31 - 0.15 * s / 20000 + 0.001}, "ignores_document", None),
+        ("gap_regress", {"diag/gap_n128": lambda s: 0.10 if s < 19000 else 0.02}, "gap_regress", None),
+        ("margin_falling", {"loss/jepa": lambda s: 0.30 - 0.15 * s / 20000 if s < 19000 else 0.30}, "margin_falling", None),
+        ("target_drift_ok", {"loss/jepa": lambda s: 0.30 - 0.15 * s / 20000 if s < 19000 else 0.30,
+                             "diag/copy_loss": lambda s: 0.45 if s < 19000 else 0.45 + 0.30 - (0.30 - 0.15 * 19000 / 20000)}, None, None),
         ("dec_grad_nonzero", {"cfg/dec_grad_weight": lambda s: 0.1}, "dec_grad_nonzero", None),
         ("dead", {}, "dead", {"alive": False}),
         ("hung", {}, "hung", {"last_metric_time": 0.0, "now": 5000.0}),

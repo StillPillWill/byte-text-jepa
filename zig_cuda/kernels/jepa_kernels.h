@@ -104,10 +104,27 @@ JEPA_API void jepa_embedding_bwd(
 
 JEPA_API void jepa_add_inplace(jepa_stream_t stream, float* a, const float* b, int n);
 JEPA_API void jepa_transpose_bhld_to_blhd_bf16out(jepa_stream_t stream, const float* src, uint16_t* dst, int B, int L, int H);
+JEPA_API void jepa_pred_build(jepa_stream_t stream, const float* x_enc, const uint8_t* src_valid, const int32_t* ctx_row, const uint8_t* pair_valid, const float* n, const float* q_emb, float amp, const float* z_tau, const float* tau, float* out, uint8_t* out_valid, int32_t* q_row, uint8_t* q_valid, int32_t* qs, int R, int K, int Lp, int T, int D);
+JEPA_API void jepa_pred_build_bwd(jepa_stream_t stream, const float* dout, const int32_t* ctx_row, const uint8_t* pair_valid, float* dx_enc, float* dq_emb, int R, int K, int Lp, int T, int D);
+JEPA_API void jepa_set_query_start(const int32_t* qs);
+JEPA_API void jepa_set_attn_bidirectional(int bidir);
+JEPA_API void jepa_fm_prep(jepa_stream_t stream, const float* y_raw, const uint8_t* valid, uint32_t seed, float tau_override, float* z_tau, float* v_tgt, float* tau_out, int P, int D);
+JEPA_API void jepa_fm_vel_loss(jepa_stream_t stream, const float* v_pred, const float* v_tgt, const float* z_tau, const float* y_raw, const float* tau, const uint8_t* valid, const float* n, float* dv_pred, float* stats, float* cos_stats, float scale, int P, int D);
+JEPA_API void jepa_fm_init_noise(jepa_stream_t stream, float* z, uint32_t seed, int N);
+JEPA_API void jepa_fm_euler_step(jepa_stream_t stream, float* z, const float* v, float dt, int N);
+JEPA_API void jepa_fill_f32(jepa_stream_t stream, float* dst, float val, int N);
+JEPA_API void jepa_dfm_mask_span(jepa_stream_t stream, const uint8_t* tgt, const uint8_t* span_mask, uint32_t seed, float tau_override, uint16_t* noisy_bytes, uint8_t* loss_mask, float* tau_out, int R, int span);
+JEPA_API void jepa_dfm_add_byte_time_fwd(jepa_stream_t stream, float* h, const uint16_t* noisy_bytes, const float* byte_emb, const float* tau, int R, int span, int D);
+JEPA_API void jepa_dfm_add_byte_time_bwd(jepa_stream_t stream, const float* dh, const uint16_t* noisy_bytes, float* d_byte_emb, int R, int span, int D);
 JEPA_API void jepa_add_out(jepa_stream_t stream, const float* a, const float* b, float* out, int n);
 JEPA_API void jepa_rmsnorm_fwd_bf16out(jepa_stream_t stream, const float* x, const float* weight, uint16_t* out, float* inv_rms, int rows, int dim, float eps);
 JEPA_API void jepa_residual_rmsnorm_fwd_bf16out(jepa_stream_t stream, const float* x, const float* sub, float* x_mid, const float* weight, uint16_t* out, float* inv_rms, int rows, int dim, float eps);
 JEPA_API void jepa_swiglu_fwd_bf16out(jepa_stream_t stream, const float* gate, const float* up, uint16_t* out, int n);
+JEPA_API void jepa_swiglu_fwd_bf16(jepa_stream_t stream, const uint16_t* gate, const uint16_t* up, uint16_t* out, int n);
+JEPA_API void jepa_swiglu_bwd_bf16(jepa_stream_t stream, const float* dout, const uint16_t* gate, const uint16_t* up, uint16_t* dgate_bf16, uint16_t* dup_bf16, int n);
+JEPA_API void jepa_qkv_split_l2norm_bhl(jepa_stream_t stream, const float* qkv, float* q_raw, float* k_raw, float* q_norm, float* k_norm, float* v_bhl, int B, int L, int H, float eps);
+JEPA_API void jepa_l2norm_qkv_merge_bhl(jepa_stream_t stream, const float* dq_norm, const float* dk_norm, const float* dv_bhl, const float* q_raw, const float* k_raw, float* dqkv, int B, int L, int H, float eps);
+JEPA_API void jepa_count_gt_i32(jepa_stream_t stream, const int32_t* arr, int n, int32_t thresh, int32_t* acc);
 JEPA_API void jepa_head_rmsnorm_silu_fwd_bf16out(jepa_stream_t stream, const float* o_bhl, const float* z_blh, const float* nw, uint16_t* out_blh, int B, int L, int H, float eps);
 JEPA_API void jepa_ema_update(jepa_stream_t stream, float* ema, const float* src, int n, float decay);
 JEPA_API void jepa_qkv_split_bhl(jepa_stream_t stream, const float* qkv, float* q, float* k, float* v, int B, int L, int H);
@@ -283,7 +300,7 @@ JEPA_API void jepa_sweep_sample_pairs(
     const uint8_t* bytes, const int32_t* sepcnt,
     const int32_t* on_ends, const int32_t* on_counts,
     const int32_t* ema_ends, const int32_t* ema_counts,
-    int B, int K, int L, int S, int T,
+    int B, int K, int L, int S, int T, int k_lim,
     int ctx_lo, int ctx_hi, int n_min, int n_max, int dec_span, uint8_t sep, uint32_t seed,
     int32_t* pair_ctx_row, int32_t* pair_tgt_row, int32_t* pair_copy_row, uint8_t* pair_copy_valid, float* pair_n, uint8_t* pair_valid,
     int32_t* ctx_row, int32_t* ctx_b, int32_t* ctx_end, int32_t* ctx_span, uint8_t* ctx_valid,
@@ -301,6 +318,7 @@ JEPA_API void jepa_repeat_add_pos_fwd(jepa_stream_t stream, const float* in, con
 JEPA_API void jepa_repeat_add_pos_bwd(jepa_stream_t stream, const float* dout, float* din, float* dpos, int n_in, int rep, int D);
 JEPA_API void jepa_gather_span_bytes(jepa_stream_t stream, const uint8_t* bytes, const int32_t* ctx_b, const int32_t* ctx_end,
     const int32_t* ctx_span, const uint8_t* ctx_valid, uint8_t* tgt, uint8_t* mask, int R, int L, int span);
+JEPA_API void jepa_recon_span(jepa_stream_t stream, const int32_t* ctx_end, const uint8_t* ctx_valid, int32_t* end_out, int32_t* span_out, int R, int span);
 JEPA_API void jepa_masked_byte_ce(jepa_stream_t stream, const float* logits, const uint8_t* tgt, const uint8_t* mask, float* dlogits,
     float* stats, float* n_masked_scratch, float scale, int N);
 
