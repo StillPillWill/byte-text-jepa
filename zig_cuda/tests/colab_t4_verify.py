@@ -353,12 +353,14 @@ def main():
     enc_qsa = os.environ.get("JEPA_ENC_QSA", "0") == "1"
     lm_w = os.environ.get("JEPA_LM_W", "0.0")
     lm_cap = os.environ.get("JEPA_LM_CAP", "0.50")
+    tgt_pool = os.environ.get("JEPA_TGT_POOL", "1")
+    dec_h = os.environ.get("JEPA_DEC_H", "32")
     dec_gw = os.environ.get("JEPA_DEC_GW", "0.0")
     rec_w = os.environ.get("JEPA_REC_W", "0.0")
     lr_val = os.environ.get("JEPA_LR", "0.0004")
     n_min = os.environ.get("JEPA_N_MIN", "6")
     n_max = os.environ.get("JEPA_N_MAX", "32")
-    log(f"=== [5/5] FineWeb-Edu check (enc_qsa={enc_qsa}, lm_w={lm_w} cap={lm_cap}, dec_gw={dec_gw}, lr={lr_val}, n=[{n_min},{n_max}]) ===")
+    log(f"=== [5/5] FineWeb-Edu check (enc_qsa={enc_qsa}, lm_w={lm_w} cap={lm_cap}, pool={tgt_pool} dec_h={dec_h}, dec_gw={dec_gw}, lr={lr_val}, n=[{n_min},{n_max}]) ===")
     tr_bin, va_bin = ensure_data()
     steps = int(os.environ.get("JEPA_TEST_STEPS", "400" if mode == "diag" else "1500"))
     log(f"=== Running {steps}-step --preset small on FineWeb-Edu ===")
@@ -376,6 +378,8 @@ def main():
         f"recon_weight={rec_w}\n"
         f"lm_anchor_weight={lm_w}\n"
         f"lm_max_ratio={lm_cap}\n"
+        f"tgt_pool={tgt_pool}\n"
+        f"dec_horizon={dec_h}\n"
         f"n_min={n_min}\n"
         f"n_max={n_max}\n"
         "posmean_weight=1.0\n"

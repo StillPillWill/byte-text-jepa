@@ -525,6 +525,43 @@ int main() {
         cudaFree(da); cudaFree(db); cudaFree(dends); cudaFree(dcnts); cudaFree(drows); cudaFree(dval);
     }
 
+    // 12. Test jepa_gather_chunk_lm_bytes (pure future next8 + 0xFF doc-sep stop) & jepa_add_bias_fwd/bwd
+    {
+        const int B = 1, K = 2, L = 16;
+        // Bytes: 0..6 = 'a'..'g', 7 = 0xFF (doc sep!), 8..15 = 'A'..'H'
+        std::vector<uint8_t> hbytes(L);
+        for (int i = 0; i < 7; ++i) hbytes[i] = (uint8_t)('a' + i);
+        hbytes[7] = 0xFF;
+        for (int i = 8; i < 16; ++i) hbytes[i] = (uint8_t)('A' + (i - 8));
+        std::vector<int32_t> hends = { 4, 9 };
+        std::vector<uint8_t> hval = { 1, 1 };
+        uint8_t *dbytes = up(hbytes), *dval = up(hval), *dtgt, *dmask;
+        int32_t *dends = up(hends), *dsep;
+        cudaMalloc(&dsep, L * 4); cudaMalloc(&dtgt, B * K * 8); cudaMalloc(&dmask, B * K * 8);
+        jepa_sep_prefix_count(0, dbytes, dsep, B, L, 0xFF);
+        jepa_gather_chunk_lm_bytes(0, dbytes, dsep, dends, dval, dtgt, dmask, B, K, L, 0xFF);
+        auto htgt = down(dtgt, B * K * 8), hmask = down(dmask, B * K * 8);
+        // Chunk 0 (e=4): next8 = pos 5('f'), 6('g'), 7(0xFF) valid (mask=1), pos 8..12 masked out (past 0xFF)!
+        bool ok_lm = (hmask[0] == 1 && htgt[0] == 'f' && hmask[1] == 1 && htgt[1] == 'g' &&
+                      hmask[2] == 1 && htgt[2] == 0xFF && hmask[3] == 0 && hmask[7] == 0);
+        // Chunk 1 (e=9): next8 = pos 10..15 valid (6 bytes), pos 16..17 masked out (past L)!
+        ok_lm = ok_lm && (hmask[8] == 1 && htgt[8] == 'C' && hmask[13] == 1 && htgt[13] == 'H' && hmask[14] == 0);
+
+        // Bias fwd/bwd check: R=3, C=4
+        std::vector<float> hout = { 1,2,3,4, 5,6,7,8, 9,10,11,12 }, hbias = { 0.5f, -1.0f, 2.0f, 0.25f };
+        std::vector<float> hdout = { 1,1,1,1, 2,2,2,2, 3,3,3,3 };
+        float *dout = up(hout), *dbias = up(hbias), *ddout = up(hdout), *ddbias;
+        cudaMalloc(&ddbias, 4 * 4); cudaMemset(ddbias, 0, 16);
+        jepa_add_bias_fwd(0, dout, dbias, 3, 4);
+        jepa_add_bias_bwd(0, ddout, ddbias, 3, 4);
+        auto ho = down(dout, 12), hdb = down(ddbias, 4);
+        bool ok_b = (fabsf(ho[0] - 1.5f) < 1e-6f && fabsf(ho[5] - 5.0f) < 1e-6f && fabsf(hdb[0] - 6.0f) < 1e-6f && fabsf(hdb[3] - 6.0f) < 1e-6f);
+        printf("  next8 lm_anchor & add_bias check: lm=%d bias=%d %s\n", ok_lm ? 1 : 0, ok_b ? 1 : 0, (ok_lm && ok_b) ? "OK" : "FAIL");
+        if (!ok_lm || !ok_b) fails++;
+        cudaFree(dbytes); cudaFree(dval); cudaFree(dends); cudaFree(dsep); cudaFree(dtgt); cudaFree(dmask);
+        cudaFree(dout); cudaFree(dbias); cudaFree(ddout); cudaFree(ddbias);
+    }
+
     cudaError_t e = cudaDeviceSynchronize();
     printf("[test_flow] %s\n", (fails || e) ? "FAILED" : "ALL PASSED");
     return (fails || e) ? 1 : 0;

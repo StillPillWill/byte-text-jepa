@@ -614,9 +614,9 @@ extern "C" JEPA_API void jepa_axpy_f32(jepa_stream_t stream, float* dst, const f
     k_axpy_f32<<<(unsigned)(((size_t)n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, src, alpha, (size_t)n);
 }
 
-/* Dense per-chunk grounding targets (LLM-JEPA anchor): for every valid chunk k ending at e, gather 8 byte targets:
- *   slots 0..3: current 4 bytes [e-3 .. e] (forces s(k) to faithfully encode the bytes just read -> decodable y_true!)
- *   slots 4..7: next 4 bytes [e+1 .. e+4] (forces s(k) to carry predictive syntax/semantics, stops cross-doc leakage)
+/* Dense per-chunk predictive grounding targets (v15.2 pure-future LLM-JEPA anchor):
+ * For every valid chunk k ending at e, gather 8 FUTURE byte targets [e+1 .. e+8] (strictly before any 0xFF doc sep).
+ * Zero past/current bytes -> never forces s(k) / y(k) into a local 4-byte character identity hash!
  * Output shapes: tgt (B*K*8), mask (B*K*8). */
 __global__ void k_gather_chunk_lm_bytes(
     const uint8_t* __restrict__ bytes, const int32_t* __restrict__ sepcnt,
@@ -643,15 +643,8 @@ __global__ void k_gather_chunk_lm_bytes(
     const uint8_t* bx = bytes + (size_t)b * L;
     const int32_t* sc = sepcnt + (size_t)b * L;
     const int sep_e = sc[e];
-    int pos;
-    bool ok;
-    if (m < 4) {
-        pos = e - 3 + m;
-        ok = (pos >= 0 && pos < L && sc[pos] == sep_e && bx[pos] != sep);
-    } else {
-        pos = e + 1 + (m - 4);
-        ok = (pos >= 0 && pos < L && bx[e] != sep && sc[pos - 1] == sep_e);
-    }
+    const int pos = e + 1 + m;
+    const bool ok = (pos >= 0 && pos < L && bx[e] != sep && sc[pos - 1] == sep_e);
     tgt[out_idx] = ok ? bx[pos] : 0;
     mask[out_idx] = ok ? 1 : 0;
 }

@@ -1560,7 +1560,7 @@ pub fn main() !void {
             const rec_bpb: f32 = if (rec_bytes > 0) @floatCast(rec_nats / rec_bytes / std.math.ln2) else 0;
             const lm_bpb: f32 = if (lm_bytes > 0) @floatCast(lm_nats / lm_bytes / std.math.ln2) else 0;
             if (lm_w > 0.0) {
-                std.debug.print("[LM-ANCHOR] step {d} | dense cur4+next4 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, cfg.lm_max_ratio });
+                std.debug.print("[LM-ANCHOR] step {d} | dense next8 lmBpb={d:.3} (w={d:.2}, cap={d:.2}x jepa)\n", .{ step + 1, lm_bpb, lm_w, cfg.lm_max_ratio });
             }
 
             var h_rat: f32 = 0;
@@ -1790,7 +1790,7 @@ pub fn main() !void {
                 if (off < n_dg) {
                     cuda.memcpyH2D(pr.tgt_row, h_dg_row.ptr + off, nr * @sizeOf(i32), compute_stream);
                     cuda.memcpyH2D(pr.copy_valid, h_dg_valid.ptr + off, nr, compute_stream);
-                    cuda.jepa_gather_rows(compute_stream, eb.h_out, pr.tgt_row, pr.copy_valid, pb_main.out, @intCast(nr), @intCast(D));
+                    gatherPooled(compute_stream, cfg, eb, d_sepcnt, pr.tgt_row, pr.copy_valid, pb_main.out, nr, K_cap, L, D, 1);
                     cuda.jepa_gather_span_bytes(compute_stream, d_val_bytes, pr.c_b, pr.c_end, pr.c_span, pr.copy_valid, d_dec_tgt, d_dec_mask, @intCast(nr), @intCast(L), @intCast(SD.SPAN));
                     const sd: u32 = 0xD1A60001 ^ @as(u32, @intCast(off));
                     const ins = [5][2][*]const f32{
