@@ -181,9 +181,9 @@ def make_deterministic_synth():
                 doc = b"".join(cycle) * 10     # 720 bytes (> seq_len 512)
                 f.write(doc + b"\xff")
 
-    write_docs(tr, 2000)
+    write_docs(tr, 8000)
     write_docs(va, 500)
-    log(f"[SYNTH] Wrote deterministic in-context cycle data: train={tr.stat().st_size/1e6:.2f} MB (2000 docs), val={va.stat().st_size/1e6:.2f} MB (500 unseen docs)")
+    log(f"[SYNTH] Wrote deterministic in-context cycle data: train={tr.stat().st_size/1e6:.2f} MB (8000 docs), val={va.stat().st_size/1e6:.2f} MB (500 unseen docs)")
     return tr, va
 
 
