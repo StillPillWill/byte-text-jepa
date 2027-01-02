@@ -299,7 +299,7 @@ def main():
     # 4. Step 1 Diagnostic: 400-step 100% deterministic synthetic in-context cycle check (proves internal JEPA health!)
     mode = os.environ.get("JEPA_MODE", "diag")  # "diag" = fast 400-step synth + 400-step fineweb; "fineweb" = full fineweb
     if mode in ("diag", "synth"):
-        synth_steps = int(os.environ.get("JEPA_SYNTH_STEPS", "600"))
+        synth_steps = int(os.environ.get("JEPA_SYNTH_STEPS", "300"))
         log(f"=== [4/5] Deterministic Synthetic Sanity Check ({synth_steps} steps, unseen 72B-cycle docs) ===")
         s_tr, s_va = make_deterministic_synth()
         s_run = Path("/content/t4_synth_run")
@@ -308,7 +308,7 @@ def main():
         s_run.mkdir(parents=True, exist_ok=True)
         s_kv = s_run / "live_config.kv"
         s_kv.write_text(
-            "eval_interval=100\n"
+            "eval_interval=50\n"
             "log_interval=25\n"
             "ckpt_interval=999999\n"
             "muon_lr=0.0004\n"
@@ -336,14 +336,14 @@ def main():
     # 5. FineWeb-Edu run
     log("=== [5/5] FineWeb-Edu check (with [GNORM] breakdown) ===")
     tr_bin, va_bin = ensure_data()
-    steps = int(os.environ.get("JEPA_TEST_STEPS", "600" if mode == "diag" else "1500"))
+    steps = int(os.environ.get("JEPA_TEST_STEPS", "300" if mode == "diag" else "1500"))
     log(f"=== Running {steps}-step --preset small on FineWeb-Edu ===")
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     live_kv = RUN_DIR / "live_config.kv"
     live_kv.write_text(
-        "eval_interval=100\n"
+        "eval_interval=50\n"
         "log_interval=25\n"
         "ckpt_interval=999999\n"
         "muon_lr=0.0004\n"
